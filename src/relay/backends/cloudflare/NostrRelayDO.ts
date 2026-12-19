@@ -14,7 +14,7 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
-import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
+import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -28,6 +28,12 @@ import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
 import type { NostrEvent, RelayMessage } from "../../../core/Schema.js"
 import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
 import type { RelayInfo } from "../../core/RelayInfo.js"
+import {
+  MAX_TENANT_AUTHORITIES,
+  allowedRelayUrls,
+  authorityOf,
+  tenantKeyFromUrl,
+} from "./Tenant.js"
 
 // =============================================================================
 // Types
@@ -44,6 +50,8 @@ export interface Env {
   /** 64-char hex signing key for relay-signed NIP-29 state. Default: generated and kept in the DO. */
   RELAY_PRIVATE_KEY?: string
   RELAY_URLS?: string
+  /** Comma-separated hosts that are tenants. Unset: every host is one. Others get 404. */
+  ALLOWED_HOSTS?: string
   /** "false" lets unauthenticated clients write to NIP-29 groups. Default: required. */
   AUTH_REQUIRED?: string
   /** Version string advertised in NIP-11. Default "0.1.0". */
@@ -68,6 +76,9 @@ const AUTH_GATED_MESSAGES = new Set(["REQ", "EVENT", "COUNT"])
 const MAX_HTTP_BODY_BYTES = 1_048_576
 /** Largest number of events one `POST /query` returns. */
 const MAX_QUERY_EVENTS = 5_000
+
+/** NIP-98 validity window in seconds (see core/Nip98.ts). */
+const NIP98_WINDOW_SECONDS = 60
 
 /** Open REQ subscriptions allowed per connection (Buzz NIP-11 max_subscriptions). */
 const MAX_SUBSCRIPTIONS_PER_CONNECTION = 1024
@@ -102,6 +113,14 @@ export class NostrRelayDO implements DurableObject {
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
   private readonly nip29: DoNip29Host
+  /** Configured RELAY_URLS; only those naming this DO's tenant are honoured. */
+  private readonly configuredRelayUrls: readonly string[]
+  /** Tenant (request host) this DO serves; fixed by the first host-bound request. */
+  private tenant: string | undefined
+  /** Host authorities clients reached this tenant on; source of the NIP-42 URLs. */
+  private readonly authorities = new Set<string>()
+  /** Live NIP-42 `relay` URLs for this tenant. AuthService reads it on every AUTH. */
+  private readonly authRelayUrls: string[] = []
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -145,7 +164,9 @@ export class NostrRelayDO implements DurableObject {
       description: env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
       version: env.RELAY_VERSION ?? "0.1.0",
     }
-    nip11Config.pubkey = env.RELAY_PUBKEY ?? nip29.relayPubkey
+    // The document is host-agnostic (no per-community field), so the per-host
+    // relay signing key is not advertised unless RELAY_PUBKEY is configured.
+    if (env.RELAY_PUBKEY) nip11Config.pubkey = env.RELAY_PUBKEY
     if (env.RELAY_CONTACT) nip11Config.contact = env.RELAY_CONTACT
     const customNip11 = createNip11Module(nip11Config)
 
@@ -157,11 +178,27 @@ export class NostrRelayDO implements DurableObject {
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
 
-    const relayUrls = env.RELAY_URLS
+    this.configuredRelayUrls = env.RELAY_URLS
       ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
       : DEFAULT_RELAY_URLS
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tenant_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    this.sql.exec("CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
+    const storedTenant = this.sql
+      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = 'tenant'")
+      .toArray()[0]?.v
+    if (storedTenant !== undefined) this.tenant = storedTenant
+    for (const row of this.sql
+      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k LIKE 'authority:%'")
+      .toArray()) {
+      this.authorities.add(row.v)
+    }
+    this.refreshAuthRelayUrls()
+    const authRelayUrls = this.authRelayUrls
     const authLive = makeAuthServiceLayer({
-      relayUrls,
+      // Read per AUTH, so URLs learned from later requests apply immediately.
+      get relayUrls() {
+        return authRelayUrls
+      },
       authRequired: env.AUTH_REQUIRED !== "false",
     }).pipe(
       Layer.provide(ConnectionManagerLive),
@@ -179,6 +216,34 @@ export class NostrRelayDO implements DurableObject {
       Layer.provide(EventServiceLive),
       Layer.provide(CryptoServiceLive)
     )
+  }
+
+  /**
+   * Bind this DO to the host of a request and learn its authority for NIP-42.
+   * A DO serves exactly one tenant: the Worker routes by host, so a request for
+   * another tenant reaching here is refused (defence in depth).
+   */
+  private bindTenant(request: Request): boolean {
+    const key = tenantKeyFromUrl(request.url)
+    if (this.tenant === undefined) {
+      this.tenant = key
+      this.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('tenant', ?)", key)
+    } else if (this.tenant !== key) {
+      return false
+    }
+    const authority = authorityOf(request.url)
+    if (!this.authorities.has(authority) && this.authorities.size < MAX_TENANT_AUTHORITIES) {
+      this.authorities.add(authority)
+      this.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES (?, ?)", `authority:${authority}`, authority)
+      this.refreshAuthRelayUrls()
+    }
+    return true
+  }
+
+  private refreshAuthRelayUrls(): void {
+    this.authRelayUrls.length = 0
+    if (this.tenant === undefined) return
+    this.authRelayUrls.push(...allowedRelayUrls(this.tenant, this.authorities, this.configuredRelayUrls))
   }
 
   /** Rebuild auth and subscriptions for the WebSockets that outlived hibernation. */
@@ -350,6 +415,17 @@ export class NostrRelayDO implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
 
+    // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
+    // an unmapped host cannot create or reveal one.
+    const staticInfo =
+      request.method === "GET" &&
+      !request.headers.get("upgrade") &&
+      (url.pathname === "/info" ||
+        (url.pathname === "/" && (request.headers.get("accept") ?? "").includes("application/nostr+json")))
+    if (!staticInfo && request.method !== "OPTIONS" && !this.bindTenant(request)) {
+      return new Response("not found", { status: 404 })
+    }
+
     // CORS preflight
     if (request.method === "OPTIONS") {
       return new Response(null, {
@@ -459,6 +535,7 @@ export class NostrRelayDO implements DurableObject {
           request.method,
           hasPayloadTag ? bodyText : undefined
         )
+        this.rejectReplayedToken(event.id)
         return event.pubkey
       } catch (error) {
         throw new HttpError(401, `NIP-98: ${(error as Error).message}`)
@@ -473,6 +550,19 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
+   * NIP-98 tokens are single use within this tenant: a token's event id is
+   * remembered for twice the validity window, and a second use is a replay.
+   * The set lives in this tenant's own store, so hosts never share slots.
+   */
+  private rejectReplayedToken(eventId: string): void {
+    const now = Math.floor(Date.now() / 1000)
+    this.sql.exec("DELETE FROM nip98_seen WHERE seen_at < ?", now - 2 * NIP98_WINDOW_SECONDS)
+    const seen = this.sql.exec("SELECT 1 FROM nip98_seen WHERE id = ?", eventId).toArray()
+    if (seen.length > 0) throw new Error("replay: NIP-98 token already used")
+    this.sql.exec("INSERT INTO nip98_seen (id, seen_at) VALUES (?, ?)", eventId, now)
+  }
+
+  /**
    * GET /.well-known/nostr.json?name=: names resolve from each author's newest
    * kind:0 `nip05` handle, and only when the handle's domain is this host. A
    * newer kind:0 with another (or no) handle therefore clears the mapping.
@@ -480,6 +570,7 @@ export class NostrRelayDO implements DurableObject {
   private handleNip05(url: URL): Response {
     const name = (url.searchParams.get("name") ?? "").toLowerCase()
     const names: Record<string, string> = {}
+    const relays: Record<string, string[]> = {}
     if (isValidNip05Name(name)) {
       const host = url.hostname.toLowerCase()
       // Prefilter on the full handle so profiles claiming the same name on
@@ -487,17 +578,21 @@ export class NostrRelayDO implements DurableObject {
       const rows = this.sql
         .exec(
           `SELECT pubkey, content FROM events e
-           WHERE kind = 0 AND content LIKE ? ESCAPE '\\'
+           WHERE kind = 0 AND instr(lower(content), ?) > 0
              AND created_at = (SELECT MAX(created_at) FROM events WHERE kind = 0 AND pubkey = e.pubkey)
            ORDER BY created_at ASC, pubkey ASC
            LIMIT 50`,
-          `%${escapeLike(`${name}@${host}`)}%`
+          `${name}@${host}`
         )
         .toArray() as Array<{ pubkey: string; content: string }>
       const claimant = rows.find((row) => claimsNip05(row.content, name, host))
-      if (claimant !== undefined) names[name] = claimant.pubkey
+      if (claimant !== undefined) {
+        names[name] = claimant.pubkey
+        // Advertise this host's own relay URL, never another tenant's.
+        relays[claimant.pubkey] = [`${url.protocol === "https:" ? "wss" : "ws"}://${url.host}`]
+      }
     }
-    return this.jsonResponse({ names })
+    return this.jsonResponse({ names, relays })
   }
 
   /** POST /api/invites/claim: authenticated, but no code can verify yet. */

@@ -92,7 +92,7 @@ export const verifyAuthEvent = (
     const eventRelayUrl = normalizeRelayUrl(relayTag[1])
     const normalizedRelayUrls = relayUrls.map(normalizeRelayUrl)
     if (!normalizedRelayUrls.some((url) => urlsMatch(url, eventRelayUrl))) {
-      return { valid: false, error: "invalid: relay URL mismatch" }
+      return { valid: false, error: "auth-required: NIP-42 verification failed: relay URL mismatch" }
     }
 
     // Verify signature

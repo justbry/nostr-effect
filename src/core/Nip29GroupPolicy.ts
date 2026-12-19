@@ -873,7 +873,8 @@ export class GroupPolicyEngine {
     const g = this.groups.get(groupId)
     if (!g || g.deleted) {
       // Unknown group id: owned relay rejects rather than creating open writes.
-      return { admit: false, reason: "restricted: group not found" }
+      // Same reason as a non-member, so a write cannot probe which groups exist.
+      return { admit: false, reason: "restricted: not a channel member" }
     }
     if (g.isRestricted && !g.members.has(event.pubkey)) {
       return {
