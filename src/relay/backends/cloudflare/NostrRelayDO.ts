@@ -624,7 +624,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = this.withSummaryOverlay(raw, result.responses)
+    const events = this.readableBy(this.withSummaryOverlay(raw, result.responses), pubkey)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -709,7 +709,8 @@ export class NostrRelayDO implements DurableObject {
       await this.persistConnectionState(connectionId, raw, result.responses)
 
       // Send responses to this connection
-      for (const response of this.withSummaryOverlay(raw, result.responses)) {
+      const viewer = this.authenticatedPubkey(connectionId)
+      for (const response of this.readableBy(this.withSummaryOverlay(raw, result.responses), viewer)) {
         ws.send(JSON.stringify(response))
       }
 
@@ -838,6 +839,24 @@ export class NostrRelayDO implements DurableObject {
     return undefined
   }
 
+  /** The pubkey a WebSocket connection authenticated as (persisted, so it survives hibernation). */
+  private authenticatedPubkey(connectionId: string): string | undefined {
+    const rows = this.sql
+      .exec<{ pubkey: string }>("SELECT pubkey FROM ws_auth WHERE conn_id = ?", connectionId)
+      .toArray()
+    return rows[0]?.pubkey
+  }
+
+  /** Drop EVENT frames the viewer may not read: private channels are members-only. */
+  private readableBy(
+    responses: readonly RelayMessage[],
+    viewer: string | undefined
+  ): readonly RelayMessage[] {
+    return responses.filter(
+      (r) => r[0] !== "EVENT" || this.nip29.canRead(r[2] as unknown as NostrEvent, viewer)
+    )
+  }
+
   /**
    * Add computed kind:39005 summaries to a REQ's responses, ahead of EOSE.
    * Other frames and filters that cannot match 39005 pass through unchanged.
@@ -935,7 +954,7 @@ export class NostrRelayDO implements DurableObject {
   private broadcastEvents(broadcasts: readonly BroadcastMessage[]): void {
     for (const broadcast of broadcasts) {
       const ws = this.getWebSocketByConnectionId(broadcast.connectionId)
-      if (ws) {
+      if (ws && this.nip29.canRead(broadcast.event, this.authenticatedPubkey(broadcast.connectionId))) {
         const message: RelayMessage = [
           "EVENT",
           broadcast.subscriptionId,
