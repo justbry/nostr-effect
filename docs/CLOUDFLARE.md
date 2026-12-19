@@ -227,10 +227,12 @@ is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
 RELAY_PRIVATE_KEY=<64 hex> RELAY_URLS=wss://your.relay just cf-deploy   # needs Cloudflare credentials; `just cf-plan` previews it
 ```
 
-- The Worker keeps the script name `nostr-relay` from the old `wrangler.toml`, so
-  a deploy targets the existing Worker rather than a new one. This has not been
-  tested against a live account: run the first deploy on a throwaway stage and
-  confirm the Durable Object storage carries over before pointing production at it.
+- Only the `prod` stage uses the script name `nostr-relay` (the name `wrangler.toml`
+  deployed), so a prod deploy targets that Worker. Every other stage gets a name
+  Alchemy derives from the stack and stage, so a test stage (`--stage test_$USER`)
+  cannot touch the production Worker or its Durable Object storage. Neither path
+  has been tested against a live account; before the first prod deploy, confirm
+  whether a `nostr-relay` Worker exists and that its storage carries over.
 - Set `RELAY_PRIVATE_KEY` to the existing key. Left unset, the Durable Object keeps
   its own generated key; a fresh one changes the relay identity.
 - `alchemy deploy` refuses to run with `DEV_PUBKEY_HEADER` set.
@@ -249,15 +251,9 @@ and releases. A cold `cargo build` of the Buzz test client is not in the 80s.
 
 ### Testing a deploy
 
-**The Worker name is pinned to `nostr-relay` in `alchemy.run.ts`, so every stage
-targets that one script. A "throwaway" stage is not isolated from production:**
-deploying `test_$USER` would create, or take over, the same Worker and its
-Durable Object storage. Before testing a deploy on an account that has (or will
-have) the real relay, change `name` to a unique test value on a scratch branch.
-Alchemy's local state (`Alchemy.localState()`, under `.alchemy/`) does not
-protect you from this, because Cloudflare resolves the name.
-
-With a unique name:
+Use a throwaway stage. Only `prod` pins the Worker name `nostr-relay`, so a
+`test_$USER` stage gets its own derived Worker name and cannot touch the
+production Worker or its Durable Object storage. Never test with `--stage prod`.
 
 ```bash
 KEY=$(openssl rand -hex 32)   # keep it out of history and logs; or put it in .env
