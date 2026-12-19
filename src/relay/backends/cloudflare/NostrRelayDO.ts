@@ -720,12 +720,18 @@ export class NostrRelayDO implements DurableObject {
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
-    this.broadcastEvents(result.broadcasts)
+    await this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Buzz answers 400 for refusals (a duplicate stays 200, accepted false).
     const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], ok[3])
     return this.jsonResponse(
-      { event_id: ok[1], accepted: ok[2], message: answer.message },
+      // A 400 carries `error` like every other HTTP error from this relay.
+      {
+        event_id: ok[1],
+        accepted: ok[2],
+        message: answer.message,
+        ...(answer.status === 400 ? { error: answer.message } : {}),
+      },
       answer.status
     )
   }
@@ -850,6 +856,7 @@ export class NostrRelayDO implements DurableObject {
       )
 
       await this.persistConnectionState(connectionId, raw, result.responses)
+      this.recordOwnerAttestation(raw, result.responses)
 
       // Send responses to this connection
       const viewer = this.authenticatedPubkey(connectionId)
@@ -858,7 +865,7 @@ export class NostrRelayDO implements DurableObject {
       }
 
       // Broadcast to matching subscriptions
-      this.broadcastEvents(result.broadcasts)
+      await this.broadcastEvents(result.broadcasts)
       // A duplicate is OK=true too; re-running side effects on it would let a
       // replayed event make the relay post again.
       if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
@@ -1100,6 +1107,20 @@ export class NostrRelayDO implements DurableObject {
     }
   }
 
+  /** NIP-OA: remember the owner a successful NIP-42 AUTH attested for its agent. */
+  private recordOwnerAttestation(raw: string, responses: readonly RelayMessage[]): void {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      if (!Array.isArray(frame) || frame[0] !== "AUTH") return
+      const event = frame[1] as { id?: unknown } | null
+      if (typeof event !== "object" || event === null) return
+      if (!responses.some((r) => r[0] === "OK" && r[1] === event.id && r[2] === true)) return
+      this.nip29.recordOwnerAttestation(event as NostrEvent)
+    } catch {
+      // A malformed attestation never fails the handshake.
+    }
+  }
+
   private acceptedEvent(raw: string): NostrEvent | undefined {
     try {
       const frame: unknown = JSON.parse(raw)
@@ -1138,7 +1159,7 @@ export class NostrRelayDO implements DurableObject {
           return yield* manager.getMatchingSubscriptions(event)
         })
       )
-      this.broadcastEvents(
+      await this.broadcastEvents(
         subs.map((sub) => ({
           connectionId: sub.connectionId,
           subscriptionId: sub.subscriptionId,
@@ -1151,7 +1172,7 @@ export class NostrRelayDO implements DurableObject {
   /**
    * Broadcast events to matching subscriptions
    */
-  private broadcastEvents(broadcasts: readonly BroadcastMessage[]): void {
+  private async broadcastEvents(broadcasts: readonly BroadcastMessage[]): Promise<void> {
     for (const broadcast of broadcasts) {
       const ws = this.getWebSocketByConnectionId(broadcast.connectionId)
       if (ws && this.nip29.canRead(broadcast.event, this.authenticatedPubkey(broadcast.connectionId))) {

@@ -29,6 +29,7 @@ import {
   GROUP_ADMINS_KIND,
   GROUP_CREATE_GROUP_KIND,
   GROUP_DELETE_EVENT_KIND,
+  GROUP_DELETE_GROUP_KIND,
   GROUP_EDIT_METADATA_KIND,
   GROUP_JOIN_REQUEST_KIND,
   GROUP_LEAVE_REQUEST_KIND,
@@ -46,6 +47,17 @@ import type { SqlStorage } from "./DoSqliteStore.js"
 import { matchesFilter } from "../../core/FilterMatcher.js"
 import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
+import {
+  AUTHOR_ONLY_KINDS,
+  checkDeletion,
+  checkEdit,
+  isAuthorOnlyEvent,
+  isReadableBy,
+  verifyOwnerAttestation,
+  type GuardEnv,
+} from "./DoGuards.js"
+import { schnorr } from "@noble/curves/secp256k1"
+import { sha256 } from "@noble/hashes/sha256"
 
 const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
 
@@ -236,6 +248,18 @@ export interface DoNip29Host {
    * thread summaries for live delivery.
    */
   readonly runWorkflows: (event: NostrEvent) => void
+  /** Whether `viewer` may read `event` (author-only kinds and their deletions are author-only). */
+  readonly isReadableBy: (event: NostrEvent, viewer: string | undefined) => boolean
+  /**
+   * How many stored events matching `filters` exist that `viewer` may not
+   * read, so a COUNT can leave them out.
+   */
+  readonly hiddenCount: (filters: readonly unknown[], viewer: string | undefined) => number
+  /**
+   * Record the owner a NIP-42 AUTH event attests with a NIP-OA `auth` tag. The
+   * first attestation for an agent wins; later ones are ignored.
+   */
+  readonly recordOwnerAttestation: (authEvent: NostrEvent) => void
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
   /**
@@ -766,6 +790,60 @@ export const createDoNip29Host = (
     return archived.delete(groupId)
   }
 
+  const lookupEvent = (id: string): NostrEvent | undefined => {
+    if (!/^[0-9a-f]{64}$/i.test(id)) return undefined
+    const [found] = run(eventStore.queryEvents([{ ids: [id.toLowerCase()], limit: 1 } as never]))
+    return found as NostrEvent | undefined
+  }
+  sql.exec("CREATE TABLE IF NOT EXISTS agent_owners (agent TEXT PRIMARY KEY, owner TEXT NOT NULL)")
+  const guardEnv: GuardEnv = {
+    getEvent: lookupEvent,
+    getGroup: (id) => {
+      const group = bundle.engine.getGroup(id)
+      if (!group || group.deleted) return undefined
+      return {
+        isPrivate: group.isPrivate,
+        archived: archived.has(id),
+        isMember: (pubkey) => group.members.has(pubkey),
+        isAdmin: (pubkey) => {
+          const roles = group.members.get(pubkey)?.roles ?? []
+          return roles.includes("owner") || roles.includes("admin")
+        },
+      }
+    },
+    isAgentOwner: (agent, owner) =>
+      sql
+        .exec<{ owner: string }>("SELECT owner FROM agent_owners WHERE agent = ?", agent)
+        .toArray()[0]?.owner === owner,
+  }
+
+  /** Whether `actor` owns an agent holding the owner role in `groupId` (NIP-OA). */
+  const ownsChannelOwnerAgent = (groupId: string | undefined, actor: string): boolean => {
+    const group = groupId === undefined ? undefined : bundle.engine.getGroup(groupId)
+    if (!group || group.deleted) return false
+    return [...group.members.values()].some(
+      (m) => m.roles.includes("owner") && guardEnv.isAgentOwner(m.pubkey, actor)
+    )
+  }
+
+  /**
+   * Events the engine's own permission check must not refuse because the NIP-OA
+   * owner of the author acts without being a channel member, after the guard
+   * has already decided they may: kind:9002 and 9008 on a channel an owned
+   * agent owns, and kind:40003 editing an owned agent's message.
+   */
+  const ownerActs = (event: NostrEvent): boolean => {
+    if (event.kind === GROUP_EDIT_METADATA_KIND || event.kind === GROUP_DELETE_GROUP_KIND) {
+      return ownsChannelOwnerAgent(getHTag(event), event.pubkey)
+    }
+    if (event.kind === 40003) {
+      const targetId = event.tags.find((t) => t[0] === "e" && t[1])?.[1]
+      const target = targetId === undefined ? undefined : lookupEvent(targetId)
+      return target !== undefined && target.pubkey !== event.pubkey
+    }
+    return false
+  }
+
   const pending: NostrEvent[] = []
   const emitNotification = (
     kind: number,
@@ -854,7 +932,7 @@ export const createDoNip29Host = (
       const ids = event.tags.filter((t) => t[0] === "e" && t[1]).map((t) => t[1] as string)
       if (ids.length > 0) {
         for (const target of run(eventStore.queryEvents([{ ids, limit: MAX_THREAD_EVENTS } as never]))) {
-          if (event.kind === GROUP_DELETE_EVENT_KIND || target.pubkey === event.pubkey) {
+          if (event.kind === GROUP_DELETE_EVENT_KIND || checkDeletion(guardEnv, event) === undefined) {
             add(getHTag(target), target.tags)
           }
         }
@@ -929,15 +1007,25 @@ export const createDoNip29Host = (
     }
   }
 
-  const lookupEvent = (id: string): NostrEvent | undefined =>
-    run(eventStore.queryEvents([{ ids: [id], limit: 1 } as never])).find((e) => e.id === id)
-
   /** Buzz-specific authorization; undefined means "no opinion, the engine decides". */
   const evaluate = (event: NostrEvent): Verdict | undefined => {
     const malformed = validateSharedGatedEnvelope(event)
     if (malformed !== undefined) return { reject: malformed }
     if (BUZZ_KINDS.has(event.kind)) return buzzRules(bundle.engine, event, channelAddPolicy)
-    if (event.kind === GROUP_DELETE_EVENT_KIND) return deleteRules(bundle.engine, event, lookupEvent)
+    if (event.kind === GROUP_DELETE_EVENT_KIND) {
+      // The guard decides who may redact (author, channel admin, the author's
+      // NIP-OA owner) with its non-revealing denial; `deleteRules` then adds the
+      // Buzz channel and protected-kind checks for everyone but an owner acting
+      // for their agent, who is not a channel member.
+      const denied = checkDeletion(guardEnv, event)
+      if (denied !== undefined) return { reject: denied }
+      const target = lookupEvent(event.tags.find((t) => t[0] === "e" && t[1])?.[1] ?? "")
+      if (target !== undefined && target.pubkey !== event.pubkey) {
+        const group = bundle.engine.getGroup(getHTag(event) ?? "")
+        if (!isElevated(memberRole(group?.members.get(event.pubkey)?.roles))) return undefined
+      }
+      return deleteRules(bundle.engine, event, lookupEvent)
+    }
     if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event, channelAddPolicy)
     if (event.kind === GROUP_JOIN_REQUEST_KIND) return joinRules(bundle.engine, event)
     return undefined
@@ -951,7 +1039,7 @@ export const createDoNip29Host = (
           ? { action: "reject" as const, reason: verdict.reject }
           : { action: "reject" as const, reason: "restricted: ignored" }
       }
-      if (ENGINE_SKIPPED_KINDS.has(event.kind)) return { action: "store" as const, event }
+      if (ENGINE_SKIPPED_KINDS.has(event.kind) || ownerActs(event)) return { action: "store" as const, event }
       const decision = bundle.engine.admitEvent(event)
       return decision.admit
         ? { action: "store" as const, event }
@@ -973,10 +1061,26 @@ export const createDoNip29Host = (
     if (verdict !== undefined) {
       return Effect.succeed("reject" in verdict ? Reject(verdict.reject) : Shadow)
     }
+    if (ctx.event.kind === GROUP_DELETE_EVENT_KIND) {
+      // `evaluate` already applied the Buzz role rules; the guard adds the
+      // author-only, archived and exactly-one-target rules.
+      const denied = checkDeletion(guardEnv, ctx.event)
+      return Effect.succeed(denied === undefined ? Accept : Reject(denied))
+    }
     if (ENGINE_SKIPPED_KINDS.has(ctx.event.kind)) return Effect.succeed(Accept)
     if (H_TAG_REQUIRED_KINDS.has(ctx.event.kind) && getHTag(ctx.event) === undefined) {
       return Effect.succeed(Reject("invalid: group messages require an h tag"))
     }
+    if (ctx.event.kind === 5 || ctx.event.kind === GROUP_DELETE_EVENT_KIND) {
+      const denied = checkDeletion(guardEnv, ctx.event)
+      if (denied !== undefined) return Effect.succeed(Reject(denied))
+      if (ctx.event.kind === GROUP_DELETE_EVENT_KIND) return Effect.succeed(Accept)
+    }
+    if (ctx.event.kind === 40003) {
+      const denied = checkEdit(guardEnv, ctx.event)
+      if (denied !== undefined) return Effect.succeed(Reject(denied))
+    }
+    if (ownerActs(ctx.event)) return Effect.succeed(Accept)
     const decision = bundle.engine.admitEvent(ctx.event)
     return Effect.succeed(decision.admit ? Accept : Reject(decision.reason))
   }
@@ -992,6 +1096,8 @@ export const createDoNip29Host = (
   }
 
   const canRead = (event: NostrEvent, viewer: string | undefined): boolean => {
+    // Author-only kinds, and deletions of them, never reach another reader.
+    if (!isReadableBy(event, viewer)) return false
     if (isUnsharedForeign(event, viewer)) return false
     const groupId = (PROJECTION_KINDS as readonly number[]).includes(event.kind)
       ? tagValue(event, "d")
@@ -1015,6 +1121,14 @@ export const createDoNip29Host = (
     // State changes are applied only after the original event is stored, so a
     // duplicate or failed write never changes the engine without a durable event.
     postStoreHook: (event) => {
+      if (event.kind === 5) {
+        // The core handler deletes only the sender's own targets; the guard has
+        // also admitted a NIP-OA owner deleting their agent's event.
+        const targetId = event.tags.find((t) => t[0] === "e" && t[1])?.[1]
+        const target = targetId === undefined ? undefined : lookupEvent(targetId)
+        if (target === undefined || target.pubkey === event.pubkey) return Effect.void
+        return eventStore.deleteEvent(target.id as never).pipe(Effect.asVoid)
+      }
       if (event.kind === GROUP_DELETE_EVENT_KIND) {
         return Effect.try({
           try: () => deleteTargets(event),
@@ -1081,5 +1195,31 @@ export const createDoNip29Host = (
     threadSummariesForFilter,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
+    recordOwnerAttestation: (authEvent) => {
+      const owner = verifyOwnerAttestation(authEvent, (sig, message, ownerHex) => {
+        try {
+          return schnorr.verify(sig, sha256(new TextEncoder().encode(message)), ownerHex)
+        } catch {
+          return false
+        }
+      })
+      if (owner === undefined) return
+      sql.exec("INSERT OR IGNORE INTO agent_owners (agent, owner) VALUES (?, ?)", authEvent.pubkey, owner)
+    },
+    isReadableBy: (event, viewer) => isReadableBy(event, viewer),
+    hiddenCount: (filters, viewer) => {
+      const hidden = new Set<string>()
+      for (const raw of filters) {
+        if (typeof raw !== "object" || raw === null) continue
+        const { limit: _limit, search: _search, ...rest } = raw as Record<string, unknown>
+        const asked = Array.isArray(rest["kinds"]) ? (rest["kinds"] as number[]) : undefined
+        const kinds = [5, ...AUTHOR_ONLY_KINDS].filter((k) => asked === undefined || asked.includes(k))
+        if (kinds.length === 0) continue
+        for (const e of run(eventStore.queryEvents([{ ...rest, kinds } as never]))) {
+          if (isAuthorOnlyEvent(e) && e.pubkey !== viewer) hidden.add(e.id)
+        }
+      }
+      return hidden.size
+    },
   }
 }
