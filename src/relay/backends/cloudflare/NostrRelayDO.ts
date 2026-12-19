@@ -64,6 +64,7 @@ import {
   isActor,
   parseHeadArg,
   parseRefsArg,
+  isValidRepoName,
   parseUpdatesArg,
   publishableRefs,
   type GitRepos,
@@ -555,6 +556,7 @@ export class NostrRelayDO implements DurableObject {
     repo: string,
     channel: string
   ): { code: "not_authorized" | GitConflict; message: string } | undefined {
+    if (!isValidRepoName(repo)) return { code: "invalid_name", message: "repo name is not allowed" }
     const role = this.nip29.gitFacts.roleIn(channel, owner)
     if (role !== "owner" && role !== "admin" && role !== "bot") {
       return { code: "not_authorized", message: "the announcement author holds no owner, admin or bot role in the channel" }
@@ -590,7 +592,11 @@ export class NostrRelayDO implements DurableObject {
     const a = this.asAnnouncement(event)
     if (a === undefined) return undefined
     const binding = resolveRepoBinding(a.tags)
-    if (binding.type === "not_bound") return undefined
+    if (binding.type === "not_bound") {
+      return this.gitRepos.get(a.owner, a.repo) === undefined
+        ? undefined
+        : "blocked: channel_rebind: repo is bound to a channel; an announcement without its buzz-channel tag is refused"
+    }
     if (binding.type === "broken") return "invalid: the first buzz-channel tag must carry a channel UUID"
     const refusal = this.bindingRefusal(a.owner, a.repo, binding.channelId)
     return refusal === undefined ? undefined : `blocked: ${refusal.code}: ${refusal.message}`
@@ -611,11 +617,21 @@ export class NostrRelayDO implements DurableObject {
       const refusal = this.bindingRefusal(a.owner, a.repo, channel)
       if (refusal !== undefined) {
         console.error(`git: 30617 for ${a.owner}/${a.repo} left unbound: ${refusal.code}`)
+        this.countBindFailure(a.owner, a.repo, refusal.code)
         return
       }
       this.gitRepos.create(a.owner, a.repo, channel)
     } catch (error) {
       console.error(`git: binding ${a.owner}/${a.repo} failed: ${(error as Error).message}`)
+      this.countBindFailure(a.owner, a.repo, "error")
+    }
+  }
+
+  private countBindFailure(owner: string, repo: string, reason: string): void {
+    try {
+      this.gitRepos.recordBindFailure(owner, repo, reason)
+    } catch (error) {
+      console.error(`git: counting the bind failure for ${owner}/${repo} failed: ${(error as Error).message}`)
     }
   }
 
@@ -655,10 +671,20 @@ export class NostrRelayDO implements DurableObject {
         skip("broken_channel_tag", "the first buzz-channel tag does not carry a channel UUID")
         continue
       }
+      if (!isValidRepoName(a.d)) {
+        skip("invalid_name", "the repo name is not allowed")
+        continue
+      }
+      const role = this.nip29.gitFacts.roleIn(binding.channelId, owner)
+      if (role !== "owner" && role !== "admin" && role !== "bot") {
+        skip("no_role", "the announcement author holds no owner, admin or bot role in the channel")
+        continue
+      }
       if (this.gitRepos.get(owner, a.d) === undefined) {
-        const owners = candidates.get(a.d) ?? new Set<string>()
+        const key = a.d.toLowerCase()
+        const owners = candidates.get(key) ?? new Set<string>()
         owners.add(owner)
-        candidates.set(a.d, owners)
+        candidates.set(key, owners)
       }
       pending.push({ owner, repo: a.d, channel: binding.channelId, eventId: a.id })
     }
@@ -671,16 +697,22 @@ export class NostrRelayDO implements DurableObject {
         alreadyBound.push({ owner: p.owner, repo: p.repo, channel: p.channel })
         continue
       }
-      if ((candidates.get(p.repo)?.size ?? 0) > 1 && row === undefined) {
-        skip("name_contested", "more than one owner announced this name and none is bound yet")
-        continue
-      }
       const refusal = this.bindingRefusal(p.owner, p.repo, p.channel)
       if (refusal !== undefined) {
         skip(refusal.code === "not_authorized" ? "no_role" : refusal.code, refusal.message)
         continue
       }
-      this.gitRepos.create(p.owner, p.repo, p.channel)
+      if (row === undefined && (candidates.get(p.repo.toLowerCase())?.size ?? 0) > 1) {
+        skip("name_contested", "more than one owner announced this name and none is bound yet")
+        continue
+      }
+      try {
+        this.gitRepos.create(p.owner, p.repo, p.channel)
+      } catch (error) {
+        this.countBindFailure(p.owner, p.repo, "error")
+        skip("bind_failed", (error as Error).message)
+        continue
+      }
       bound.push({ owner: p.owner, repo: p.repo, channel: p.channel })
     }
     return { bound, alreadyBound, skipped }
@@ -1148,6 +1180,7 @@ export class NostrRelayDO implements DurableObject {
         if (channel === undefined) return this.jsonResponse({ error: "no live bound announcement" }, 409)
         const refusal = this.bindingRefusal(owner, repo, channel)
         if (refusal?.code === "not_authorized") return this.jsonResponse({ error: refusal.code, message: refusal.message }, 403)
+        if (refusal?.code === "invalid_name") return this.jsonResponse({ error: refusal.code, message: refusal.message }, 400)
         if (refusal !== undefined) return this.jsonResponse({ error: refusal.code, message: refusal.message }, 409)
         return this.jsonResponse({ ok: true, result: this.gitRepos.create(owner, repo, channel) })
       }

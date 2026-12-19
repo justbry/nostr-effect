@@ -15,7 +15,7 @@
 import type { Admission, AttestationInput, Env } from "./NostrRelayDO.js"
 import type { RepoAccess } from "./DoGitAccess.js"
 import { isHexPubkey } from "./DoMembership.js"
-import { isActor, type BackfillResult, parseHeadArg, parseRefsArg, parseUpdatesArg, type RefUpdate } from "./DoGitRepos.js"
+import { isActor, isValidRepoName, type BackfillResult, parseHeadArg, parseRefsArg, parseUpdatesArg, type RefUpdate } from "./DoGitRepos.js"
 import { parseAllowedHosts, tenantKey } from "./Tenant.js"
 
 /** Path the Durable Object answers admission questions on. Never routable from outside. */
@@ -175,6 +175,7 @@ const checkRepo = (args: GitRepoArgs, label: string): { owner: string; repo: str
   if (typeof args.tenant !== "string" || args.tenant.trim() === "") throw new Error(`${label}: tenant required`)
   if (typeof args.owner !== "string" || !isHexPubkey(args.owner.toLowerCase())) throw new Error(`${label}: owner must be 64 hex`)
   if (typeof args.repo !== "string" || args.repo === "") throw new Error(`${label}: repo required`)
+  if (!isValidRepoName(args.repo)) throw new Error(`${label}: repo name is not allowed`)
   return { owner: args.owner.toLowerCase(), repo: args.repo }
 }
 

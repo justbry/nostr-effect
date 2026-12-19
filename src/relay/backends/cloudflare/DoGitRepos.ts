@@ -16,7 +16,7 @@
 import type { SqlStorage } from "./DoSqliteStore.js"
 
 /** A stable code in the message of every refusal the Durable Object answers with 409. */
-export type GitConflict = "name_taken" | "channel_rebind"
+export type GitConflict = "name_taken" | "channel_rebind" | "invalid_name"
 
 export class GitConflictError extends Error {
   constructor(
@@ -50,6 +50,8 @@ export interface BackfillSkip {
     | "channel_rebind"
     | "name_taken"
     | "name_contested"
+    | "invalid_name"
+    | "bind_failed"
   readonly message: string
 }
 
@@ -86,10 +88,14 @@ export interface RefAlert {
 export interface GitRepos {
   get(owner: string, repo: string): GitRepoRow | undefined
   list(): readonly GitRepoRow[]
-  /** What {@link GitRepos.create} would do, writing nothing. Throws {@link GitConflictError} for a rebind or a taken name. */
+  /** What {@link GitRepos.create} would do, writing nothing. Throws {@link GitConflictError} for a rebind, a taken name or a name the rule refuses. */
   check(owner: string, repo: string, channel: string): "created" | "exists"
   /** Writes the binding row and the name; idempotent for the same channel and owner. Throws {@link GitConflictError}. */
   create(owner: string, repo: string, channel: string, nowSec?: number): "created" | "exists"
+  /** Owner holding `repo` in the tenant-wide name registry, compared ignoring case. */
+  holder(repo: string): string | undefined
+  /** Counts a binding that failed after its 30617 was stored. */
+  recordBindFailure(owner: string, repo: string, reason: string, nowSec?: number): void
   recordPublished(owner: string, repo: string, eventId: string, refs: Readonly<Record<string, string>>, nowSec?: number): void
   lastPublished(owner: string, repo: string): Record<string, string>
   appendLog(owner: string, repo: string, actor: string, updates: readonly RefUpdate[], nowSec?: number): readonly RefAlert[]
@@ -101,6 +107,13 @@ const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const ZERO_OID = /^0+$/
 const HEX64 = /^[0-9a-f]{64}$/
 const HEX40 = /^[0-9a-fA-F]{40}$/
+const REPO_NAME = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/
+const UUID_IN_NAME = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+const LONG_HEX_IN_NAME = /[0-9a-f]{64,}/i
+
+/** The repo-name rule of the git gateway (`stacks/git-gateway/cache.ts` `isValidRepoName`), kept identical. */
+export const isValidRepoName = (name: string): boolean =>
+  REPO_NAME.test(name) && !name.includes("..") && !name.endsWith(".git") && !UUID_IN_NAME.test(name) && !LONG_HEX_IN_NAME.test(name)
 
 /** Most updates one `appendRefLog` call may carry. */
 export const MAX_LOG_UPDATES = 500
@@ -117,6 +130,9 @@ export const initGitSchema = (sql: SqlStorage): void => {
   )
   sql.exec(
     "CREATE TABLE IF NOT EXISTS git_repo_names (d TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL)"
+  )
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS git_bind_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, d TEXT NOT NULL, reason TEXT NOT NULL, ts INTEGER NOT NULL)"
   )
   sql.exec(
     "CREATE TABLE IF NOT EXISTS git_published (owner TEXT NOT NULL, d TEXT NOT NULL, event_id TEXT NOT NULL, refs TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (owner, d))"
@@ -156,7 +172,11 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
       )
       .toArray()[0]?.new
 
+  const holder = (repo: string): string | undefined =>
+    sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE lower(d) = lower(?) ORDER BY created ASC, d ASC", repo).toArray()[0]?.owner
+
   const check = (owner: string, repo: string, channel: string): "created" | "exists" => {
+    if (!isValidRepoName(repo)) throw new GitConflictError("invalid_name", "repo name is not allowed")
     const existing = get(owner, repo)
     if (existing !== undefined) {
       if (existing.channel !== channel) {
@@ -164,8 +184,8 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
       }
       return "exists"
     }
-    const name = sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE d = ?", repo).toArray()[0]
-    if (name !== undefined && name.owner !== owner) {
+    const held = holder(repo)
+    if (held !== undefined && held !== owner) {
       throw new GitConflictError("name_taken", "repo name is already taken by another owner")
     }
     return "created"
@@ -181,12 +201,15 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
     check,
     create: (owner, repo, channel, nowSec = unixNow()) => {
       if (check(owner, repo, channel) === "exists") return "exists"
-      const name = sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE d = ?", repo).toArray()[0]
-      if (name === undefined) {
+      if (holder(repo) === undefined) {
         sql.exec("INSERT INTO git_repo_names (d, owner, created) VALUES (?, ?, ?)", repo, owner, nowSec)
       }
       sql.exec("INSERT INTO git_repos (owner, d, channel, created) VALUES (?, ?, ?, ?)", owner, repo, channel, nowSec)
       return "created"
+    },
+    holder,
+    recordBindFailure: (owner, repo, reason, nowSec = unixNow()) => {
+      sql.exec("INSERT INTO git_bind_failures (owner, d, reason, ts) VALUES (?, ?, ?, ?)", owner, repo, reason, nowSec)
     },
     recordPublished: (owner, repo, eventId, refs, nowSec = unixNow()) => {
       sql.exec(
@@ -303,14 +326,16 @@ export const parseUpdatesArg = (updates: unknown): RefUpdate[] => {
     if (typeof u["ref"] !== "string" || !u["ref"].startsWith("refs/") || u["ref"].length > 256 || /\s/.test(u["ref"])) {
       throw new GitArgError(`updates[${i}].ref must be a ref name`)
     }
-    if (!isOid(u["old"])) throw new GitArgError(`updates[${i}].old must be a hex object id`)
-    if (!isOid(u["new"])) throw new GitArgError(`updates[${i}].new must be a hex object id`)
-    if (u["old"].length !== u["new"].length) throw new GitArgError(`updates[${i}]: old and new differ in length`)
+    const oldOid = typeof u["old"] === "string" ? u["old"].toLowerCase() : u["old"]
+    const newOid = typeof u["new"] === "string" ? u["new"].toLowerCase() : u["new"]
+    if (!isOid(oldOid)) throw new GitArgError(`updates[${i}].old must be a hex object id`)
+    if (!isOid(newOid)) throw new GitArgError(`updates[${i}].new must be a hex object id`)
+    if (oldOid.length !== newOid.length) throw new GitArgError(`updates[${i}]: old and new differ in length`)
     const ancestor = u["ancestor"]
     if (ancestor !== undefined && ancestor !== null && typeof ancestor !== "boolean") {
       throw new GitArgError(`updates[${i}].ancestor must be a boolean or null`)
     }
-    return { ref: u["ref"], old: u["old"], new: u["new"], ancestor: ancestor ?? null }
+    return { ref: u["ref"], old: oldOid, new: newOid, ancestor: ancestor ?? null }
   })
 }
 

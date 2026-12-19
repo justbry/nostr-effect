@@ -5,9 +5,11 @@ import { afterEach, describe, expect, test, vi } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { NostrRelayDO } from "./NostrRelayDO.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
-import { parseHeadArg, parseRefsArg, parseUpdatesArg, publishableRefs } from "./DoGitRepos.js"
+import { isValidRepoName, parseHeadArg, parseRefsArg, parseUpdatesArg, publishableRefs } from "./DoGitRepos.js"
+import worker from "./worker.js"
 import {
   GIT_CALL_PATHS,
+  INTERNAL_HEADER,
   isInternalPath,
   requestAppendRefLog,
   requestBackfillBindings,
@@ -882,14 +884,14 @@ describe("backfillBindings (one-off, for 30617s the relay held before ingest bou
     expect(rows(s, "git_repo_names").map((r) => r["d"])).toEqual(["solo"])
   })
 
-  test("a contested name loses to an owner who already holds it", async () => {
+  test("a name an owner already holds is name_taken for rivals, checked before contested", async () => {
     const s = setup()
     const ch = await channel(s)
     await announce(s, author, ch, "dup")
     plantAnnounce(s, admin, ch, "dup")
     plantAnnounce(s, relayOwner, ch, "dup")
     const result = await backfill(s)
-    expect(result.skipped.map((k) => k.reason)).toEqual(["name_contested", "name_contested"])
+    expect(result.skipped.map((k) => k.reason)).toEqual(["name_taken", "name_taken"])
     expect(rows(s, "git_repo_names")).toMatchObject([{ d: "dup", owner: pk(author) }])
   })
 
@@ -904,6 +906,43 @@ describe("backfillBindings (one-off, for 30617s the relay held before ingest bou
     expect(second.bound).toEqual([])
     expect(second.alreadyBound.map((b) => b.repo).sort()).toEqual(first.bound.map((b) => b.repo).sort())
     expect(second.skipped).toEqual(first.skipped)
+  })
+
+  test("a rival without a role in the channel does not make a name contested", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    plantAnnounce(s, author, ch, "dup")
+    plantAnnounce(s, outsider, ch, "dup")
+    const result = await backfill(s)
+    expect(result.bound).toMatchObject([{ owner: pk(author), repo: "dup" }])
+    expect(result.skipped).toMatchObject([{ owner: pk(outsider), repo: "dup", reason: "no_role" }])
+  })
+
+  test("names that differ only in case are one contested name; a bad name is skipped invalid_name", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    plantAnnounce(s, author, ch, "Dup")
+    plantAnnounce(s, admin, ch, "dup")
+    plantAnnounce(s, relayOwner, ch, "bad..name")
+    const result = await backfill(s)
+    expect(result.bound).toEqual([])
+    expect(result.skipped.map((k) => [k.repo, k.reason]).sort()).toEqual([["Dup", "name_contested"], ["bad..name", "invalid_name"], ["dup", "name_contested"]])
+  })
+
+  test("a failure writing a row is counted and listed as bind_failed, and the rest still bind", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    plantAnnounce(s, author, ch, "first")
+    plantAnnounce(s, admin, ch, "second")
+    const real = s.main.sql.exec.bind(s.main.sql)
+    vi.spyOn(s.main.sql, "exec").mockImplementation(((query: string, ...params: unknown[]) => {
+      if (/^\s*INSERT INTO git_repos /i.test(query) && params[1] === "first") throw new Error("disk full")
+      return real(query, ...params)
+    }) as never)
+    const result = await backfill(s)
+    expect(result.skipped).toMatchObject([{ repo: "first", reason: "bind_failed", message: "disk full" }])
+    expect(result.bound).toMatchObject([{ repo: "second" }])
+    expect(rows(s, "git_bind_failures")).toMatchObject([{ d: "first" }])
   })
 
   test("a relay with no 30617 backfills nothing; a missing tenant throws", async () => {
@@ -925,7 +964,7 @@ describe("backfillBindings (one-off, for 30617s the relay held before ingest bou
     const res = await s.main.relay.fetch(
       new Request(`http://${HOST}/__internal/git/backfill-bindings`, { method: "POST", headers: { "x-pubkey": pk(relayOwner) }, body: "{}" })
     )
-    expect(res.status).not.toBe(200)
+    expect(res.status).toBe(400)
   })
 })
 
@@ -935,11 +974,24 @@ describe("the calls are not reachable from outside", () => {
     for (const path of GIT_CALL_PATHS) {
       expect(isInternalPath(path)).toBe(true)
       const res = await s.main.relay.fetch(
-        new Request(`http://${HOST}${path}`, { method: "POST", headers: { "x-pubkey": pk(admin) }, body: "{}" })
+        new Request(`http://${HOST}${path}`, { method: "POST", headers: { "x-pubkey": pk(admin) }, body: JSON.stringify({ owner: pk(author), repo: "course" }) })
       )
-      expect(res.status).not.toBe(200)
+      expect(res.status).toBe(400)
     }
     expect(rows(s, "git_repos")).toEqual([])
+  })
+
+  test("the Worker answers 404 to every internal git path, whatever the headers, and creates no Durable Object", async () => {
+    const get = vi.fn()
+    const env = { NOSTR_RELAY: { idFromName: (n: string) => n, get }, ALLOWED_HOSTS: HOST } as never
+    for (const path of [...GIT_CALL_PATHS, "/__internal/git/backfill-bindings"]) {
+      const res = await worker.fetch(
+        new Request(`http://${HOST}${path}`, { method: "POST", headers: { "x-pubkey": pk(admin), [INTERNAL_HEADER]: "1" }, body: "{}" }),
+        env
+      )
+      expect(res.status).toBe(404)
+    }
+    expect(get).not.toHaveBeenCalled()
   })
 
   test("appendRefLog, publishRefState and listBoundRepos are not on the create-only entrypoint", () => {
@@ -954,7 +1006,101 @@ describe("the calls are not reachable from outside", () => {
   })
 })
 
+describe("repo names", () => {
+  test("isValidRepoName is the gateway rule: charset, length, dots, .git, UUIDs and long hex runs", () => {
+    for (const ok of ["course", "a", "A-b_c.d", "x".repeat(64), "v1.2", "-lead"]) expect(isValidRepoName(ok)).toBe(true)
+    const uuid = "123e4567-e89b-12d3-a456-426614174000"
+    for (const bad of ["", ".hidden", "a..b", "repo.git", "x".repeat(65), "a b", "a/b", uuid, `pre-${uuid.toUpperCase()}`, "a".repeat(64), "A".repeat(70), "ünï"]) {
+      expect(isValidRepoName(bad)).toBe(false)
+    }
+  })
+
+  test("a name that fails the rule is refused on a 30617, writes nothing, and the stored event is not replaced", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const res = await s.send(author, 30617, [["d", "bad..name"], ["buzz-channel", ch]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("invalid_name")
+    expect(rows(s, "git_repos")).toEqual([])
+    expect(rows(s, "git_repo_names")).toEqual([])
+    await expect(s.created({ repo: "bad..name" })).rejects.toThrow("repo name is not allowed")
+  })
+
+  test("every git call refuses a bad name before it reaches the relay", async () => {
+    const s = setup()
+    await expect(s.created({ repo: "x.git" })).rejects.toThrow("repo name is not allowed")
+    await expect(s.publish({ repo: "a/b" })).rejects.toThrow("repo name is not allowed")
+    await expect(s.log({ repo: "a".repeat(64) })).rejects.toThrow("repo name is not allowed")
+  })
+
+  test("a name another owner holds is taken whatever the case, and the first owner keeps it", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch, "Course")
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
+    for (const variant of ["course", "COURSE", "CoUrSe"]) {
+      const res = await s.send(rival, 30617, [["d", variant], ["buzz-channel", ch]])
+      expect(res.accepted).toBe(false)
+      expect(res.message).toContain("name_taken")
+    }
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "Course", owner: pk(author) }])
+    expect(rows(s, "git_repos")).toHaveLength(1)
+  })
+
+  test("the same owner may hold two spellings of one name; the registry keeps the first spelling", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch, "Course")
+    await announce(s, author, ch, "course")
+    expect(rows(s, "git_repos").map((r) => r["d"]).sort()).toEqual(["Course", "course"])
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "Course", owner: pk(author) }])
+  })
+})
+
+describe("a bound repo cannot be re-announced without its channel tag", () => {
+  test("a 30617 with no buzz-channel tag for a bound repo is refused channel_rebind and the original stays live", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch, "course")
+    const res = await s.send(author, 30617, [["d", "course"], ["name", "plain"]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("channel_rebind")
+    expect(await s.access(admin)).not.toBeNull()
+    expect(rows(s, "git_repos")).toMatchObject([{ d: "course", channel: ch }])
+  })
+
+  test("a tagless 30617 for a repo that is not bound stays plain NIP-34", async () => {
+    const s = setup()
+    const res = await s.send(author, 30617, [["d", "plain"], ["name", "plain"]])
+    expect(res.accepted).toBe(true)
+    expect(rows(s, "git_repos")).toEqual([])
+  })
+})
+
+describe("bind failures after the store are counted", () => {
+  test("a failure writing the binding row is logged and counted, and the event stays stored", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    const real = s.main.sql.exec.bind(s.main.sql)
+    vi.spyOn(s.main.sql, "exec").mockImplementation(((query: string, ...params: unknown[]) => {
+      if (/^\s*INSERT INTO git_repos /i.test(query)) throw new Error("disk full")
+      return real(query, ...params)
+    }) as never)
+    const res = await s.send(author, 30617, [["d", "course"], ["buzz-channel", ch]])
+    expect(res.accepted).toBe(true)
+    expect(rows(s, "git_repos")).toEqual([])
+    expect(rows(s, "git_bind_failures")).toMatchObject([{ owner: pk(author), d: "course", reason: "error" }])
+  })
+})
+
 describe("argument parsers", () => {
+  test("parseUpdatesArg takes a hex object id in either case and lowercases it, like parseRefsArg", () => {
+    const [u] = parseUpdatesArg([{ ref: "refs/heads/a", old: ZERO, new: SHA_A.toUpperCase() }])
+    expect(u).toMatchObject({ old: ZERO, new: SHA_A })
+    expect(parseUpdatesArg([{ ref: "refs/heads/a", old: "A".repeat(64), new: "B".repeat(64) }])[0]).toMatchObject({ old: "a".repeat(64), new: "b".repeat(64) })
+    expect(() => parseUpdatesArg([{ ref: "refs/heads/a", old: ZERO, new: "g".repeat(40) }])).toThrow("hex object id")
+  })
   test("publishableRefs keeps heads and tags with a real object id", () => {
     expect(publishableRefs({ "refs/heads/a": SHA_A, "refs/notes/n": SHA_A, "refs/tags/t": ZERO, "refs/tags/u": "short" })).toEqual({ "refs/heads/a": SHA_A })
   })
