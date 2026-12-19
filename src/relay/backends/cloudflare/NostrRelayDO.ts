@@ -634,9 +634,16 @@ export class NostrRelayDO implements DurableObject {
     const filters = this.parseFilters(body)
     const denied = pGatedFilterDenied(filters, pubkey)
     if (denied !== undefined) throw new HttpError(403, denied)
+    const self = this
     const subId = `http-count-${crypto.randomUUID()}`
     const raw = JSON.stringify(["COUNT", subId, ...filters])
-    const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
+    const result = await this.withHttpConnection(pubkey, (id, handler) =>
+      Effect.gen(function* () {
+        const out = yield* handler.handleRaw(id, raw)
+        const responses = yield* self.readableCountResponses(id, handler, raw, out.responses, pubkey)
+        return { ...out, responses }
+      })
+    )
     const counted = result.responses.find((r) => r[0] === "COUNT") as
       | readonly ["COUNT", string, { count: number }]
       | undefined
@@ -690,10 +697,14 @@ export class NostrRelayDO implements DurableObject {
       }
 
       const touched = this.threadsTouchedByFrame(raw)
+      const countViewer = this.authenticatedPubkey(connectionId)
+      const self = this
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
-          return yield* handler.handleRaw(connectionId, raw)
+          const out = yield* handler.handleRaw(connectionId, raw)
+          const responses = yield* self.readableCountResponses(connectionId, handler, raw, out.responses, countViewer)
+          return { ...out, responses }
         }).pipe(
           Effect.catch((error) =>
             Effect.succeed({
@@ -843,6 +854,50 @@ export class NostrRelayDO implements DurableObject {
       .exec<{ pubkey: string }>("SELECT pubkey FROM ws_auth WHERE conn_id = ?", connectionId)
       .toArray()
     return rows[0]?.pubkey
+  }
+
+  /**
+   * COUNT must not reveal events the viewer cannot read. The core counts every
+   * stored match, so a COUNT frame is recounted from the readable events of the
+   * same filters (same store caps as the core count) through a throwaway REQ.
+   */
+  private readableCountResponses(
+    connectionId: string,
+    handler: MessageHandler,
+    raw: string,
+    responses: readonly RelayMessage[],
+    viewer: string | undefined
+  ): Effect.Effect<readonly RelayMessage[], never> {
+    const countIndex = responses.findIndex((r) => r[0] === "COUNT")
+    if (countIndex < 0) return Effect.succeed(responses)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return Effect.succeed(responses)
+    }
+    if (!Array.isArray(parsed) || parsed[0] !== "COUNT") return Effect.succeed(responses)
+    const [, subId, ...filters] = parsed as [string, string, ...unknown[]]
+    const probe = `count-${crypto.randomUUID()}`
+    const canRead = (e: NostrEvent) => this.nip29.canRead(e, viewer)
+    return Effect.gen(function* () {
+      const out = yield* handler.handleRaw(connectionId, JSON.stringify(["REQ", probe, ...filters]))
+      yield* handler.handleRaw(connectionId, JSON.stringify(["CLOSE", probe]))
+      const count = out.responses.filter(
+        (r) => r[0] === "EVENT" && canRead(r[2] as unknown as NostrEvent)
+      ).length
+      const next = [...responses]
+      next[countIndex] = ["COUNT", subId, { count, approximate: false }] as unknown as RelayMessage
+      return next as readonly RelayMessage[]
+    }).pipe(
+      // Fail closed: never fall back to the unfiltered core count.
+      Effect.catch((error) => {
+        console.error("count recount failed", String(error))
+        const next = [...responses]
+        next[countIndex] = ["COUNT", subId, { count: 0, approximate: false }] as unknown as RelayMessage
+        return Effect.succeed(next as readonly RelayMessage[])
+      })
+    )
   }
 
   /** Drop EVENT frames the viewer may not read: private channels are members-only. */
