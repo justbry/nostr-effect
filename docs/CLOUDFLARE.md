@@ -71,7 +71,7 @@ src/relay/backends/cloudflare/
 ├── DoSqliteStore.ts    # EventStore using storage.sql
 ├── NostrRelayDO.ts     # Durable Object class
 ├── worker.ts           # Worker routing entrypoint
-└── wrangler.toml       # Deployment config
+└── ../../../../alchemy.run.ts  # Alchemy stack (Worker + Durable Object)
 ```
 
 ### DoSqliteStore
@@ -201,40 +201,30 @@ export default {
 }
 ```
 
-### Wrangler Configuration
+### Alchemy Configuration
 
-```toml
-# wrangler.toml
-name = "nostr-relay"
-main = "dist/backends/cloudflare/worker.js"
-compatibility_date = "2024-01-01"
+The Worker and its Durable Object are declared in `alchemy.run.ts` at the repo
+root (this replaces `wrangler.toml`). `main` is the plain worker module, so
+`NostrRelayDO` stays an ordinary Durable Object class. Alchemy ships the
+SQLite-backed class through Cloudflare's `exports` map, so there is no
+`new_sqlite_classes` migration to maintain.
 
-[durable_objects]
-bindings = [
-  { name = "NOSTR_RELAY", class_name = "NostrRelayDO" }
-]
+## Development and verification
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["NostrRelayDO"]
+```bash
+pnpm run dev:cf        # alchemy dev: local workerd on 127.0.0.1:8788
+BUZZ_REPO=/path/to/buzz pnpm run verify:cf
+                       # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e
 ```
 
-The `new_sqlite_classes` migration enables SQLite storage for the DO.
+`alchemy dev` keeps state under the local state store, so no Cloudflare account
+is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
+`RELAY_URLS=ws://127.0.0.1:8788,...` are read from the environment.
 
 ## Deployment
 
 ```bash
-# Install wrangler
-bun add -D wrangler
-
-# Build for Cloudflare
-bun run build:cloudflare
-
-# Deploy
-wrangler deploy
-
-# View logs
-wrangler tail
+pnpm exec alchemy deploy   # needs Cloudflare credentials
 ```
 
 ## WebSocket Hibernation
