@@ -14,6 +14,7 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
 import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -152,7 +153,7 @@ export class NostrRelayDO implements DurableObject {
     // Build modules list - replace default Nip11 with custom one
     const modules = DefaultModules.filter(
       (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
-    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module])
+    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module, BuzzTimestampModule])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
@@ -284,6 +285,7 @@ export class NostrRelayDO implements DurableObject {
       const nips = new Set<number>([...(info.supported_nips ?? []), 42])
       this.relayInfo = {
         ...info,
+        ...(info.pubkey ? { self: info.pubkey } : {}),
         supported_nips: [...nips].sort((a, b) => a - b),
         // Every REQ, EVENT and COUNT needs an authenticated connection, and
         // writes to groups need membership.
@@ -586,15 +588,11 @@ export class NostrRelayDO implements DurableObject {
     }
     this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
-    // Rejections are still a 200 with accepted=false, as Buzz's relay does;
-    // malformed events are a 400.
-    const malformed =
-      !ok[2] &&
-      ((/^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")) ||
-        ok[3] === "restricted: relay-only kind")
+    // Buzz answers 400 for refusals (a duplicate stays 200, accepted false).
+    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], ok[3])
     return this.jsonResponse(
-      { event_id: ok[1], accepted: ok[2], message: ok[3] },
-      malformed ? 400 : 200
+      { event_id: ok[1], accepted: ok[2], message: answer.message },
+      answer.status
     )
   }
 
