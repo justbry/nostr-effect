@@ -20,6 +20,10 @@ cf-plan stage="prod":
 cf-deploy stage="prod":
     {{alchemy}} deploy --stage {{stage}}
 
+# destroy a deployed stage; run from the checkout that deployed it (state is local)
+cf-destroy stage:
+    {{alchemy}} destroy --stage {{stage}}
+
 # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e; BUZZ_REPO is required
 cf-verify:
     PORT={{port}} ALCHEMY_BIN={{alchemy}} bash scripts/verify-cf.sh
