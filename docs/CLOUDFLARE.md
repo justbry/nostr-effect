@@ -391,3 +391,50 @@ own roster in the `relay_members` table.
 - **Not checked:** NIP-11 `/info` and `/api/invites/claim`.
 - With the switch off, kinds 9030 and 9031 are ordinary events and nothing changes. This is not NIP-43: the relay
   does not advertise 43 and publishes no relay-signed member list.
+
+## Community bans and NIP-OA
+
+The ban gate is always on and independent of the allowlist: with no bans stored it changes nothing. It follows Buzz's
+community moderation (`moderation_commands.rs`, `moderation_authz.rs`).
+
+**Ban and unban.** Sign a kind 9040 (ban) or 9041 (unban) event with a `p` tag naming the target (64 hex) and send it
+as a normal `EVENT` over WebSocket or `POST /events`. A ban takes an optional `["expiration", "<unix seconds>"]`
+(absent means permanent) and an optional `["reason", "..."]`.
+
+- **Who may:** the owner (`RELAY_OWNER_PUBKEY`) or an admin from `relay_members`. An admin cannot ban the owner or a
+  fellow admin; only the owner can ban an admin. With no owner configured and no admins, nobody may ban. Unban is open
+  to any owner or admin. A banned key cannot issue commands, not even an unban. A command whose `created_at` is more
+  than 120 s from now is refused, so a captured one cannot be replayed later.
+- **State:** `community_bans` (the row stays after an unban, `banned = 0`) and `moderation_actions` (audit trail) in the
+  host's own Durable Object SQLite. Other code reads it through `NostrRelayDO.admission(pubkey, attestation?)`.
+- **Privacy:** Buzz never stores 9040/9041. Here they are stored but readable only by the key that signed them, so a
+  `reason` is not visible to members.
+- **Refused as a ban:** NIP-42 AUTH (`OK false`, `blocked: you are banned from this community`); every EVENT, REQ and
+  COUNT on an open socket (same text in `OK`/`CLOSED`); `POST /events`, `/query`, `/count` (403,
+  `{"error": "blocked: you are banned from this community"}`); the Blossom routes (403 `relay membership required`,
+  the same refusal a non-member gets, as in Buzz). A ban closes the target's open sockets at once and a hibernation
+  wake closes them too. With the allowlist on, a non-member is refused as a non-member before the ban is looked at,
+  as in Buzz.
+- **Not implemented:** timeouts (9042/9043), report resolution (9044), the notice DM and `/members/{pk}/ban` REST.
+  Not checked: NIP-11 `/info` and `/api/invites/claim`.
+
+**NIP-OA (owner attestation).** An agent key can present `["auth", <owner>, <conditions>, <sig>]`, the owner's
+BIP-340 signature over `SHA256("nostr:agent-auth:<agent>:<conditions>")`. It is read from the NIP-42 AUTH event's own
+tag (exactly one), or on HTTP from one `X-Auth-Tag` header holding the tag as a JSON array, else from the NIP-98
+event's single `auth` tag, and judged at the `created_at` of that signed event. `created_at<` and `created_at>`
+clauses are strict; `kind=` clauses are syntax-checked only (they limit what the agent publishes later). Lowercase
+hex only, owner must differ from agent, bad conditions or two tags mean no credential. The code is
+`verifyAuthTagForAuthEvent` and `attestedOwner` in `DoOwnerAttestation.ts`; the NIP-OA vector from the spec is a test.
+
+- **Ban cascade (always on):** an agent is banned when its own key, the owner it attests on this request, or the owner
+  it attested on an earlier AUTH (`agent_owners`, first one wins) is banned. Lifting the owner's ban frees the agent.
+- **Membership through the owner (off by default):** `ALLOW_NIP_OA_AUTH=true` lets a non-member agent in when the owner
+  it presents is a relay member, as Buzz's `BUZZ_ALLOW_NIP_OA_AUTH` does; production Buzz leaves it off. The agent is
+  never added to `relay_members`. Removing the owner closes the agent's sockets, and a wake keeps a virtual member only
+  while the owner it attested is still a member and the flag is on.
+
+**Differences from Buzz:** nobody can ban the relay owner (the owner is configuration here, so a stored ban would block
+its own unban); 9040/9041 are stored (author-only) instead of executed and dropped; a past `expiration` is accepted and
+the ban is simply over, as in Buzz, but the live sockets are still closed; the NIP-98 event's own `auth` tag is also
+accepted on HTTP, not only the header; moderator authority is only the owner and `relay_members` admins, with the
+roster managed through 9030/9031 only while the allowlist is on.

@@ -277,6 +277,10 @@ export interface DoNip29Host {
    * first attestation for an agent wins; later ones are ignored.
    */
   readonly recordOwnerAttestation: (authEvent: NostrEvent) => void
+  /** The owner an agent attested on a NIP-42 AUTH (first attestation wins), if any. */
+  readonly ownerOf: (agent: string) => string | undefined
+  /** Agents that attested `owner` as theirs. */
+  readonly agentsOf: (owner: string) => readonly string[]
   /** Whether a live (not deleted) group with this id exists. */
   readonly hasGroup: (groupId: string) => boolean
   /** NIP-29 module that replaces the default advertisement-only module. */
@@ -1272,6 +1276,13 @@ export const createDoNip29Host = (
     threadSummariesForFilter,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
+    ownerOf: (agent) =>
+      sql.exec<{ owner: string }>("SELECT owner FROM agent_owners WHERE agent = ?", agent).toArray()[0]?.owner,
+    agentsOf: (owner) =>
+      sql
+        .exec<{ agent: string }>("SELECT agent FROM agent_owners WHERE owner = ?", owner)
+        .toArray()
+        .map((r) => r.agent),
     recordOwnerAttestation: (authEvent) => {
       const owner = verifyOwnerAttestation(authEvent, (sig, message, ownerHex) => {
         try {
