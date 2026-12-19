@@ -3,20 +3,28 @@
  *
  * Implements a NIP-01 compliant relay using Cloudflare Durable Objects.
  * Uses WebSocket Hibernation API for efficient idle connection handling.
+ *
+ * Besides the WebSocket relay protocol it serves the HTTP surface Buzz clients
+ * expect: `GET /info` (NIP-11), `POST /events`, `POST /query`, `POST /count`
+ * (NIP-98 or opt-in `X-Pubkey` dev auth), and a proactive NIP-42 AUTH
+ * challenge on every WebSocket connect.
  */
 /// <reference types="@cloudflare/workers-types" />
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, type SqlStorage } from "./DoSqliteStore.js"
-import { MessageHandler, MessageHandlerWithRegistry } from "../../core/MessageHandler.js"
+import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
 import { NipRegistryLive, NipRegistry } from "../../core/nip/NipRegistry.js"
 import { DefaultModules, createNip11Module } from "../../core/nip/modules/index.js"
+import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionManager.js"
+import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
 import { CryptoServiceLive } from "../../../services/CryptoService.js"
+import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
 import type { RelayMessage } from "../../../core/Schema.js"
-import type { BroadcastMessage } from "../../core/MessageHandler.js"
+import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
 import type { RelayInfo } from "../../core/RelayInfo.js"
 
 // =============================================================================
@@ -30,6 +38,38 @@ export interface Env {
   RELAY_DESCRIPTION?: string
   RELAY_PUBKEY?: string
   RELAY_CONTACT?: string
+  /** Comma-separated relay URLs a NIP-42 AUTH event's `relay` tag may name. */
+  RELAY_URLS?: string
+  /** "false" lets unauthenticated clients write to NIP-29 groups. Default: required. */
+  AUTH_REQUIRED?: string
+  /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
+  DEV_PUBKEY_HEADER?: string
+}
+
+type Runtime = ManagedRuntime.ManagedRuntime<
+  MessageHandler | SubscriptionManager | ConnectionManager | AuthService,
+  never
+>
+
+/** Largest accepted HTTP request body. */
+const MAX_HTTP_BODY_BYTES = 1_048_576
+/** Largest number of events one `POST /query` returns. */
+const MAX_QUERY_EVENTS = 5_000
+
+const DEFAULT_RELAY_URLS = [
+  "ws://127.0.0.1:8787",
+  "ws://localhost:8787",
+  "http://127.0.0.1:8787",
+  "http://localhost:8787",
+]
+
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message)
+  }
 }
 
 // =============================================================================
@@ -40,8 +80,11 @@ export class NostrRelayDO implements DurableObject {
   private readonly sql: SqlStorage
   private relayInfo: RelayInfo | null = null
   private readonly nipRegistryLayer: Layer.Layer<NipRegistry>
-  private readonly layers: Layer.Layer<MessageHandler | SubscriptionManager>
-  private runtime: ManagedRuntime.ManagedRuntime<MessageHandler | SubscriptionManager, never> | null = null
+  private readonly layers: Layer.Layer<
+    MessageHandler | SubscriptionManager | ConnectionManager | AuthService
+  >
+  private runtime: Runtime | null = null
+  private readonly devPubkeyHeader: boolean
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -55,6 +98,8 @@ export class NostrRelayDO implements DurableObject {
 
     // Initialize schema on first construction
     initDoSchema(this.sql)
+
+    this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
 
     // Create custom NIP-11 module with environment config
     const nip11Config: { name: string; description: string; pubkey?: string; contact?: string } = {
@@ -71,12 +116,25 @@ export class NostrRelayDO implements DurableObject {
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
 
+    const relayUrls = env.RELAY_URLS
+      ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
+      : DEFAULT_RELAY_URLS
+    const authLive = makeAuthServiceLayer({
+      relayUrls,
+      authRequired: env.AUTH_REQUIRED !== "false",
+    }).pipe(
+      Layer.provide(ConnectionManagerLive),
+      Layer.provide(EventServiceLive),
+      Layer.provide(CryptoServiceLive)
+    )
+
     // Build Effect layer stack with NIP module system
-    this.layers = MessageHandlerWithRegistry.pipe(
+    this.layers = MessageHandlerWithAuth.pipe(
       Layer.provideMerge(SubscriptionManagerLive),
       Layer.provide(PolicyPipelineFromRegistry),
       Layer.provide(this.nipRegistryLayer),
       Layer.provide(DoSqliteStoreLive(this.sql)),
+      Layer.provideMerge(Layer.merge(authLive, ConnectionManagerLive)),
       Layer.provide(EventServiceLive),
       Layer.provide(CryptoServiceLive)
     )
@@ -85,7 +143,7 @@ export class NostrRelayDO implements DurableObject {
   /**
    * Get or create the Effect runtime
    */
-  private getRuntime(): ManagedRuntime.ManagedRuntime<MessageHandler | SubscriptionManager, never> {
+  private getRuntime(): Runtime {
     if (!this.runtime) {
       this.runtime = ManagedRuntime.make(this.layers)
     }
@@ -93,16 +151,19 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * Get relay info from NipRegistry (cached)
+   * Get relay info from NipRegistry (cached). NIP-42 is advertised because the
+   * AUTH challenge is always on.
    */
   private getRelayInfo(): RelayInfo {
     if (!this.relayInfo) {
-      this.relayInfo = Effect.runSync(
+      const info = Effect.runSync(
         Effect.gen(function* () {
           const registry = yield* NipRegistry
           return registry.getRelayInfo() as RelayInfo
         }).pipe(Effect.provide(this.nipRegistryLayer))
       )
+      const nips = new Set<number>([...(info.supported_nips ?? []), 42])
+      this.relayInfo = { ...info, supported_nips: [...nips].sort((a, b) => a - b) }
     }
     return this.relayInfo
   }
@@ -132,9 +193,28 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
+   * Register a connection with the ConnectionManager and send it a NIP-42
+   * AUTH challenge. Called on accept, and again after a hibernation wake
+   * dropped the in-memory connection state (the client must re-authenticate).
+   */
+  private async openConnection(connectionId: string, ws: WebSocket): Promise<void> {
+    const message = await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const auth = yield* AuthService
+        yield* connections.connect({ id: connectionId })
+        const challenge = yield* auth.createChallenge(connectionId)
+        return auth.buildAuthMessage(challenge)
+      })
+    )
+    ws.send(JSON.stringify(message))
+  }
+
+  /**
    * Handle incoming HTTP requests
    * - WebSocket upgrade for relay protocol
-   * - HTTP GET for NIP-11 relay info
+   * - GET / and GET /info for NIP-11 relay info
+   * - POST /events, /query, /count (Buzz HTTP bridge)
    */
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
@@ -147,7 +227,12 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
-    // NIP-11: Return relay info for HTTP GET /
+    // NIP-11: relay info document
+    if (request.method === "GET" && url.pathname === "/info") {
+      return new Response(JSON.stringify(this.getRelayInfo()), {
+        headers: { "Content-Type": "application/json", ...this.corsHeaders() },
+      })
+    }
     if (
       request.method === "GET" &&
       url.pathname === "/" &&
@@ -169,6 +254,14 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
+    // HTTP bridge
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/events" || url.pathname === "/query" || url.pathname === "/count")
+    ) {
+      return this.handleBridge(request, url)
+    }
+
     // WebSocket upgrade
     if (request.headers.get("upgrade") === "websocket") {
       const pair = new WebSocketPair()
@@ -180,6 +273,7 @@ export class NostrRelayDO implements DurableObject {
       // Accept the WebSocket with hibernation support
       // Use connection ID as a tag to retrieve it later
       this.state.acceptWebSocket(server, [connectionId])
+      await this.openConnection(connectionId, server)
 
       return new Response(null, {
         status: 101,
@@ -191,6 +285,173 @@ export class NostrRelayDO implements DurableObject {
       status: 400,
     })
   }
+
+  // ===========================================================================
+  // HTTP bridge
+  // ===========================================================================
+
+  private jsonResponse(body: unknown, status = 200): Response {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json", ...this.corsHeaders() },
+    })
+  }
+
+  /**
+   * Authenticate an HTTP bridge request: NIP-98 `Authorization: Nostr <b64>`,
+   * or the unsigned `X-Pubkey` header when DEV_PUBKEY_HEADER is on.
+   * Returns the proven (NIP-98) or claimed (dev header) pubkey.
+   */
+  private async authenticateHttp(
+    request: Request,
+    url: URL,
+    bodyText: string
+  ): Promise<string> {
+    const authorization = request.headers.get("authorization")
+    if (authorization?.startsWith("Nostr ")) {
+      try {
+        const event = await unpackEventFromToken(authorization)
+        const hasPayloadTag = event.tags.some((t) => t[0] === "payload")
+        await validateEventFull(
+          event,
+          `${url.origin}${url.pathname}`,
+          request.method,
+          hasPayloadTag ? bodyText : undefined
+        )
+        return event.pubkey
+      } catch (error) {
+        throw new HttpError(401, `NIP-98: ${(error as Error).message}`)
+      }
+    }
+    const claimed = request.headers.get("x-pubkey")
+    if (this.devPubkeyHeader && claimed) {
+      if (!/^[0-9a-f]{64}$/.test(claimed)) throw new HttpError(401, "invalid X-Pubkey hex")
+      return claimed
+    }
+    throw new HttpError(401, "missing Nostr auth")
+  }
+
+  private async handleBridge(request: Request, url: URL): Promise<Response> {
+    try {
+      const bodyText = await request.text()
+      if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
+      const pubkey = await this.authenticateHttp(request, url, bodyText)
+      let body: unknown
+      try {
+        body = JSON.parse(bodyText)
+      } catch (error) {
+        throw new HttpError(400, `invalid JSON: ${(error as Error).message}`)
+      }
+
+      switch (url.pathname) {
+        case "/events":
+          return await this.bridgeEvent(pubkey, body)
+        case "/query":
+          return await this.bridgeQuery(pubkey, body)
+        default:
+          return await this.bridgeCount(pubkey, body)
+      }
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return this.jsonResponse({ error: error.message }, error.status)
+      }
+      return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
+    }
+  }
+
+  /**
+   * Run `fn` on a short-lived connection already authenticated as `pubkey`,
+   * so the HTTP routes share the WebSocket pipeline and its policies.
+   */
+  private async withHttpConnection(
+    pubkey: string,
+    fn: (connectionId: string, handler: MessageHandler) => Effect.Effect<HandleResult, unknown>
+  ): Promise<HandleResult> {
+    const connectionId = `http_${this.generateConnectionId()}`
+    return this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const subscriptions = yield* SubscriptionManager
+        const handler = yield* MessageHandler
+        yield* connections.connect({ id: connectionId })
+        yield* connections.setAuthPubkey(connectionId, pubkey as never)
+        return yield* fn(connectionId, handler).pipe(
+          Effect.ensuring(
+            Effect.all([connections.disconnect(connectionId), subscriptions.removeConnection(connectionId)])
+          )
+        )
+      }) as Effect.Effect<HandleResult, never, MessageHandler | SubscriptionManager | ConnectionManager>
+    )
+  }
+
+  /** POST /events: body is one signed event. Responds `{event_id, accepted, message}`. */
+  private async bridgeEvent(pubkey: string, body: unknown): Promise<Response> {
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      throw new HttpError(400, "body must be a signed event object")
+    }
+    const raw = JSON.stringify(["EVENT", body])
+    const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
+    const ok = result.responses.find((r) => r[0] === "OK") as
+      | readonly ["OK", string, boolean, string]
+      | undefined
+    if (!ok) throw new HttpError(400, "event was not processed")
+    this.broadcastEvents(result.broadcasts)
+    // Rejections are still a 200 with accepted=false, as Buzz's relay does;
+    // malformed events are a 400.
+    const malformed = !ok[2] && /^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")
+    return this.jsonResponse(
+      { event_id: ok[1], accepted: ok[2], message: ok[3] },
+      malformed ? 400 : 200
+    )
+  }
+
+  private parseFilters(body: unknown): unknown[] {
+    const filters = Array.isArray(body) ? body : [body]
+    if (filters.length === 0 || filters.some((f) => typeof f !== "object" || f === null)) {
+      throw new HttpError(400, "body must be a filter object or an array of filters")
+    }
+    return filters
+  }
+
+  /** POST /query: one filter or an array of filters. Responds with an event array. */
+  private async bridgeQuery(pubkey: string, body: unknown): Promise<Response> {
+    const filters = this.parseFilters(body)
+    const subId = `http-query-${crypto.randomUUID()}`
+    const raw = JSON.stringify(["REQ", subId, ...filters])
+    const result = await this.withHttpConnection(pubkey, (id, handler) =>
+      Effect.gen(function* () {
+        const out = yield* handler.handleRaw(id, raw)
+        yield* handler.handleRaw(id, JSON.stringify(["CLOSE", subId]))
+        return out
+      })
+    )
+    const notice = result.responses.find((r) => r[0] === "CLOSED" || r[0] === "NOTICE")
+    if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
+      throw new HttpError(403, String(notice[notice.length - 1]))
+    }
+    const events = result.responses
+      .filter((r) => r[0] === "EVENT")
+      .slice(0, MAX_QUERY_EVENTS)
+      .map((r) => r[2])
+    return this.jsonResponse(events)
+  }
+
+  /** POST /count: one filter or an array of filters. Responds `{count}`. */
+  private async bridgeCount(pubkey: string, body: unknown): Promise<Response> {
+    const filters = this.parseFilters(body)
+    const subId = `http-count-${crypto.randomUUID()}`
+    const raw = JSON.stringify(["COUNT", subId, ...filters])
+    const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
+    const counted = result.responses.find((r) => r[0] === "COUNT") as
+      | readonly ["COUNT", string, { count: number }]
+      | undefined
+    if (!counted) throw new HttpError(403, "count not permitted")
+    return this.jsonResponse({ count: counted[2].count })
+  }
+
+  // ===========================================================================
+  // WebSocket handlers (Hibernation API)
+  // ===========================================================================
 
   /**
    * WebSocket message handler (Hibernation API)
@@ -206,6 +467,17 @@ export class NostrRelayDO implements DurableObject {
 
     try {
       const runtime = this.getRuntime()
+
+      // A hibernation wake loses the in-memory connection state: register the
+      // connection again and challenge it before handling the message.
+      const known = await runtime.runPromise(
+        Effect.gen(function* () {
+          const connections = yield* ConnectionManager
+          return (yield* connections.get(connectionId)) !== undefined
+        })
+      )
+      if (!known) await this.openConnection(connectionId, ws)
+
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
@@ -244,13 +516,15 @@ export class NostrRelayDO implements DurableObject {
     const connectionId = this.getConnectionId(ws)
     if (!connectionId) return
 
-    // Clean up subscriptions
+    // Clean up subscriptions and connection state
     try {
       const runtime = this.getRuntime()
       await runtime.runPromise(
         Effect.gen(function* () {
           const subManager = yield* SubscriptionManager
+          const connections = yield* ConnectionManager
           yield* subManager.removeConnection(connectionId)
+          yield* connections.disconnect(connectionId)
         })
       )
     } catch {
@@ -287,13 +561,13 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * CORS headers for NIP-11 compliance
+   * CORS headers for NIP-11 and the HTTP bridge
    */
   private corsHeaders(): Record<string, string> {
     return {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Accept, Content-Type",
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     }
   }
 }

@@ -21,6 +21,13 @@ new_sqlite_classes = ["NostrRelayDO"]
 [vars]
 RELAY_NAME = "nostr-effect relay"
 RELAY_DESCRIPTION = "A Nostr relay running on Cloudflare Durable Objects"
+# NIP-42: relay URLs an AUTH event's `relay` tag may name (comma-separated).
+# RELAY_URLS = "wss://relay.example.com"
+# "false" lets unauthenticated clients write to NIP-29 groups (default: required).
+# AUTH_REQUIRED = "true"
+# Dev only: accept an unsigned X-Pubkey header on POST /events, /query, /count.
+# Never set this in production. Local: wrangler dev --var DEV_PUBKEY_HEADER:true
+# DEV_PUBKEY_HEADER = "false"
 # RELAY_PUBKEY = "your-hex-pubkey"
 # RELAY_CONTACT = "admin@example.com"
 
