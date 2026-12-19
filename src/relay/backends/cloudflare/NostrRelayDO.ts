@@ -810,7 +810,7 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * Refuse a REQ before it reaches the handler: p-gated kinds need `#p` equal
+   * Refuse a REQ or COUNT before it reaches the handler: p-gated kinds need `#p` equal
    * to the authenticated pubkey, and a connection holds a bounded number of
    * subscriptions. Returns the CLOSED message to send, or undefined to proceed.
    */
@@ -821,7 +821,10 @@ export class NostrRelayDO implements DurableObject {
     } catch {
       return undefined
     }
-    if (!Array.isArray(parsed) || parsed[0] !== "REQ" || typeof parsed[1] !== "string") return undefined
+    if (!Array.isArray(parsed) || (parsed[0] !== "REQ" && parsed[0] !== "COUNT") || typeof parsed[1] !== "string") {
+      return undefined
+    }
+    const isCount = parsed[0] === "COUNT"
     const subId = parsed[1]
     const filters = parsed.slice(2)
     const { authPubkey, existing } = await this.getRuntime().runPromise(
@@ -838,7 +841,8 @@ export class NostrRelayDO implements DurableObject {
     )
     const denied = pGatedFilterDenied(filters, authPubkey)
     if (denied !== undefined) return ["CLOSED", subId, denied] as unknown as RelayMessage
-    if (existing >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
+    // A COUNT opens no subscription, so only the p-gate applies to it.
+    if (!isCount && existing >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
       return [
         "CLOSED",
         subId,
