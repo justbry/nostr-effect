@@ -469,7 +469,13 @@ export const handleMediaRequest = async (
   request: Request,
   url: URL,
   bucket: MediaBucket | undefined,
-  options: { maxBytes?: number; extraHeaders: Record<string, string>; nowSec?: number; limiter?: UploadLimiter }
+  options: {
+    maxBytes?: number
+    extraHeaders: Record<string, string>
+    nowSec?: number
+    limiter?: UploadLimiter
+    isMember?: (pubkey: string) => boolean
+  }
 ): Promise<Response> => {
   if (bucket === undefined) {
     return json({ error: "media storage is not configured" }, 501, options.extraHeaders)
