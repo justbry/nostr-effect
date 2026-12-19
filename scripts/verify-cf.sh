@@ -37,6 +37,9 @@ if lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
   exit 2
 fi
 
+echo "== frozen lockfile"
+pnpm install --frozen-lockfile --ignore-scripts --lockfile-only || exit 1
+
 echo "== typecheck"
 ./node_modules/.bin/tsc --noEmit -p tsconfig.check.json || exit 1
 

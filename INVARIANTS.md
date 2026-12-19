@@ -45,6 +45,13 @@ because your account is locked due to a billing issue."*
 Its replacement is `pnpm run release` (`scripts/publish-release.sh`), which runs
 on a machine we control. See "Releasing runs on our infrastructure" below.
 
+## The lockfile installs frozen
+
+- `pnpm run check:frozen-lockfile` (`pnpm install --frozen-lockfile --ignore-scripts --lockfile-only`) is the first
+  step of `verify` and of `scripts/verify-cf.sh`. A lockfile that does not satisfy `package.json` (an importer
+  version outside its specifier, as `ws` 8.23.1 against `8.21.1` once was) fails there, not in a consumer's install.
+- No `bun.lock` or `bun.lockb`: both are git-ignored.
+
 ## Releasing runs on our infrastructure, and gives up provenance to do it
 
 - `pnpm run release` (`scripts/publish-release.sh`) is the **only** publish path:

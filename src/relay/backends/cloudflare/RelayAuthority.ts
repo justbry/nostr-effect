@@ -16,6 +16,7 @@ import type { Admission, AttestationInput, Env } from "./NostrRelayDO.js"
 import type { RepoAccess } from "./DoGitAccess.js"
 import { isHexPubkey } from "./DoMembership.js"
 import { isActor, isValidRepoName, type BackfillResult, parseHeadArg, parseRefsArg, parseUpdatesArg, type RefUpdate } from "./DoGitRepos.js"
+import { stubFor } from "./Namespace.js"
 import { parseAllowedHosts, tenantKey } from "./Tenant.js"
 
 /** Path the Durable Object answers admission questions on. Never routable from outside. */
@@ -80,17 +81,17 @@ export interface RepoAccessArgs extends AdmissionArgs {
 }
 
 /** The Durable Object stub of a tenant. A missing or unknown tenant throws, never defaults. */
-const tenantStub = (env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">, rawTenant: unknown, label: string) => {
+const tenantStub = (env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">, rawTenant: unknown, label: string) => {
   if (typeof rawTenant !== "string" || rawTenant.trim() === "") throw new Error(`${label}: tenant required`)
   const tenant = tenantKey(rawTenant)
   const allowed = parseAllowedHosts(env.ALLOWED_HOSTS)
   if (allowed !== undefined && !allowed.has(tenant)) throw new Error(`${label}: unknown tenant ${tenant}`)
-  return { tenant, stub: env.NOSTR_RELAY.get(env.NOSTR_RELAY.idFromName(tenant)) }
+  return { tenant, stub: stubFor(env, tenant) }
 }
 
 /** POST `body` to an internal path of the tenant's Durable Object. Anything but a 2xx answer throws. */
 const callTenant = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   rawTenant: unknown,
   path: string,
   body: Record<string, unknown>,
@@ -112,7 +113,7 @@ const callTenant = async (
 }
 
 const askTenant = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: AdmissionArgs,
   path: string,
   extra: Record<string, string>
@@ -139,7 +140,7 @@ const askTenant = async (
 
 /** Validate `args` and ask the tenant's Durable Object. Throws on anything but an answer. */
 export const requestAdmission = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: AdmissionArgs
 ): Promise<Admission> => (await askTenant(env, args, ADMISSION_PATH, {})) as Admission
 
@@ -151,7 +152,7 @@ export const requestAdmission = async (
  * error, never a denial.
  */
 export const requestRepoAccess = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: RepoAccessArgs
 ): Promise<RepoAccess | null> => {
   if (typeof args !== "object" || args === null) throw new Error("admission: arguments required")
@@ -187,7 +188,7 @@ const checkRepo = (args: GitRepoArgs, label: string): { owner: string; repo: str
  * It takes no actor: it can bind a repo, never act as someone.
  */
 export const requestRepoCreated = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: GitRepoArgs
 ): Promise<void> => {
   const { owner, repo } = checkRepo(args, "repoCreated")
@@ -211,7 +212,7 @@ export interface PublishRefStateArgs extends GitRepoArgs {
  * pusher and written to a `p` tag, so this call is on the named entrypoint only.
  */
 export const requestPublishRefState = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: PublishRefStateArgs
 ): Promise<string | null> => {
   const { owner, repo } = checkRepo(args, "publishRefState")
@@ -242,7 +243,7 @@ export interface AppendRefLogArgs extends GitRepoArgs {
 
 /** Append one `git_ref_log` row per accepted ref update. Throws for an unbound repo or a bad update; nothing is written then. */
 export const requestAppendRefLog = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: AppendRefLogArgs
 ): Promise<void> => {
   const { owner, repo } = checkRepo(args, "appendRefLog")
@@ -268,7 +269,7 @@ export interface BoundRepo {
 
 /** Every bound repo of the tenant, live or not. */
 export const requestListBoundRepos = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: { readonly tenant: string }
 ): Promise<BoundRepo[]> => {
   if (typeof args !== "object" || args === null) throw new Error("listBoundRepos: arguments required")
@@ -283,7 +284,7 @@ export const requestListBoundRepos = async (
  * reachable from the public Worker.
  */
 export const requestBackfillBindings = async (
-  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS" | "DO_JURISDICTION">,
   args: { readonly tenant: string }
 ): Promise<BackfillResult> => {
   if (typeof args !== "object" || args === null) throw new Error("backfillBindings: arguments required")

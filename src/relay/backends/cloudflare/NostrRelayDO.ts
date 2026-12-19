@@ -70,6 +70,8 @@ import {
   type GitRepos,
 } from "./DoGitRepos.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
+import { createImportDoor, type ImportDoor } from "./DoImportDoor.js"
+import { RETRY_DELAY_MS, SLICE_DELAY_MS, clearBackupRun, nextBackupTime, runBackupSlice, type BackupBucket } from "./DoBackup.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -90,6 +92,7 @@ import {
   allowedRelayUrls,
   UNMAPPED_HEADER,
   authorityOf,
+  tenantKey,
   tenantKeyFromUrl,
 } from "./Tenant.js"
 
@@ -99,6 +102,20 @@ import {
 
 export interface Env {
   NOSTR_RELAY: DurableObjectNamespace
+  /**
+   * "us" puts every tenant object in the US jurisdiction; unset or "none" means
+   * none. Part of each object's id, so it is set before the first write and never
+   * changed (see Namespace.ts). Any other value throws.
+   */
+  DO_JURISDICTION?: string
+  /** Bearer token of the import door (`/__import/*`). Unset or under 32 characters: the door answers 404. */
+  RELAY_IMPORT_TOKEN?: string
+  /** A tenant name: lets that tenant's closed import be reopened. Unset: a closed import stays closed. */
+  RELAY_IMPORT_REOPEN?: string
+  /** R2 bucket for the nightly backup. Without it no alarm is set and nothing is written. */
+  BACKUP?: R2Bucket
+  /** The git gateway: the Worker forwards `/git/*` of a tenant host to it. Without it those paths answer 503. */
+  GIT?: Fetcher
   // Optional relay configuration via environment variables
   RELAY_NAME?: string
   RELAY_DESCRIPTION?: string
@@ -223,6 +240,14 @@ export class NostrRelayDO implements DurableObject {
   private readonly bans: Bans
   private readonly gitRepos: GitRepos
   private readonly allowNipOa: boolean
+  /** The import door's routes (`/__import/*`), reached only through the Worker's authenticated door. */
+  private readonly importDoor: ImportDoor
+  /** RELAY_PRIVATE_KEY as configured, to rebuild group state from stored events (see {@link importBackfill}). */
+  private readonly relayKeyConfig: string | undefined
+  /** R2 bucket of the nightly backup; without it there is no alarm. */
+  private readonly backupBucket: BackupBucket | undefined
+  /** Whether this instance has already made sure the daily backup alarm is set. */
+  private alarmEnsured = false
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -244,6 +269,8 @@ export class NostrRelayDO implements DurableObject {
     })
 
     this.bans = createBans(this.sql)
+    this.relayKeyConfig = env.RELAY_PRIVATE_KEY
+    this.backupBucket = env.BACKUP as unknown as BackupBucket | undefined
     this.gitRepos = createGitRepos(this.sql)
     this.allowNipOa = env.ALLOW_NIP_OA_AUTH === "true"
 
@@ -352,8 +379,22 @@ export class NostrRelayDO implements DurableObject {
       Layer.provide(CryptoServiceLive)
     )
 
+    this.importDoor = createImportDoor({
+      sql: this.sql,
+      tenant: () => this.tenant as string,
+      relayPubkey: () => this.nip29.relayPubkey,
+      ownerPubkey: this.membership.ownerPubkey,
+      reopenTenant: env.RELAY_IMPORT_REOPEN === undefined ? undefined : tenantKey(env.RELAY_IMPORT_REOPEN),
+      backfillGit: () => this.importBackfill(),
+      onWipe: () => clearBackupRun(this.sql),
+    })
+
     // Last, so the runtime it uses sees the finished layer stack.
     state.blockConcurrencyWhile(() => this.restoreConnections())
+    // A known tenant with a backup bucket gets its daily alarm back after a restart.
+    if (this.backupBucket !== undefined && this.tenant !== undefined) {
+      state.blockConcurrencyWhile(() => this.ensureBackupAlarm())
+    }
   }
 
   /**
@@ -361,14 +402,18 @@ export class NostrRelayDO implements DurableObject {
    * A DO serves exactly one tenant: the Worker routes by host, so a request for
    * another tenant reaching here is refused (defence in depth).
    */
-  private bindTenant(request: Request): boolean {
-    const key = tenantKeyFromUrl(request.url)
+  private bindTenantKey(key: string): boolean {
     if (this.tenant === undefined) {
       this.tenant = key
       this.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('tenant', ?)", key)
     } else if (this.tenant !== key) {
       return false
     }
+    return true
+  }
+
+  private bindTenant(request: Request): boolean {
+    if (!this.bindTenantKey(tenantKeyFromUrl(request.url))) return false
     const authority = authorityOf(request.url)
     if (!this.authorities.has(authority) && this.authorities.size < MAX_TENANT_AUTHORITIES) {
       this.authorities.add(authority)
@@ -554,10 +599,11 @@ export class NostrRelayDO implements DurableObject {
   private bindingRefusal(
     owner: string,
     repo: string,
-    channel: string
+    channel: string,
+    host: DoNip29Host = this.nip29
   ): { code: "not_authorized" | GitConflict; message: string } | undefined {
     if (!isValidRepoName(repo)) return { code: "invalid_name", message: "repo name is not allowed" }
-    const role = this.nip29.gitFacts.roleIn(channel, owner)
+    const role = host.gitFacts.roleIn(channel, owner)
     if (role !== "owner" && role !== "admin" && role !== "bot") {
       return { code: "not_authorized", message: "the announcement author holds no owner, admin or bot role in the channel" }
     }
@@ -636,18 +682,63 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
+   * The import door's `backfill-git`. The group state this object holds in memory
+   * was replayed when it was constructed, before the door loaded its events, so
+   * the backfill reads group state replayed now from the stored events instead.
+   * (Replaying also re-signs a group projection that differs from the stored
+   * one; the door's `status` shows it, and `close` refuses on a changed digest.)
+   * The object's own group state is rebuilt the next time it restarts, which a
+   * deploy does; an import is not served over the protocol before that.
+   */
+  private importBackfill(): BackfillResult {
+    return this.backfillBindings(createDoNip29Host(this.sql, this.store, this.relayKeyConfig))
+  }
+
+  /** Sets the daily backup alarm unless one is set. Once per instance; a no-op without BACKUP or a tenant. */
+  private async ensureBackupAlarm(): Promise<void> {
+    if (this.alarmEnsured || this.backupBucket === undefined || this.tenant === undefined) return
+    if ((await this.state.storage.getAlarm()) === null) {
+      await this.state.storage.setAlarm(nextBackupTime(Date.now()))
+    }
+    this.alarmEnsured = true
+  }
+
+  /**
+   * The nightly backup, one slice per invocation (see DoBackup.ts). Never throws:
+   * a failed slice is logged without event content and tried again in a few minutes,
+   * and the next alarm is always set, so one bad night cannot end the schedule.
+   */
+  async alarm(): Promise<void> {
+    if (this.backupBucket === undefined || this.tenant === undefined) return
+    let next = nextBackupTime(Date.now())
+    try {
+      const { done } = await runBackupSlice({
+        sql: this.sql,
+        bucket: this.backupBucket,
+        tenant: this.tenant,
+        now: () => Date.now(),
+      })
+      if (!done) next = Date.now() + SLICE_DELAY_MS
+    } catch (error) {
+      console.error(`backup: slice failed for ${this.tenant}: ${(error as Error).message}`)
+      next = Date.now() + RETRY_DELAY_MS
+    }
+    await this.state.storage.setAlarm(next)
+  }
+
+  /**
    * One-off: bind every kind 30617 the relay already holds, owner taken from the
    * event's pubkey, with the same checks as the ingest. Oldest first. A repo
    * name wanted by more than one unbound owner is bound for none of them
    * (`name_contested`): the order of `created_at` is the author's to choose, so
    * it never decides who gets a name. Idempotent: a bound repo is counted, not rewritten.
    */
-  private backfillBindings(): BackfillResult {
+  private backfillBindings(host: DoNip29Host = this.nip29): BackfillResult {
     const bound: BackfillEntry[] = []
     const alreadyBound: BackfillEntry[] = []
     const skipped: BackfillSkip[] = []
     const candidates = new Map<string, Set<string>>()
-    const rows = this.nip29.announcements()
+    const rows = host.announcements()
     const pending: { owner: string; repo: string; channel: string; eventId: string }[] = []
     for (const a of rows) {
       const owner = a.pubkey.toLowerCase()
@@ -675,7 +766,7 @@ export class NostrRelayDO implements DurableObject {
         skip("invalid_name", "the repo name is not allowed")
         continue
       }
-      const role = this.nip29.gitFacts.roleIn(binding.channelId, owner)
+      const role = host.gitFacts.roleIn(binding.channelId, owner)
       if (role !== "owner" && role !== "admin" && role !== "bot") {
         skip("no_role", "the announcement author holds no owner, admin or bot role in the channel")
         continue
@@ -697,7 +788,7 @@ export class NostrRelayDO implements DurableObject {
         alreadyBound.push({ owner: p.owner, repo: p.repo, channel: p.channel })
         continue
       }
-      const refusal = this.bindingRefusal(p.owner, p.repo, p.channel)
+      const refusal = this.bindingRefusal(p.owner, p.repo, p.channel, host)
       if (refusal !== undefined) {
         skip(refusal.code === "not_authorized" ? "no_role" : refusal.code, refusal.message)
         continue
@@ -904,6 +995,14 @@ export class NostrRelayDO implements DurableObject {
     if (request.method === "POST" && GIT_CALL_PATHS.has(url.pathname) && request.headers.has(INTERNAL_HEADER)) {
       return this.handleGitCall(request, url.pathname)
     }
+    // The import door: only the Worker's authenticated door sets the marker.
+    if (url.pathname.startsWith("/__import/")) {
+      if (!request.headers.has(INTERNAL_HEADER) || !this.bindTenantKey(tenantKeyFromUrl(request.url))) {
+        return new Response("not found", { status: 404 })
+      }
+      await this.ensureBackupAlarm()
+      return this.importDoor.handle(request, url)
+    }
 
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
     // an unmapped host cannot create or reveal one.
@@ -916,6 +1015,7 @@ export class NostrRelayDO implements DurableObject {
     if (!staticInfo && request.method !== "OPTIONS" && !this.bindTenant(request)) {
       return new Response("not found", { status: 404 })
     }
+    if (!staticInfo && request.method !== "OPTIONS") await this.ensureBackupAlarm()
 
     // CORS preflight
     if (request.method === "OPTIONS") {

@@ -6,12 +6,13 @@
  * GET requests to the NostrRelayDO Durable Object.
  */
 import type { Env as RelayEnv } from "./NostrRelayDO.js"
+import { stubFor } from "./Namespace.js"
 import { stripInternal } from "./RelayAuthority.js"
 
 export interface MountOptions {
   /** Path to mount the relay (default: "/relay") */
   mountPath?: string
-  /** Instance name for DO idFromName (default: "global") */
+  /** Instance name of the Durable Object (default: "global") */
   instanceName?: string
 }
 
@@ -32,8 +33,7 @@ export async function handleRelayRequest(
   if (url.pathname !== mountPath) return null
 
   const upgrade = request.headers.get("upgrade")
-  const id = env.NOSTR_RELAY.idFromName(instanceName)
-  const stub = env.NOSTR_RELAY.get(id)
+  const stub = stubFor(env, instanceName)
 
   if (upgrade === "websocket") {
     // Forward WebSocket upgrade directly
