@@ -384,6 +384,16 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
+    // NIP-05: resolve `?name=` from the newest stored kind:0 of each author
+    if (request.method === "GET" && url.pathname === "/.well-known/nostr.json") {
+      return this.handleNip05(url)
+    }
+
+    // Buzz invite claim: the DO mints no invites, so every code is invalid
+    if (request.method === "POST" && url.pathname === "/api/invites/claim") {
+      return this.handleInviteClaim(request, url)
+    }
+
     // HTTP bridge
     if (
       request.method === "POST" &&
@@ -459,6 +469,56 @@ export class NostrRelayDO implements DurableObject {
       return claimed
     }
     throw new HttpError(401, "missing Nostr auth")
+  }
+
+  /**
+   * GET /.well-known/nostr.json?name=: names resolve from each author's newest
+   * kind:0 `nip05` handle, and only when the handle's domain is this host. A
+   * newer kind:0 with another (or no) handle therefore clears the mapping.
+   */
+  private handleNip05(url: URL): Response {
+    const name = (url.searchParams.get("name") ?? "").toLowerCase()
+    const names: Record<string, string> = {}
+    if (/^[a-z0-9._-]{1,64}$/.test(name)) {
+      const host = url.hostname.toLowerCase()
+      const rows = this.sql
+        .exec(
+          `SELECT pubkey, content FROM events e
+           WHERE kind = 0 AND content LIKE ?
+             AND created_at = (SELECT MAX(created_at) FROM events WHERE kind = 0 AND pubkey = e.pubkey)
+           LIMIT 50`,
+          `%${name}@%`
+        )
+        .toArray() as Array<{ pubkey: string; content: string }>
+      for (const row of rows) {
+        let handle: unknown
+        try {
+          handle = (JSON.parse(row.content) as { nip05?: unknown }).nip05
+        } catch {
+          continue
+        }
+        if (typeof handle === "string" && handle.toLowerCase() === `${name}@${host}`) {
+          names[name] = row.pubkey
+          break
+        }
+      }
+    }
+    return this.jsonResponse({ names })
+  }
+
+  /** POST /api/invites/claim: authenticated, but no code can verify yet. */
+  private async handleInviteClaim(request: Request, url: URL): Promise<Response> {
+    try {
+      const bodyText = await request.text()
+      if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
+      await this.authenticateHttp(request, url, bodyText)
+      return this.jsonResponse({ error: "invite_invalid" }, 403)
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return this.jsonResponse({ error: error.message }, error.status)
+      }
+      return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
+    }
   }
 
   private async handleBridge(request: Request, url: URL): Promise<Response> {
