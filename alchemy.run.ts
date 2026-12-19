@@ -9,7 +9,7 @@
  *
  * Optional env, read at deploy/dev time: RELAY_URLS, AUTH_REQUIRED,
  * DEV_PUBKEY_HEADER (dev only), RELAY_NAME, RELAY_DESCRIPTION, RELAY_PUBKEY,
- * RELAY_CONTACT, RELAY_PRIVATE_KEY (bound as a secret, never logged).
+ * RELAY_CONTACT, MEDIA_MAX_BYTES, RELAY_PRIVATE_KEY (bound as a secret, never logged).
  */
 import * as Alchemy from "alchemy"
 import * as Cloudflare from "@alchemy.run/cloudflare"
@@ -53,6 +53,9 @@ export default Alchemy.Stack(
   { providers: Cloudflare.providers(), state: Alchemy.localState() },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage
+    // Buzz-compatible Blossom media lives in R2. Without the binding the relay
+    // still boots and the media routes answer 501.
+    const media = yield* Cloudflare.R2.Bucket("Media")
     const relay = yield* Cloudflare.Worker("Relay", {
       ...workerName(stage),
       main: "./src/relay/backends/cloudflare/worker.ts",
@@ -61,10 +64,11 @@ export default Alchemy.Stack(
       dev: { host: "127.0.0.1", port: Number(process.env.PORT ?? 8788), strictPort: true },
       env: {
         NOSTR_RELAY: Cloudflare.DurableObject<NostrRelayDO>("NostrRelayDO"),
+        MEDIA: media,
         RELAY_NAME: process.env.RELAY_NAME ?? "nostr-effect relay",
         RELAY_DESCRIPTION: process.env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
         ...relayKey,
-        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT"]),
+        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES"]),
       },
     })
     return { url: relay.url }

@@ -17,6 +17,15 @@ import type { EventStore } from "../../storage/EventStore.js"
 import { withSharedOverlay } from "./DoSharedProjections.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
+import {
+  handleMediaRequest,
+  UploadLimiter,
+  isMediaRoute,
+  mediaBasesFromRelayUrls,
+  createMediaImetaModule,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  type MediaBucket,
+} from "./DoMedia.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -61,6 +70,10 @@ export interface Env {
   RELAY_VERSION?: string
   /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
   DEV_PUBKEY_HEADER?: string
+  /** R2 bucket for Buzz-compatible Blossom media. Without it the media routes answer 501. */
+  MEDIA?: R2Bucket
+  /** Largest media upload buffered, in bytes. Default 32 MiB. */
+  MEDIA_MAX_BYTES?: string
 }
 
 type Runtime = ManagedRuntime.ManagedRuntime<
@@ -115,7 +128,10 @@ export class NostrRelayDO implements DurableObject {
   >
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
+  private readonly uploadLimiter = new UploadLimiter()
   private readonly nip29: DoNip29Host
+  private readonly media: MediaBucket | undefined
+  private readonly mediaMaxBytes: number
   /** Configured RELAY_URLS; only those naming this DO's tenant are honoured. */
   private readonly configuredRelayUrls: readonly string[]
   /** Tenant (request host) this DO serves; fixed by the first host-bound request. */
@@ -140,6 +156,9 @@ export class NostrRelayDO implements DurableObject {
     initDoSchema(this.sql)
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
+    this.media = env.MEDIA as unknown as MediaBucket | undefined
+    const maxBytes = Number.parseInt(env.MEDIA_MAX_BYTES ?? "", 10)
+    this.mediaMaxBytes = maxBytes > 0 ? maxBytes : DEFAULT_MAX_UPLOAD_BYTES
 
     // Connection auth and subscriptions live in memory, which a hibernation
     // wake discards; keep them in SQLite and rebuild them for the sockets
@@ -180,12 +199,19 @@ export class NostrRelayDO implements DurableObject {
       (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
     ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module, BuzzTimestampModule, Nip17Module])
 
-    // Keep NipRegistry layer reference for relay info lookup
-    this.nipRegistryLayer = NipRegistryLive(modules)
-
+    // Events that reference media must name blobs this relay stores. Only when R2
+    // is bound: without it nothing can have been uploaded, so the check would
+    // reject every imeta event.
     this.configuredRelayUrls = env.RELAY_URLS
       ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
       : DEFAULT_RELAY_URLS
+    if (this.media !== undefined) {
+      modules.push(createMediaImetaModule(this.media, mediaBasesFromRelayUrls(this.configuredRelayUrls)))
+    }
+
+    // Keep NipRegistry layer reference for relay info lookup
+    this.nipRegistryLayer = NipRegistryLive(modules)
+
     this.sql.exec("CREATE TABLE IF NOT EXISTS tenant_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     this.sql.exec("CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
     const storedTenant = this.sql
@@ -464,6 +490,15 @@ export class NostrRelayDO implements DurableObject {
       // Return simple text for browsers
       return new Response(`${relayInfo.name ?? "nostr-effect relay"}\n\nConnect via WebSocket for Nostr relay`, {
         headers: { "Content-Type": "text/plain" },
+      })
+    }
+
+    // Buzz-compatible Blossom media, stored in R2
+    if (isMediaRoute(request.method, url.pathname)) {
+      return handleMediaRequest(request, url, this.media, {
+        maxBytes: this.mediaMaxBytes,
+        extraHeaders: this.corsHeaders(),
+        limiter: this.uploadLimiter,
       })
     }
 
@@ -1140,8 +1175,9 @@ export class NostrRelayDO implements DurableObject {
   private corsHeaders(): Record<string, string> {
     return {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-SHA-256, Range",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Retry-After",
     }
   }
 }
