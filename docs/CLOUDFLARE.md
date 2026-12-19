@@ -235,6 +235,18 @@ RELAY_PRIVATE_KEY=<64 hex> RELAY_URLS=wss://your.relay just cf-deploy   # needs 
   its own generated key; a fresh one changes the relay identity.
 - `alchemy deploy` refuses to run with `DEV_PUBKEY_HEADER` set.
 
+### Local CI
+
+```bash
+BUZZ_REPO=/path/to/buzz just ci   # about 80s warm
+```
+
+Runs `pnpm run verify` (typecheck, the no-GitHub-Actions and infra gates, the
+full unit suite), then `just cf-verify`. It does **not** replace
+`pnpm run verify:postgres`: `ci` skips the `PostgresStore` suite (the gate
+prints a banner naming it), and that suite remains the gate for storage changes
+and releases. A cold `cargo build` of the Buzz test client is not in the 80s.
+
 ### Testing a deploy
 
 Use a throwaway stage so nothing prod-like is touched:
