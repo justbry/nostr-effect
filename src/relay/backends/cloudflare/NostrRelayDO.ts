@@ -330,7 +330,8 @@ export class NostrRelayDO implements DurableObject {
       env.RELAY_IMPORT_TOKEN !== undefined && env.RELAY_IMPORT_TOKEN.length >= MIN_IMPORT_TOKEN_LENGTH
         ? env.RELAY_IMPORT_TOKEN
         : undefined
-    const pipeline = this.buildPipeline()
+    // An import still open is compared as loaded: the replay writes no projections yet.
+    const pipeline = this.buildPipeline(!importInProgress(this.sql))
     this.nip29 = pipeline.nip29
     this.nipRegistryLayer = pipeline.nipRegistryLayer
     this.layers = pipeline.layers
@@ -339,7 +340,7 @@ export class NostrRelayDO implements DurableObject {
       sql: this.sql,
       tenant: () => this.tenant as string,
       relayPubkey: () => this.nip29.relayPubkey,
-      rebuild: () => this.rebuildGroupState(),
+      rebuild: (persistProjections) => this.rebuildGroupState(persistProjections),
       replaySkipped: () => this.nip29.replaySkipped,
       ownerPubkey: this.membership.ownerPubkey,
       reopenTenant: env.RELAY_IMPORT_REOPEN === undefined ? undefined : tenantKey(env.RELAY_IMPORT_REOPEN),
@@ -360,13 +361,13 @@ export class NostrRelayDO implements DurableObject {
    * replays the stored events when it is made, so building it again is how group
    * state is brought back in step with rows written around it (the import door).
    */
-  private buildPipeline(): {
+  private buildPipeline(persistProjections: boolean): {
     nip29: DoNip29Host
     nipRegistryLayer: Layer.Layer<NipRegistry>
     layers: Layer.Layer<MessageHandler | SubscriptionManager | ConnectionManager | AuthService>
   } {
     const env = this.env
-    const nip29 = createDoNip29Host(this.sql, this.store, env.RELAY_PRIVATE_KEY)
+    const nip29 = createDoNip29Host(this.sql, this.store, env.RELAY_PRIVATE_KEY, { persistProjections })
 
     // Create custom NIP-11 module with environment config
     const nip11Config: {
@@ -429,12 +430,13 @@ export class NostrRelayDO implements DurableObject {
    * the NIP-29 engine is replayed from SQL, the Effect runtime and its connection
    * and subscription state are dropped, and the sockets go with them (a client
    * reconnects and authenticates against the rebuilt state). The import door calls
-   * this after it wrote rows around the engine, on reset and on close.
+   * this after it wrote rows around the engine. `persistProjections` is false while the
+   * import is open (the rows are compared as loaded) and true once it is closed.
    */
-  private async rebuildGroupState(): Promise<void> {
+  private async rebuildGroupState(persistProjections: boolean): Promise<void> {
     // Build first: anything that asks for the runtime while the old one is disposed
     // gets one made from the new layers.
-    const pipeline = this.buildPipeline()
+    const pipeline = this.buildPipeline(persistProjections)
     this.nip29 = pipeline.nip29
     this.nipRegistryLayer = pipeline.nipRegistryLayer
     this.layers = pipeline.layers

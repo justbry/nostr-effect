@@ -310,6 +310,15 @@ export const duplicateReplaceableCount = (sql: SqlStorage): number =>
      )`
   )
 
+/** Stored events per kind, for the door's status and the manifest's `byKind`. */
+export const kindCounts = (sql: SqlStorage): Record<string, number> =>
+  Object.fromEntries(
+    sql
+      .exec<{ kind: number; n: number }>("SELECT kind, COUNT(*) AS n FROM events GROUP BY kind ORDER BY kind")
+      .toArray()
+      .map((r) => [String(r.kind), Number(r.n)])
+  )
+
 /** Every number `status` reports besides phase and tenant. */
 export const tenantCounts = (sql: SqlStorage, relayPubkey: string): TenantCounts => ({
   ...eventDigest(sql),
