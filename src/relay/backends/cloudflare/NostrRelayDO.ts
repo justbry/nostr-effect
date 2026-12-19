@@ -14,6 +14,14 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import {
+  handleMediaRequest,
+  isMediaRoute,
+  mediaBasesFromRelayUrls,
+  createMediaImetaModule,
+  DEFAULT_MAX_UPLOAD_BYTES,
+  type MediaBucket,
+} from "./DoMedia.js"
 import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -50,6 +58,10 @@ export interface Env {
   RELAY_VERSION?: string
   /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
   DEV_PUBKEY_HEADER?: string
+  /** R2 bucket for Buzz-compatible Blossom media. Without it the media routes answer 501. */
+  MEDIA?: R2Bucket
+  /** Largest media upload buffered, in bytes. Default 32 MiB. */
+  MEDIA_MAX_BYTES?: string
 }
 
 type Runtime = ManagedRuntime.ManagedRuntime<
@@ -102,6 +114,8 @@ export class NostrRelayDO implements DurableObject {
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
   private readonly nip29: DoNip29Host
+  private readonly media: MediaBucket | undefined
+  private readonly mediaMaxBytes: number
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -117,6 +131,9 @@ export class NostrRelayDO implements DurableObject {
     initDoSchema(this.sql)
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
+    this.media = env.MEDIA as unknown as MediaBucket | undefined
+    const maxBytes = Number.parseInt(env.MEDIA_MAX_BYTES ?? "", 10)
+    this.mediaMaxBytes = maxBytes > 0 ? maxBytes : DEFAULT_MAX_UPLOAD_BYTES
 
     // Connection auth and subscriptions live in memory, which a hibernation
     // wake discards; keep them in SQLite and rebuild them for the sockets
@@ -154,12 +171,19 @@ export class NostrRelayDO implements DurableObject {
       (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
     ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module])
 
-    // Keep NipRegistry layer reference for relay info lookup
-    this.nipRegistryLayer = NipRegistryLive(modules)
-
     const relayUrls = env.RELAY_URLS
       ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
       : DEFAULT_RELAY_URLS
+    // Events that reference media must name blobs this relay stores. Only when R2
+    // is bound: without it nothing can have been uploaded, so the check would
+    // reject every imeta event.
+    if (this.media !== undefined) {
+      modules.push(createMediaImetaModule(this.media, mediaBasesFromRelayUrls(relayUrls)))
+    }
+
+    // Keep NipRegistry layer reference for relay info lookup
+    this.nipRegistryLayer = NipRegistryLive(modules)
+
     const authLive = makeAuthServiceLayer({
       relayUrls,
       authRequired: env.AUTH_REQUIRED !== "false",
@@ -382,6 +406,14 @@ export class NostrRelayDO implements DurableObject {
       // Return simple text for browsers
       return new Response(`${relayInfo.name ?? "nostr-effect relay"}\n\nConnect via WebSocket for Nostr relay`, {
         headers: { "Content-Type": "text/plain" },
+      })
+    }
+
+    // Buzz-compatible Blossom media, stored in R2
+    if (isMediaRoute(request.method, url.pathname)) {
+      return handleMediaRequest(request, url, this.media, {
+        maxBytes: this.mediaMaxBytes,
+        extraHeaders: this.corsHeaders(),
       })
     }
 
@@ -956,8 +988,9 @@ export class NostrRelayDO implements DurableObject {
   private corsHeaders(): Record<string, string> {
     return {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-SHA-256, Range",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
     }
   }
 }
