@@ -164,6 +164,7 @@ export interface ThreadSummaryContent {
 }
 
 const MAX_SUMMARY_PARTICIPANTS = 10
+/** Deliberate cap: a thread or channel scan reads at most this many newest events. */
 const MAX_THREAD_EVENTS = 1000
 
 /** The fields of a stored event the summary reads. */

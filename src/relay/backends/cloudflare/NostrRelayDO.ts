@@ -526,7 +526,7 @@ export class NostrRelayDO implements DurableObject {
       | readonly ["OK", string, boolean, string]
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
-    if (ok[2]) {
+    if (ok[2] && !ok[3].startsWith("duplicate:")) {
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
@@ -661,7 +661,9 @@ export class NostrRelayDO implements DurableObject {
 
       // Broadcast to matching subscriptions
       this.broadcastEvents(result.broadcasts)
-      if (result.responses.some((r) => r[0] === "OK" && r[2] === true)) {
+      // A duplicate is OK=true too; re-running side effects on it would let a
+      // replayed event make the relay post again.
+      if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
         this.nip29.emitThreadSummaries(touched)
         const event = this.acceptedEvent(raw)
         if (event !== undefined) this.nip29.runWorkflows(event)
@@ -828,8 +830,11 @@ export class NostrRelayDO implements DurableObject {
   private acceptedEvent(raw: string): NostrEvent | undefined {
     try {
       const frame: unknown = JSON.parse(raw)
-      return Array.isArray(frame) && frame[0] === "EVENT" && this.threadsTouchedBy(frame[1]) !== undefined
-        ? (frame[1] as NostrEvent)
+      if (!Array.isArray(frame) || frame[0] !== "EVENT") return undefined
+      const e = frame[1] as { kind?: unknown; pubkey?: unknown; tags?: unknown } | null
+      return typeof e === "object" && e !== null && typeof e.kind === "number" &&
+        typeof e.pubkey === "string" && Array.isArray(e.tags)
+        ? (e as unknown as NostrEvent)
         : undefined
     } catch {
       return undefined
