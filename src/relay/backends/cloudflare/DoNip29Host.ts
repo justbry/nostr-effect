@@ -98,8 +98,10 @@ const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
 /** Relay-signed membership notifications (Buzz): member added / removed. */
 export const MEMBER_ADDED_KIND = 44100
 export const MEMBER_REMOVED_KIND = 44101
+/** NIP-59 gift wrap: NIP-17 private DMs ride in it, readable only by the p-tagged recipient. */
+export const GIFT_WRAP_KIND = 1059
 /** Kinds whose readers must name themselves in `#p` (Buzz P_GATED_KINDS subset served here). */
-const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND])
+const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND, GIFT_WRAP_KIND])
 
 interface ReqFilter {
   readonly kinds?: readonly number[]
