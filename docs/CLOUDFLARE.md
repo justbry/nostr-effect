@@ -358,3 +358,21 @@ Trade-off: Events stored in one region may not be visible from another without r
 - [WebSocket Hibernation](https://developers.cloudflare.com/durable-objects/best-practices/websockets/#websocket-hibernation-api)
 - [DO Limits](https://developers.cloudflare.com/durable-objects/platform/limits/)
 - [DO Pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/)
+
+## Buzz-compatible media (R2)
+
+The Durable Object relay serves Buzz's Blossom media surface when an R2 bucket is bound as `MEDIA`
+(`alchemy.run.ts` binds one; with plain wrangler add `[[r2_buckets]] binding = "MEDIA"`). Without the
+binding the relay boots normally and the media routes answer `501`.
+
+- `PUT /upload`, `PUT /media/upload` (legacy alias: images and video only): kind:24242 `t=upload`
+  auth, mandatory `X-SHA-256` that the signed `x` tag names and the body must hash to, JSON
+  descriptor (`url`, `sha256`, `size`, `type`, `uploaded`, plus `dim` and `duration` when known).
+- `GET|HEAD /media/<sha256>[.ext|.thumb.jpg]`: kind:24242 `t=get` auth (`x` or `server` scoped),
+  single `Range` support, `nosniff` + `CSP: default-src 'none'`, generic files as attachments.
+- Events carrying `imeta` tags are rejected (`invalid: ...`) unless they name local, stored blobs.
+
+Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than
+Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored
+original, and the descriptor omits `thumb`); no relay-membership gate, rate limit or upload records;
+Permissive (pre-NIP-FI) auth rules only.
