@@ -570,7 +570,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = result.responses
+    const events = this.withSummaryOverlay(raw, result.responses)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -655,7 +655,7 @@ export class NostrRelayDO implements DurableObject {
       await this.persistConnectionState(connectionId, raw, result.responses)
 
       // Send responses to this connection
-      for (const response of result.responses) {
+      for (const response of this.withSummaryOverlay(raw, result.responses)) {
         ws.send(JSON.stringify(response))
       }
 
@@ -780,6 +780,39 @@ export class NostrRelayDO implements DurableObject {
       ] as unknown as RelayMessage
     }
     return undefined
+  }
+
+  /**
+   * Add computed kind:39005 summaries to a REQ's responses, ahead of EOSE.
+   * Other frames and filters that cannot match 39005 pass through unchanged.
+   */
+  private withSummaryOverlay(raw: string, responses: readonly RelayMessage[]): readonly RelayMessage[] {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return responses
+    }
+    if (!Array.isArray(frame) || frame[0] !== "REQ" || typeof frame[1] !== "string") return responses
+    const subId = frame[1]
+    const eose = responses.findIndex((r) => r[0] === "EOSE" && r[1] === subId)
+    if (eose < 0) return responses
+    const seen = new Set<string>()
+    const overlay: RelayMessage[] = []
+    try {
+      for (const filter of frame.slice(2)) {
+        for (const event of this.nip29.threadSummariesForFilter(filter)) {
+          if (seen.has(event.id)) continue
+          seen.add(event.id)
+          overlay.push(["EVENT", subId, event] as unknown as RelayMessage)
+        }
+      }
+    } catch {
+      return responses
+    }
+    return overlay.length === 0
+      ? responses
+      : [...responses.slice(0, eose), ...overlay, ...responses.slice(eose)]
   }
 
   /** Threads whose summary a raw `["EVENT", ...]` frame may change; read before it is handled. */

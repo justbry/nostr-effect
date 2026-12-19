@@ -42,6 +42,7 @@ import {
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
+import { matchesFilter } from "../../core/FilterMatcher.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
 
 const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
@@ -213,6 +214,12 @@ export interface DoNip29Host {
   readonly emitThreadSummaries: (threads: readonly ThreadRef[]) => void
   /** Current relay-signed summary for one thread, recomputed from stored events. */
   readonly buildThreadSummary: (thread: ThreadRef) => NostrEvent
+  /**
+   * Summaries a REQ filter asks for, computed on read (Buzz synthesizes them at
+   * query time too). Needs `kinds` to include 39005 and a non-empty `#h`;
+   * returns one per thread in those channels that has replies.
+   */
+  readonly threadSummariesForFilter: (filter: unknown) => readonly NostrEvent[]
   /**
    * Fire the narrow `message_posted` workflows (see DoWorkflow.ts) for an
    * accepted event: stores relay-signed replies, queues them and the resulting
@@ -659,6 +666,39 @@ export const createDoNip29Host = (
     return [...found.values()]
   }
 
+  const MAX_OVERLAY_THREADS = 100
+  const threadSummariesForFilter = (raw: unknown): readonly NostrEvent[] => {
+    if (typeof raw !== "object" || raw === null) return []
+    const filter = raw as Record<string, unknown>
+    const kinds = filter["kinds"]
+    const channels = filter["#h"]
+    if (!Array.isArray(kinds) || !kinds.includes(THREAD_SUMMARY_KIND)) return []
+    if (!Array.isArray(channels) || channels.length === 0) return []
+    const wanted = (name: string): readonly string[] | undefined => {
+      const v = filter[name]
+      return Array.isArray(v) && v.length > 0 ? (v as string[]) : undefined
+    }
+    const roots = wanted("#e") ?? wanted("#d")
+    const limit =
+      typeof filter["limit"] === "number" ? Math.max(0, Math.min(filter["limit"], MAX_OVERLAY_THREADS)) : MAX_OVERLAY_THREADS
+    const out: NostrEvent[] = []
+    for (const channel of channels as string[]) {
+      if (typeof channel !== "string") continue
+      const events = run(eventStore.queryEvents([{ "#h": [channel], limit: MAX_THREAD_EVENTS } as never]))
+      const seen = new Set<string>()
+      for (const e of events) {
+        if (e.kind === 5 || RELAY_SIGNED_ONLY_KINDS.has(e.kind)) continue
+        const root = resolveThread(e.tags)?.root
+        if (root === undefined || seen.has(root) || (roots && !roots.includes(root))) continue
+        seen.add(root)
+        if (out.length >= limit) return out
+        const summary = buildThreadSummary({ channel, root })
+        if (matchesFilter(summary, filter as never)) out.push(summary)
+      }
+    }
+    return out
+  }
+
   const emitThreadSummaries = (threads: readonly ThreadRef[]): void => {
     for (const thread of threads) pending.push(buildThreadSummary(thread))
   }
@@ -780,6 +820,7 @@ export const createDoNip29Host = (
     threadRootsTouched,
     emitThreadSummaries,
     runWorkflows,
+    threadSummariesForFilter,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
   }
