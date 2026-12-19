@@ -115,8 +115,6 @@
     "check:no-github-actions": "tsx scripts/check-no-github-actions.ts",
     "verify": "pnpm run typecheck && pnpm run check:no-github-actions && pnpm run infra-gates && pnpm run test",
     "verify:postgres": "bash scripts/verify-with-postgres.sh",
-    "verify:cf": "bash scripts/verify-cf.sh",
-    "dev:cf": "alchemy dev",
     "build:check": "vp pack src/index.ts --out-dir /tmp/nostr-effect-build-check --platform node --target esnext --no-dts",
     "build": "vp pack src/index.ts --out-dir dist --platform node --target esnext --no-dts",
     "fmt": "vp fmt",
