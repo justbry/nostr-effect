@@ -526,7 +526,10 @@ export class NostrRelayDO implements DurableObject {
       | readonly ["OK", string, boolean, string]
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
-    if (ok[2]) this.nip29.emitThreadSummaries(touched)
+    if (ok[2]) {
+      this.nip29.emitThreadSummaries(touched)
+      this.nip29.runWorkflows(body as NostrEvent)
+    }
     this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Rejections are still a 200 with accepted=false, as Buzz's relay does;
@@ -660,6 +663,8 @@ export class NostrRelayDO implements DurableObject {
       this.broadcastEvents(result.broadcasts)
       if (result.responses.some((r) => r[0] === "OK" && r[2] === true)) {
         this.nip29.emitThreadSummaries(touched)
+        const event = this.acceptedEvent(raw)
+        if (event !== undefined) this.nip29.runWorkflows(event)
       }
       await this.deliverNotifications()
     } catch (error) {
@@ -784,6 +789,17 @@ export class NostrRelayDO implements DurableObject {
       return Array.isArray(frame) && frame[0] === "EVENT" ? this.threadsTouchedBy(frame[1]) : []
     } catch {
       return []
+    }
+  }
+
+  private acceptedEvent(raw: string): NostrEvent | undefined {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      return Array.isArray(frame) && frame[0] === "EVENT" && this.threadsTouchedBy(frame[1]) !== undefined
+        ? (frame[1] as NostrEvent)
+        : undefined
+    } catch {
+      return undefined
     }
   }
 

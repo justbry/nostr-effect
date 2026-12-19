@@ -42,6 +42,7 @@ import {
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
+import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
 
 const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
 
@@ -212,6 +213,12 @@ export interface DoNip29Host {
   readonly emitThreadSummaries: (threads: readonly ThreadRef[]) => void
   /** Current relay-signed summary for one thread, recomputed from stored events. */
   readonly buildThreadSummary: (thread: ThreadRef) => NostrEvent
+  /**
+   * Fire the narrow `message_posted` workflows (see DoWorkflow.ts) for an
+   * accepted event: stores relay-signed replies, queues them and the resulting
+   * thread summaries for live delivery.
+   */
+  readonly runWorkflows: (event: NostrEvent) => void
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
 }
@@ -656,6 +663,33 @@ export const createDoNip29Host = (
     for (const thread of threads) pending.push(buildThreadSummary(thread))
   }
 
+  const runWorkflows = (event: NostrEvent): void => {
+    const channel = getHTag(event)
+    if (channel === undefined || event.kind !== 9 || event.pubkey === relayPubkey) return
+    const isReply = resolveThread(event.tags) !== undefined
+    const defs = run(
+      eventStore.queryEvents([{ kinds: [WORKFLOW_DEFINITION_KIND], "#h": [channel], limit: 100 } as never])
+    )
+    for (const def of defs) {
+      const workflow = parseWorkflow(def.content)
+      if (workflow === undefined) continue
+      if (workflow.triggerIsReply !== undefined && workflow.triggerIsReply !== isReply) continue
+      for (const step of workflow.steps) {
+        const root = resolveThread(event.tags)?.root ?? event.id
+        const tags: string[][] = [["h", channel]]
+        if (step.replyInThread) tags.push(["e", root, "", "reply"])
+        const reply = finalizeEvent(
+          { kind: 9, created_at: Math.floor(Date.now() / 1000), tags, content: step.text },
+          secretKey
+        ) as unknown as NostrEvent
+        const stored = run(eventStore.storeEvent(reply).pipe(Effect.catch(() => Effect.succeed(false))))
+        if (!stored) continue
+        pending.push(reply)
+        if (step.replyInThread) emitThreadSummaries([{ channel, root }])
+      }
+    }
+  }
+
   const preStoreHook: PreStoreHook = (event) =>
     Effect.sync(() => {
       if (BUZZ_KINDS.has(event.kind)) {
@@ -745,6 +779,7 @@ export const createDoNip29Host = (
     module,
     threadRootsTouched,
     emitThreadSummaries,
+    runWorkflows,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
   }
