@@ -10,7 +10,7 @@ Keep this file up to date whenever adding or removing support.
 | NIP | Title | Spec | Code (service/wrapper/module) | Tests |
 |-----|-------|------|--------------------------------|-------|
 | 01 | Basic protocol flow | `~/code/nips/01.md` | `src/relay/core/nip/modules/Nip01Module.ts`, `src/core/Schema.ts` (open `#` tag filters), `src/relay/core/FilterMatcher.ts` | `src/relay/FilterMatcher.test.ts`, `src/core/Schema.test.ts` |
-| 02 | Follow list | `~/code/nips/02.md` | `src/client/FollowListService.ts` | `src/client/FollowListService.test.ts` |
+| 02 | Follow list | `~/code/nips/02.md` | `src/client/FollowListService.ts`, `src/relay/core/nip/modules/Nip02Module.ts` (relay advertisement) | `src/client/FollowListService.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 03 | OpenTimestamps attestations | `~/code/nips/03.md` | `src/wrappers/nip03.ts` | `src/wrappers/nip03.test.ts` |
 | 04 | Legacy encrypted DMs | `~/code/nips/04.md` | `src/wrappers/nip04.ts` | `src/core/Nip04.test.ts` |
 | 05 | DNS-based identifiers | `~/code/nips/05.md` | `src/client/Nip05Service.ts` | `src/client/Nip05Service.test.ts` |
@@ -18,22 +18,22 @@ Keep this file up to date whenever adding or removing support.
 | 08 | Handling mentions | `~/code/nips/08.md` | `src/wrappers/nip08.ts` | `src/wrappers/nip08.test.ts` |
 | 07 | window.nostr capability | `~/code/nips/07.md` | `src/wrappers/nip07.ts` | `src/wrappers/nip07.test.ts` |
 | 09 | Event deletion | `~/code/nips/09.md` | `src/relay/core/MessageHandler.ts` (`e` + `a` tags) | `src/relay/Nip09Deletion.test.ts` |
-| 10 | Reply threading | `~/code/nips/10.md` | `src/client/Nip10Service.ts` | `src/client/Nip10Service.test.ts` |
+| 10 | Reply threading | `~/code/nips/10.md` | `src/client/Nip10Service.ts`, `src/relay/core/nip/modules/Nip10Module.ts` (relay advertisement) | `src/client/Nip10Service.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 11 | Relay information | `~/code/nips/11.md` | `src/relay/core/nip/modules/Nip11Module.ts`, `src/core/Nip11.ts` (banner/self/terms aligned) | `src/core/Nip11.test.ts`, `src/relay/RelayInfo.test.ts` |
 | 12 | Generic tag queries (moved to NIP-01) | `~/code/nips/12.md` | `src/core/Schema.ts`, `src/relay/core/FilterMatcher.ts` | `src/relay/FilterMatcher.test.ts` |
 | 13 | Proof of Work | `~/code/nips/13.md` | `src/wrappers/nip13.ts` | `src/core/Nip13.test.ts` |
 | 14 | Subject tag | `~/code/nips/14.md` | `src/wrappers/nip14.ts` | `src/wrappers/nip14.test.ts` |
 | 15 | Nostr Marketplace | `~/code/nips/15.md` | `src/client/MarketplaceService.ts` | `src/client/MarketplaceService.test.ts` |
 | 16 | Event treatment | `~/code/nips/16.md` | `src/relay/core/nip/modules/Nip16Module.ts` (ephemeral → broadcast, no store) | `src/relay/core/nip/NipRegistry.test.ts`, `src/relay/Nip16Ephemeral.test.ts` |
-| 17 | Private direct messages | `~/code/nips/17.md` | `src/client/Nip17Service.ts` | `src/core/Nip17.test.ts`, `src/client/Nip17Service.test.ts` |
+| 17 | Private direct messages | `~/code/nips/17.md` | `src/client/Nip17Service.ts`, `src/relay/core/nip/modules/Nip17Module.ts` (relay advertisement; opt-in, enabled on the Cloudflare DO relay, which serves kind 1059 only to the p-tagged recipient) | `src/core/Nip17.test.ts`, `src/client/Nip17Service.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 18 | Reposts | `~/code/nips/18.md` | `src/client/Nip18Service.ts`, `src/wrappers/nip18.ts` (`q` quote, addressable `a`) | `src/client/Nip18Service.test.ts`, `src/parity-100.test.ts` |
 | 19 | bech32 encoding | `~/code/nips/19.md` | `src/core/Nip19.ts`, `src/wrappers/nip19.ts` | `src/core/Nip19.test.ts`, `src/wrappers/nip19.test.ts` |
 | 20 | Command results | `~/code/nips/20.md` | `src/relay/core/MessageHandler.ts` | `src/relay/Nip20CommandResults.test.ts` |
 | 21 | nostr: URI scheme | `~/code/nips/21.md` | `src/core/Nip21.ts`, `src/wrappers/nip21.ts` | `src/core/Nip21.test.ts` |
 | 22 | Comment | `~/code/nips/22.md` | `src/wrappers/nip22.ts` | `src/wrappers/nip22.test.ts` |
-| 23 | Long-form content | `~/code/nips/23.md` | `src/client/Nip23Service.ts` | `src/client/Nip23Service.test.ts` |
+| 23 | Long-form content | `~/code/nips/23.md` | `src/client/Nip23Service.ts`, `src/relay/core/nip/modules/Nip23Module.ts` (relay advertisement) | `src/client/Nip23Service.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 24 | Extra metadata fields and tags | `~/code/nips/24.md` | `src/wrappers/nip24.ts` | `src/wrappers/nip24.test.ts` |
-| 25 | Reactions | `~/code/nips/25.md` | `src/client/Nip25Service.ts` (`a`/`k`, kind 17 external) | `src/client/Nip25Service.test.ts` |
+| 25 | Reactions | `~/code/nips/25.md` | `src/client/Nip25Service.ts` (`a`/`k`, kind 17 external), `src/relay/core/nip/modules/Nip25Module.ts` (relay advertisement) | `src/client/Nip25Service.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 26 | Delegated event signing | `~/code/nips/26.md` | `src/wrappers/nip26.ts` | `src/wrappers/nip26.test.ts` |
 | 27 | Content parsing | `~/code/nips/27.md` | `src/wrappers/nip27.ts` | `src/core/Nip27.test.ts` |
 | 28 | Public chat | `~/code/nips/28.md` | `src/client/ChatService.ts`, `src/relay/core/nip/modules/Nip28Module.ts` | `src/client/ChatService.test.ts` |
@@ -46,7 +46,7 @@ Keep this file up to date whenever adding or removing support.
 | 35 | Torrents | `~/code/nips/35.md` | `src/wrappers/nip35.ts` | `src/wrappers/nip35.test.ts` |
 | 36 | Sensitive content (content-warning) | `~/code/nips/36.md` | `src/wrappers/nip36.ts` | `src/wrappers/nip36.test.ts` |
 | 37 | Draft wraps | `~/code/nips/37.md` | `src/wrappers/nip37.ts` | `src/wrappers/nip37.test.ts` |
-| 38 | User statuses | `~/code/nips/38.md` | `src/client/Nip38Service.ts` | `src/client/Nip38Service.test.ts` |
+| 38 | User statuses | `~/code/nips/38.md` | `src/client/Nip38Service.ts`, `src/relay/core/nip/modules/Nip38Module.ts` (relay advertisement) | `src/client/Nip38Service.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 39 | External identities | `~/code/nips/39.md` | `src/client/Nip39Service.ts` | `src/client/Nip39Service.test.ts` |
 | 40 | Expiration timestamp | `~/code/nips/40.md` | `src/relay/core/nip/modules/Nip40Module.ts`, `src/relay/backends/bun/BunSqliteStore.ts` | `src/relay/Nip40Expiration.test.ts`, `src/core/Nip40.test.ts` |
 | 42 | Client authentication | `~/code/nips/42.md` | `src/relay/core/nip/modules/Nip42Module.ts` | `src/core/Nip42.test.ts`, `src/relay/core/nip/modules/Nip42Module.test.ts` |
@@ -63,7 +63,7 @@ Keep this file up to date whenever adding or removing support.
 | 53 | Live activities | `~/code/nips/53.md` | `src/client/Nip53Service.ts` | `src/client/Nip53Service.test.ts` |
 | 54 | Wiki | `~/code/nips/54.md` | `src/wrappers/nip54.ts` | `src/core/Nip54.test.ts` |
 | 55 | Android signer application | `~/code/nips/55.md` | `src/wrappers/nip55.ts` | `src/wrappers/nip55.test.ts` |
-| 56 | Reporting | `~/code/nips/56.md` | `src/wrappers/nip56.ts` | `src/wrappers/nip56.test.ts` |
+| 56 | Reporting | `~/code/nips/56.md` | `src/wrappers/nip56.ts`, `src/relay/core/nip/modules/Nip56Module.ts` (relay advertisement) | `src/wrappers/nip56.test.ts`, `src/relay/backends/cloudflare/DoNipGaps.test.ts` |
 | 57 | Lightning zaps | `~/code/nips/57.md` | `src/client/ZapService.ts` (Appendix F/G), `src/relay/core/nip/modules/Nip57Module.ts` | `src/client/ZapService.test.ts`, `src/client/ZapService.appendix.test.ts` |
 | 58 | Badges | `~/code/nips/58.md` | `src/client/Nip58Service.ts` (10008 profile badges, 30008 sets) | `src/client/Nip58Service.test.ts` |
 | 59 | Gift wrap (verified wrap, seal, rumor ID, author, recipient binding, and unwrap provenance) | `~/code/nips/59.md` | `src/core/Nip59.ts`, `src/wrappers/nip59.ts` | `src/core/Nip59.test.ts` |
