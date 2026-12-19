@@ -27,3 +27,12 @@ cf-destroy stage:
 # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e; BUZZ_REPO is required
 cf-verify:
     PORT={{port}} ALCHEMY_BIN={{alchemy}} bash scripts/verify-cf.sh
+
+# local CI: repo verify (typecheck, gates, unit tests) then the Cloudflare lane
+ci:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    start=$SECONDS
+    pnpm run verify
+    just cf-verify
+    echo "ci OK in $((SECONDS - start))s"
