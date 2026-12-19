@@ -23,11 +23,12 @@ import {
 } from "../../../wrappers/pure.js"
 import type { EventStore } from "../../storage/EventStore.js"
 import type { NipModule, PreStoreHook } from "../../core/nip/NipModule.js"
-import { Accept, Reject, type Policy } from "../../core/policy/Policy.js"
+import { Accept, Reject, Shadow, type Policy } from "../../core/policy/Policy.js"
 import { createNip29GroupPolicyModule, type GroupPolicyEngine } from "../../core/nip/modules/Nip29Module.js"
 import {
   GROUP_ADMINS_KIND,
   GROUP_CREATE_GROUP_KIND,
+  GROUP_DELETE_EVENT_KIND,
   GROUP_EDIT_METADATA_KIND,
   GROUP_JOIN_REQUEST_KIND,
   GROUP_LEAVE_REQUEST_KIND,
@@ -49,6 +50,10 @@ const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
 
 /** Buzz agent profile; its JSON content may carry `channel_add_policy`. */
 const AGENT_PROFILE_KIND = 10100
+
+/** Buzz DM open: a private two-or-more party channel named by the event's `d` tag. */
+export const DM_OPEN_KIND = 41010
+const MAX_DM_PARTICIPANTS = 50
 
 /** NIP-42 AUTH is a protocol message, never a stored event. */
 const AUTH_KIND = 22242
@@ -86,14 +91,17 @@ const REPLAY_KINDS = [
   GROUP_UPDATE_PIN_LIST_KIND,
   GROUP_JOIN_REQUEST_KIND,
   GROUP_LEAVE_REQUEST_KIND,
+  DM_OPEN_KIND,
 ] as const
 const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
 
 /** Relay-signed membership notifications (Buzz): member added / removed. */
 export const MEMBER_ADDED_KIND = 44100
 export const MEMBER_REMOVED_KIND = 44101
+/** NIP-59 gift wrap: NIP-17 private DMs ride in it, readable only by the p-tagged recipient. */
+export const GIFT_WRAP_KIND = 1059
 /** Kinds whose readers must name themselves in `#p` (Buzz P_GATED_KINDS subset served here). */
-const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND])
+const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND, GIFT_WRAP_KIND])
 
 interface ReqFilter {
   readonly kinds?: readonly number[]
@@ -229,6 +237,11 @@ export interface DoNip29Host {
   readonly runWorkflows: (event: NostrEvent) => void
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
+  /**
+   * Whether `viewer` may read `event`. Events of a private channel (and its
+   * relay-signed 39000-39003 state) are readable by members only.
+   */
+  readonly canRead: (event: NostrEvent, viewer: string | undefined) => boolean
 }
 
 const loadOrCreateRelayKey = (sql: SqlStorage, configured: string | undefined): Uint8Array => {
@@ -303,6 +316,16 @@ const BUZZ_KINDS = new Set<number>([
   GROUP_REMOVE_USER_KIND,
   GROUP_LEAVE_REQUEST_KIND,
 ])
+/** Kinds authorized by this file's own rules instead of the engine's permission table. */
+const ENGINE_SKIPPED_KINDS = new Set<number>([...BUZZ_KINDS, GROUP_DELETE_EVENT_KIND, DM_OPEN_KIND])
+const HEX_64 = /^[0-9a-f]{64}$/
+
+const tagValue = (event: { readonly tags: readonly (readonly string[])[] }, name: string): string | undefined =>
+  event.tags.find((t) => t[0] === name && t[1])?.[1]
+
+/** The group an event acts on: a DM names itself with `d`, everything else with `h`. */
+const groupIdOf = (event: NostrEvent): string | undefined =>
+  event.kind === DM_OPEN_KIND ? tagValue(event, "d") : getHTag(event)
 
 const isElevated = (role: string | undefined): boolean => (RANK[role ?? ""] ?? 0) >= 2
 
@@ -332,13 +355,18 @@ const requestedRole = (event: { readonly tags: readonly (readonly string[])[] })
     : undefined
 }
 
-type Reject = { readonly reject: string }
+/**
+ * `reject` answers OK=false. `ignore` answers OK=true but stores nothing, which
+ * is how Buzz treats a role grant or owner removal by a signer without the
+ * authority: accepted, silently without effect.
+ */
+type Verdict = { readonly reject: string } | { readonly ignore: true }
 
 const buzzRules = (
   engine: GroupPolicyEngine,
   event: NostrEvent,
   channelAddPolicy: (pubkey: string) => string | undefined
-): Reject | undefined => {
+): Verdict | undefined => {
   const groupId = getHTag(event)
   if (groupId === undefined) return { reject: "invalid: moderation event requires h tag" }
   const group = engine.getGroup(groupId)
@@ -349,7 +377,7 @@ const buzzRules = (
   const lastOwner = (pubkey: string): boolean =>
     owners.length === 1 && owners[0]?.pubkey === pubkey
 
-  const selfDeparture = (): Reject | undefined => {
+  const selfDeparture = (): Verdict | undefined => {
     if (actorRole === undefined) return { reject: "invalid: actor is not an active member" }
     if (actorRole === "owner" && lastOwner(actor)) return { reject: "invalid: cannot remove the last owner" }
     return undefined
@@ -370,7 +398,7 @@ const buzzRules = (
       const targetRole = memberRole(group.members.get(target)?.roles)
       if (!isElevated(actorRole)) return { reject: "restricted: not authorized to remove members" }
       if (targetRole === "owner") {
-        if (actorRole !== "owner") return { reject: "restricted: only an owner can remove an owner" }
+        if (actorRole !== "owner") return { ignore: true }
         if (lastOwner(target)) return { reject: "invalid: cannot remove the last owner" }
       }
     }
@@ -379,6 +407,7 @@ const buzzRules = (
 
   // kind:9000 put-user
   const asked = requestedRole(event)
+  let ignored = false
   for (const target of targets) {
     // A target's own `channel_add_policy` (kind:10100) limits who may add it.
     // Self-adds always pass. Owner attestation is not modelled here, so
@@ -389,13 +418,27 @@ const buzzRules = (
         return { reject: `policy:${policy}: target does not accept being added by others` }
       }
     }
+    // A private channel is closed to anyone outside it, whatever they ask for.
+    if (group.isPrivate && actorRole === undefined) {
+      return {
+        reject:
+          target === actor
+            ? "restricted: not a channel member; private channel requires an invite"
+            : "restricted: not authorized; not a channel member",
+      }
+    }
     const current = memberRole(group.members.get(target)?.roles)
     const next: Role = asked ?? current ?? "member"
     const changesElevated = isElevated(next) || (isElevated(current) && next !== current)
     if (changesElevated) {
       if (target === actor && actorRole === next) continue // idempotent self re-add
       if (!isElevated(actorRole)) {
-        return { reject: "restricted: not authorized; elevated roles require owner or admin" }
+        // Private channels refuse; open channels accept and silently ignore.
+        if (group.isPrivate) {
+          return { reject: "restricted: only owners/admins may grant elevated roles" }
+        }
+        ignored = true
+        continue
       }
       if ((next === "owner" || current === "owner") && actorRole !== "owner") {
         return { reject: "restricted: not authorized; only an owner can change an owner" }
@@ -403,25 +446,148 @@ const buzzRules = (
       if (current === "owner" && next !== "owner" && lastOwner(target)) {
         return { reject: "invalid: cannot remove the last owner" }
       }
-      continue
     }
-    if (target === actor) {
-      if (group.isPrivate && actorRole === undefined) {
-        return { reject: "restricted: not a channel member; private channel requires an invite" }
-      }
-      continue
+  }
+  return ignored ? { ignore: true } : undefined
+}
+
+const PROTECTED_TARGET_KINDS = new Set<number>([
+  ...REPLAY_KINDS,
+  ...PROJECTION_KINDS,
+  GROUP_DELETE_EVENT_KIND,
+])
+
+/**
+ * kind:9005 delete-event. The event's author may delete it; so may a channel
+ * owner or admin. Group state history (moderation events) is never deletable,
+ * because the relay rebuilds membership from it.
+ */
+const deleteRules = (
+  engine: GroupPolicyEngine,
+  event: NostrEvent,
+  lookup: (id: string) => NostrEvent | undefined
+): Verdict | undefined => {
+  const groupId = getHTag(event)
+  if (groupId === undefined) return { reject: "invalid: delete requires h tag" }
+  const group = engine.getGroup(groupId)
+  if (!group || group.deleted) return { reject: "invalid: channel not found" }
+  const ids = event.tags.filter((t) => t[0] === "e" && t[1] !== undefined).map((t) => t[1] as string)
+  if (ids.length === 0) return { reject: "invalid: delete requires an e tag" }
+  const elevated = isElevated(memberRole(group.members.get(event.pubkey)?.roles))
+  const denied = {
+    reject: "restricted: only the event author or channel owner/admin can delete an event",
+  }
+  for (const id of ids) {
+    const target = lookup(id)
+    if (!elevated && (target === undefined || target.pubkey !== event.pubkey)) return denied
+    if (target === undefined || getHTag(target) !== groupId) {
+      return { reject: "invalid: event not found in channel" }
     }
-    if (group.isPrivate && actorRole === undefined) {
-      return { reject: "restricted: not authorized; not a channel member" }
+    if (PROTECTED_TARGET_KINDS.has(target.kind)) {
+      return { reject: "invalid: group state events cannot be deleted" }
     }
   }
   return undefined
 }
 
+/** kind:41010 DM open: `d` names the DM, each `p` is a participant. */
+const dmOpenRules = (
+  engine: GroupPolicyEngine,
+  event: NostrEvent,
+  channelAddPolicy: (pubkey: string) => string | undefined
+): Verdict | undefined => {
+  const id = tagValue(event, "d")
+  if (id === undefined) return { reject: "invalid: DM open requires a d tag" }
+  const participants = getPTags(event)
+  if (participants.length === 0) return { reject: "invalid: kind requires a p tag" }
+  if (participants.length > MAX_DM_PARTICIPANTS || participants.some((p) => !HEX_64.test(p))) {
+    return { reject: "invalid: DM participants must be at most 50 hex pubkeys" }
+  }
+  // Opening a DM adds everyone named, so a target's `channel_add_policy` limits it like a 9000.
+  for (const target of participants) {
+    if (target === event.pubkey) continue
+    const policy = channelAddPolicy(target)
+    if (policy === "nobody" || policy === "owner_only") {
+      return { reject: `policy:${policy}: target does not accept being added by others` }
+    }
+  }
+  const existing = engine.getGroup(id)
+  if (existing && !existing.deleted) return { reject: "duplicate: DM already exists" }
+  return undefined
+}
+
+/**
+ * kind:9021 join request. A private channel cannot be joined from outside; the
+ * only way in is an invite code the channel holds (or being added by a member).
+ */
+const joinRules = (engine: GroupPolicyEngine, event: NostrEvent): Verdict | undefined => {
+  const groupId = getHTag(event)
+  const group = groupId === undefined ? undefined : engine.getGroup(groupId)
+  if (!group || group.deleted || !group.isPrivate || group.members.has(event.pubkey)) return undefined
+  const code = tagValue(event, "code")
+  return code !== undefined && group.invites.has(code) ? undefined : { reject: "restricted: channel is private" }
+}
+
+const asTags = (tags: string[][]): NostrEvent["tags"] => tags as unknown as NostrEvent["tags"]
+
+/**
+ * Buzz 9002 carries `["visibility", "private" | "open"]`; the engine reads flag
+ * tags and clears any flag whose tag is missing. Translate, and keep the stored
+ * flags when an edit (an `about` change, say) names none, so editing a private
+ * channel's description does not make it public.
+ */
+const normalizeMetadataEvent = (engine: GroupPolicyEngine, event: NostrEvent): NostrEvent => {
+  const groupId = getHTag(event)
+  const group = groupId === undefined ? undefined : engine.getGroup(groupId)
+  if (!group) return event
+  const FLAGS = new Set(["private", "closed", "restricted", "hidden", "visibility", "supported_kinds"])
+  const visibility = tagValue(event, "visibility")
+  const named = event.tags.some((t) => FLAGS.has(t[0] ?? ""))
+  const rest = event.tags.filter((t) => t[0] !== "visibility")
+  const tags: string[][] = rest.map((t) => [...t])
+  if (!named) {
+    if (group.isPrivate) tags.push(["private"])
+    if (group.isClosed) tags.push(["closed"])
+    if (group.isRestricted) tags.push(["restricted"])
+    if (group.isHidden) tags.push(["hidden"])
+    if (group.supportedKinds !== undefined) {
+      tags.push(["supported_kinds", ...group.supportedKinds.map(String)])
+    }
+  } else if (visibility === "private" || (visibility === undefined && group.isPrivate)) {
+    // An edit that names other flags (`closed`, say) must not make a private channel public.
+    if (!tags.some((t) => t[0] === "private")) tags.push(["private"])
+    if (!tags.some((t) => t[0] === "restricted")) tags.push(["restricted"])
+  } else if (visibility === "open") {
+    return { ...event, tags: asTags(tags.filter((t) => t[0] !== "private" && t[0] !== "restricted")) }
+  }
+  return { ...event, tags: asTags(tags) }
+}
+
 /** Apply a stored Buzz-shaped group event to the engine. Returns an error message on failure. */
 const applyBuzzEvent = (engine: GroupPolicyEngine, event: NostrEvent): string | undefined => {
-  const groupId = getHTag(event)
-  if (groupId === undefined) return "missing h tag"
+  const groupId = groupIdOf(event)
+  if (groupId === undefined) return event.kind === DM_OPEN_KIND ? "missing d tag" : "missing h tag"
+
+  if (event.kind === DM_OPEN_KIND) {
+    const decision = engine.createGroup({
+      id: groupId,
+      creatorPubkey: event.pubkey,
+      isPrivate: true,
+      isRestricted: true,
+    })
+    if (!decision.admit) return decision.reason
+    for (const pubkey of getPTags(event)) {
+      if (pubkey === event.pubkey) continue
+      const added = engine.putUser({ groupId, pubkey, roles: ["member"] })
+      if (!added.admit) return added.reason
+    }
+    return undefined
+  }
+
+  if (event.kind === GROUP_EDIT_METADATA_KIND) {
+    const applied = engine.applyEvent(normalizeMetadataEvent(engine, event))
+    return applied.applied ? undefined : applied.reason ?? "unknown"
+  }
 
   if (event.kind === GROUP_CREATE_GROUP_KIND) {
     const tag = (name: string): string | undefined => event.tags.find((t) => t[0] === name)?.[1]
@@ -486,6 +652,20 @@ const withBuzzMemberTags = (
   return { ...template, tags }
 }
 
+/** A DM's kind:39000 also carries `["t","dm"]` and one `p` per participant. */
+const withDmTags = (
+  engine: GroupPolicyEngine,
+  groupId: string,
+  template: EventTemplate
+): EventTemplate => {
+  const group = engine.getGroup(groupId)
+  if (!group) return template
+  const tags: string[][] = template.tags.map((t) => [...t])
+  tags.push(["t", "dm"])
+  for (const member of group.members.values()) tags.push(["p", member.pubkey])
+  return { ...template, tags }
+}
+
 /**
  * Build the host. Synchronous: the Durable Object SQLite store is synchronous,
  * so replay finishes before the constructor returns.
@@ -519,6 +699,9 @@ export const createDoNip29Host = (
     }
   }
 
+  // DM groups (kind:41010), so their metadata can carry the `t=dm` and `p` tags.
+  const dmGroups = new Set<string>()
+
   const persistGroupProjections = (groupId: string): void => {
     const existing = run(
       eventStore.queryEvents([
@@ -544,7 +727,11 @@ export const createDoNip29Host = (
     for (const kind of PROJECTION_KINDS) {
       const base = templateForKind(projections, kind)
       const template =
-        kind === GROUP_MEMBERS_KIND ? withBuzzMemberTags(bundle.engine, groupId, base) : base
+        kind === GROUP_MEMBERS_KIND
+          ? withBuzzMemberTags(bundle.engine, groupId, base)
+          : kind === GROUP_METADATA_KIND && dmGroups.has(groupId)
+            ? withDmTags(bundle.engine, groupId, base)
+            : base
       if (sameProjection(existingByKind.get(kind), template, relayPubkey)) continue
       const event = finalizeEvent(
         { ...template, tags: template.tags.map((t) => [...t]) },
@@ -611,8 +798,11 @@ export const createDoNip29Host = (
   for (const event of ordered) {
     if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
     trackArchive(event)
-    const groupId = getHTag(event)
-    if (groupId !== undefined) replayed.add(groupId)
+    const groupId = groupIdOf(event)
+    if (groupId !== undefined) {
+      if (event.kind === DM_OPEN_KIND) dmGroups.add(groupId)
+      replayed.add(groupId)
+    }
   }
   for (const groupId of replayed) persistGroupProjections(groupId)
 
@@ -654,11 +844,13 @@ export const createDoNip29Host = (
       if (channel === undefined || thread === undefined) return
       found.set(`${channel}:${thread.root}`, { channel, root: thread.root })
     }
-    if (event.kind === 5) {
+    if (event.kind === 5 || event.kind === GROUP_DELETE_EVENT_KIND) {
       const ids = event.tags.filter((t) => t[0] === "e" && t[1]).map((t) => t[1] as string)
       if (ids.length > 0) {
         for (const target of run(eventStore.queryEvents([{ ids, limit: MAX_THREAD_EVENTS } as never]))) {
-          if (target.pubkey === event.pubkey) add(getHTag(target), target.tags)
+          if (event.kind === GROUP_DELETE_EVENT_KIND || target.pubkey === event.pubkey) {
+            add(getHTag(target), target.tags)
+          }
         }
       }
     } else if (!RELAY_SIGNED_ONLY_KINDS.has(event.kind)) {
@@ -731,36 +923,80 @@ export const createDoNip29Host = (
     }
   }
 
+  const lookupEvent = (id: string): NostrEvent | undefined =>
+    run(eventStore.queryEvents([{ ids: [id], limit: 1 } as never])).find((e) => e.id === id)
+
+  /** Buzz-specific authorization; undefined means "no opinion, the engine decides". */
+  const evaluate = (event: NostrEvent): Verdict | undefined => {
+    if (BUZZ_KINDS.has(event.kind)) return buzzRules(bundle.engine, event, channelAddPolicy)
+    if (event.kind === GROUP_DELETE_EVENT_KIND) return deleteRules(bundle.engine, event, lookupEvent)
+    if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event, channelAddPolicy)
+    if (event.kind === GROUP_JOIN_REQUEST_KIND) return joinRules(bundle.engine, event)
+    return undefined
+  }
+
   const preStoreHook: PreStoreHook = (event) =>
     Effect.sync(() => {
-      if (BUZZ_KINDS.has(event.kind)) {
-        const denied = buzzRules(bundle.engine, event, channelAddPolicy)
-        return denied
-          ? { action: "reject" as const, reason: denied.reject }
-          : { action: "store" as const, event }
+      const verdict = evaluate(event)
+      if (verdict !== undefined) {
+        return "reject" in verdict
+          ? { action: "reject" as const, reason: verdict.reject }
+          : { action: "reject" as const, reason: "restricted: ignored" }
       }
+      if (ENGINE_SKIPPED_KINDS.has(event.kind)) return { action: "store" as const, event }
       const decision = bundle.engine.admitEvent(event)
       return decision.admit
         ? { action: "store" as const, event }
         : { action: "reject" as const, reason: decision.reason }
     })
 
-  // The engine's own policy also runs on every EVENT. Kinds 9000, 9001 and 9022
-  // are authorized by `buzzRules` in the pre-store hook, so the engine check
-  // must not run for them.
+  // The engine's own policy also runs on every EVENT. Kinds in
+  // ENGINE_SKIPPED_KINDS are authorized by `evaluate`, so the engine's
+  // permission check must not run for them. An `ignore` verdict is answered
+  // OK=true and never stored (Shadow).
   const groupPolicy: Policy<never> = (ctx) => {
-    if (BUZZ_KINDS.has(ctx.event.kind)) return Effect.succeed(Accept)
     if (ctx.event.kind === AUTH_KIND) {
       return Effect.succeed(Reject("invalid: AUTH events must use the AUTH message, not EVENT"))
     }
     if (RELAY_SIGNED_ONLY_KINDS.has(ctx.event.kind) && ctx.event.pubkey !== relayPubkey) {
       return Effect.succeed(Reject("restricted: relay-only kind"))
     }
+    const verdict = evaluate(ctx.event)
+    if (verdict !== undefined) {
+      return Effect.succeed("reject" in verdict ? Reject(verdict.reject) : Shadow)
+    }
+    if (ENGINE_SKIPPED_KINDS.has(ctx.event.kind)) return Effect.succeed(Accept)
     if (H_TAG_REQUIRED_KINDS.has(ctx.event.kind) && getHTag(ctx.event) === undefined) {
       return Effect.succeed(Reject("invalid: group messages require an h tag"))
     }
     const decision = bundle.engine.admitEvent(ctx.event)
     return Effect.succeed(decision.admit ? Accept : Reject(decision.reason))
+  }
+
+  const deleteTargets = (event: NostrEvent): void => {
+    const groupId = getHTag(event)
+    for (const tag of event.tags) {
+      if (tag[0] !== "e" || !tag[1]) continue
+      const target = lookupEvent(tag[1])
+      if (target === undefined || getHTag(target) !== groupId || PROTECTED_TARGET_KINDS.has(target.kind)) continue
+      run(eventStore.deleteEvent(target.id).pipe(Effect.catch(() => Effect.succeed(false))))
+    }
+  }
+
+  const canRead = (event: NostrEvent, viewer: string | undefined): boolean => {
+    const groupId = (PROJECTION_KINDS as readonly number[]).includes(event.kind)
+      ? tagValue(event, "d")
+      : groupIdOf(event)
+    if (groupId === undefined) return true
+    const group = bundle.engine.getGroup(groupId)
+    if (!group || group.deleted || !group.isPrivate) return true
+    if (viewer === undefined) return false
+    if (viewer === relayPubkey || group.members.has(viewer)) return true
+    // A removed member still learns of their own removal.
+    return (
+      (event.kind === MEMBER_ADDED_KIND || event.kind === MEMBER_REMOVED_KIND) &&
+      event.tags.some((t) => t[0] === "p" && t[1] === viewer)
+    )
   }
 
   const module: NipModule = {
@@ -770,11 +1006,22 @@ export const createDoNip29Host = (
     // State changes are applied only after the original event is stored, so a
     // duplicate or failed write never changes the engine without a durable event.
     postStoreHook: (event) => {
-      const groupId = getHTag(event)
+      if (event.kind === GROUP_DELETE_EVENT_KIND) {
+        return Effect.try({
+          try: () => deleteTargets(event),
+          catch: (error) =>
+            new StorageError({
+              operation: "delete",
+              message: `Failed to delete events for ${event.id}: ${error instanceof Error ? error.message : String(error)}`,
+            }),
+        })
+      }
+      const groupId = groupIdOf(event)
       if (groupId === undefined || !REGENERATE_KINDS.has(event.kind)) return Effect.void
       const before = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
       const failure = applyBuzzEvent(bundle.engine, event)
       if (failure === undefined) {
+        if (event.kind === DM_OPEN_KIND) dmGroups.add(groupId)
         const after = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
         if (event.kind !== GROUP_CREATE_GROUP_KIND) {
           for (const pubkey of after) {
@@ -818,6 +1065,7 @@ export const createDoNip29Host = (
   return {
     relayPubkey,
     module,
+    canRead,
     threadRootsTouched,
     emitThreadSummaries,
     runWorkflows,

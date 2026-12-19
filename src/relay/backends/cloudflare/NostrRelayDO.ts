@@ -14,12 +14,13 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
 import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
 import { NipRegistryLive, NipRegistry } from "../../core/nip/NipRegistry.js"
-import { DefaultModules, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
+import { DefaultModules, Nip17Module, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
 import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionManager.js"
 import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
@@ -152,7 +153,7 @@ export class NostrRelayDO implements DurableObject {
     // Build modules list - replace default Nip11 with custom one
     const modules = DefaultModules.filter(
       (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
-    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module])
+    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module, BuzzTimestampModule, Nip17Module])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
@@ -284,6 +285,7 @@ export class NostrRelayDO implements DurableObject {
       const nips = new Set<number>([...(info.supported_nips ?? []), 42])
       this.relayInfo = {
         ...info,
+        ...(info.pubkey ? { self: info.pubkey } : {}),
         supported_nips: [...nips].sort((a, b) => a - b),
         // Every REQ, EVENT and COUNT needs an authenticated connection, and
         // writes to groups need membership.
@@ -586,15 +588,11 @@ export class NostrRelayDO implements DurableObject {
     }
     this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
-    // Rejections are still a 200 with accepted=false, as Buzz's relay does;
-    // malformed events are a 400.
-    const malformed =
-      !ok[2] &&
-      ((/^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")) ||
-        ok[3] === "restricted: relay-only kind")
+    // Buzz answers 400 for refusals (a duplicate stays 200, accepted false).
+    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], ok[3])
     return this.jsonResponse(
-      { event_id: ok[1], accepted: ok[2], message: ok[3] },
-      malformed ? 400 : 200
+      { event_id: ok[1], accepted: ok[2], message: answer.message },
+      answer.status
     )
   }
 
@@ -624,7 +622,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = this.withSummaryOverlay(raw, result.responses)
+    const events = this.readableBy(this.withSummaryOverlay(raw, result.responses), pubkey)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -636,9 +634,16 @@ export class NostrRelayDO implements DurableObject {
     const filters = this.parseFilters(body)
     const denied = pGatedFilterDenied(filters, pubkey)
     if (denied !== undefined) throw new HttpError(403, denied)
+    const self = this
     const subId = `http-count-${crypto.randomUUID()}`
     const raw = JSON.stringify(["COUNT", subId, ...filters])
-    const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
+    const result = await this.withHttpConnection(pubkey, (id, handler) =>
+      Effect.gen(function* () {
+        const out = yield* handler.handleRaw(id, raw)
+        const responses = yield* self.readableCountResponses(id, handler, raw, out.responses, pubkey)
+        return { ...out, responses }
+      })
+    )
     const counted = result.responses.find((r) => r[0] === "COUNT") as
       | readonly ["COUNT", string, { count: number }]
       | undefined
@@ -692,10 +697,14 @@ export class NostrRelayDO implements DurableObject {
       }
 
       const touched = this.threadsTouchedByFrame(raw)
+      const countViewer = this.authenticatedPubkey(connectionId)
+      const self = this
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
-          return yield* handler.handleRaw(connectionId, raw)
+          const out = yield* handler.handleRaw(connectionId, raw)
+          const responses = yield* self.readableCountResponses(connectionId, handler, raw, out.responses, countViewer)
+          return { ...out, responses }
         }).pipe(
           Effect.catch((error) =>
             Effect.succeed({
@@ -709,7 +718,8 @@ export class NostrRelayDO implements DurableObject {
       await this.persistConnectionState(connectionId, raw, result.responses)
 
       // Send responses to this connection
-      for (const response of this.withSummaryOverlay(raw, result.responses)) {
+      const viewer = this.authenticatedPubkey(connectionId)
+      for (const response of this.readableBy(this.withSummaryOverlay(raw, result.responses), viewer)) {
         ws.send(JSON.stringify(response))
       }
 
@@ -800,7 +810,7 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * Refuse a REQ before it reaches the handler: p-gated kinds need `#p` equal
+   * Refuse a REQ or COUNT before it reaches the handler: p-gated kinds need `#p` equal
    * to the authenticated pubkey, and a connection holds a bounded number of
    * subscriptions. Returns the CLOSED message to send, or undefined to proceed.
    */
@@ -811,7 +821,10 @@ export class NostrRelayDO implements DurableObject {
     } catch {
       return undefined
     }
-    if (!Array.isArray(parsed) || parsed[0] !== "REQ" || typeof parsed[1] !== "string") return undefined
+    if (!Array.isArray(parsed) || (parsed[0] !== "REQ" && parsed[0] !== "COUNT") || typeof parsed[1] !== "string") {
+      return undefined
+    }
+    const isCount = parsed[0] === "COUNT"
     const subId = parsed[1]
     const filters = parsed.slice(2)
     const { authPubkey, existing } = await this.getRuntime().runPromise(
@@ -828,7 +841,8 @@ export class NostrRelayDO implements DurableObject {
     )
     const denied = pGatedFilterDenied(filters, authPubkey)
     if (denied !== undefined) return ["CLOSED", subId, denied] as unknown as RelayMessage
-    if (existing >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
+    // A COUNT opens no subscription, so only the p-gate applies to it.
+    if (!isCount && existing >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
       return [
         "CLOSED",
         subId,
@@ -836,6 +850,68 @@ export class NostrRelayDO implements DurableObject {
       ] as unknown as RelayMessage
     }
     return undefined
+  }
+
+  /** The pubkey a WebSocket connection authenticated as (persisted, so it survives hibernation). */
+  private authenticatedPubkey(connectionId: string): string | undefined {
+    const rows = this.sql
+      .exec<{ pubkey: string }>("SELECT pubkey FROM ws_auth WHERE conn_id = ?", connectionId)
+      .toArray()
+    return rows[0]?.pubkey
+  }
+
+  /**
+   * COUNT must not reveal events the viewer cannot read. The core counts every
+   * stored match, so a COUNT frame is recounted from the readable events of the
+   * same filters (same store caps as the core count) through a throwaway REQ.
+   */
+  private readableCountResponses(
+    connectionId: string,
+    handler: MessageHandler,
+    raw: string,
+    responses: readonly RelayMessage[],
+    viewer: string | undefined
+  ): Effect.Effect<readonly RelayMessage[], never> {
+    const countIndex = responses.findIndex((r) => r[0] === "COUNT")
+    if (countIndex < 0) return Effect.succeed(responses)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return Effect.succeed(responses)
+    }
+    if (!Array.isArray(parsed) || parsed[0] !== "COUNT") return Effect.succeed(responses)
+    const [, subId, ...filters] = parsed as [string, string, ...unknown[]]
+    const probe = `count-${crypto.randomUUID()}`
+    const canRead = (e: NostrEvent) => this.nip29.canRead(e, viewer)
+    return Effect.gen(function* () {
+      const out = yield* handler.handleRaw(connectionId, JSON.stringify(["REQ", probe, ...filters]))
+      yield* handler.handleRaw(connectionId, JSON.stringify(["CLOSE", probe]))
+      const count = out.responses.filter(
+        (r) => r[0] === "EVENT" && canRead(r[2] as unknown as NostrEvent)
+      ).length
+      const next = [...responses]
+      next[countIndex] = ["COUNT", subId, { count, approximate: false }] as unknown as RelayMessage
+      return next as readonly RelayMessage[]
+    }).pipe(
+      // Fail closed: never fall back to the unfiltered core count.
+      Effect.catch((error) => {
+        console.error("count recount failed", String(error))
+        const next = [...responses]
+        next[countIndex] = ["COUNT", subId, { count: 0, approximate: false }] as unknown as RelayMessage
+        return Effect.succeed(next as readonly RelayMessage[])
+      })
+    )
+  }
+
+  /** Drop EVENT frames the viewer may not read: private channels are members-only. */
+  private readableBy(
+    responses: readonly RelayMessage[],
+    viewer: string | undefined
+  ): readonly RelayMessage[] {
+    return responses.filter(
+      (r) => r[0] !== "EVENT" || this.nip29.canRead(r[2] as unknown as NostrEvent, viewer)
+    )
   }
 
   /**
@@ -935,7 +1011,7 @@ export class NostrRelayDO implements DurableObject {
   private broadcastEvents(broadcasts: readonly BroadcastMessage[]): void {
     for (const broadcast of broadcasts) {
       const ws = this.getWebSocketByConnectionId(broadcast.connectionId)
-      if (ws) {
+      if (ws && this.nip29.canRead(broadcast.event, this.authenticatedPubkey(broadcast.connectionId))) {
         const message: RelayMessage = [
           "EVENT",
           broadcast.subscriptionId,
