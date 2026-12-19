@@ -26,6 +26,7 @@ import type { NipModule, PreStoreHook } from "../../core/nip/NipModule.js"
 import { Accept, Reject, Shadow, type Policy } from "../../core/policy/Policy.js"
 import { createNip29GroupPolicyModule, type GroupPolicyEngine } from "../../core/nip/modules/Nip29Module.js"
 import {
+  DEFAULT_ROLE_PERMISSIONS,
   GROUP_ADMINS_KIND,
   GROUP_CREATE_GROUP_KIND,
   GROUP_DELETE_EVENT_KIND,
@@ -43,7 +44,7 @@ import {
   getPTags,
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
-import { replayBatches, type SqlStorage } from "./DoSqliteStore.js"
+import { dValuesOf, newestByD, replayBatches, type SqlStorage } from "./DoSqliteStore.js"
 import { matchesFilter } from "../../core/FilterMatcher.js"
 import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
@@ -256,6 +257,8 @@ export interface DoNip29Host {
    * groups named by an event but never created. Zero for a relay whose history replays whole.
    */
   readonly replaySkipped: number
+  /** Groups the replay seeded from their relay-signed projections because no creation event is stored. */
+  readonly replaySeeded: number
   /** Take the notifications stored since the last call, for live delivery. */
   readonly drainNotifications: () => readonly NostrEvent[]
   /**
@@ -768,6 +771,138 @@ const withDmTags = (
  * Build the host. Synchronous: the Durable Object SQLite store is synchronous,
  * so replay finishes before the constructor returns.
  */
+/** Until when a seeded group's projections already say what its events did (seconds). */
+interface SeedCutoff {
+  readonly metadata: number
+  readonly members: number
+}
+
+const HEX_PUBKEY = /^[0-9a-f]{64}$/
+
+const firstTag = (tags: readonly (readonly string[])[], name: string): string | undefined =>
+  tags.find((t) => t[0] === name && typeof t[1] === "string" && t[1] !== "")?.[1]
+
+/**
+ * Seeds the engine with every group that has a relay-signed kind 39000 stored but no
+ * creation event (9007, or a DM open) to replay: Buzz channels that exist only as their
+ * projections. Never a synthesized 9007; the engine is set to what the newest 39000, 39001
+ * and 39002 of the relay key say, and later group events replay on top (earlier ones are
+ * covered by the projections and skipped, see the returned cutoffs).
+ *
+ * A projection counts only if it is by the relay key and its id and signature verify. A group
+ * whose newest 39000, 39001 or 39002 fails to verify or to parse is not seeded: it stays
+ * unknown to the engine, readable by the relay only, and is reported through `skipped`.
+ * Missing flag tags fail closed: a group is private unless `public` is there, closed unless
+ * `open` is. No 39002 means no members; only pubkeys listed in 39002 get roles from 39001.
+ */
+const seedFromProjections = (
+  sql: SqlStorage,
+  engine: GroupPolicyEngine,
+  relayPubkey: string,
+  skipped: (message: string) => void
+): { cutoffs: Map<string, SeedCutoff> } => {
+  const cutoffs = new Map<string, SeedCutoff>()
+  const created = new Set<string>()
+  for (const batch of replayBatches(sql, [GROUP_CREATE_GROUP_KIND, DM_OPEN_KIND], [], REPLAY_PAGE_SIZE)) {
+    for (const event of batch) {
+      const groupId = groupIdOf(event)
+      if (groupId !== undefined) created.add(groupId)
+    }
+  }
+  const roleNames = new Set(Object.keys(engine.getConfig().rolePermissions ?? DEFAULT_ROLE_PERMISSIONS))
+
+  const trusted = (event: NostrEvent | undefined): NostrEvent | undefined | "invalid" => {
+    if (event === undefined) return undefined
+    if (event.pubkey !== relayPubkey) return "invalid"
+    try {
+      return verifyEvent(event as unknown as PureEvent) ? event : "invalid"
+    } catch {
+      return "invalid"
+    }
+  }
+
+  const candidates: string[] = []
+  for (let after = ""; ; ) {
+    const page = dValuesOf(sql, GROUP_METADATA_KIND, relayPubkey, after, 500)
+    if (page.length === 0) break
+    for (const d of page) if (!created.has(d) && engine.getGroup(d) === undefined) candidates.push(d)
+    after = page[page.length - 1] as string
+  }
+
+  for (const groupId of candidates) {
+    const fail = (reason: string): void => skipped(`relay: replay did not seed group ${groupId} from its projections: ${reason}`)
+    const metadata = trusted(newestByD(sql, GROUP_METADATA_KIND, relayPubkey, groupId))
+    const admins = trusted(newestByD(sql, GROUP_ADMINS_KIND, relayPubkey, groupId))
+    const members = trusted(newestByD(sql, GROUP_MEMBERS_KIND, relayPubkey, groupId))
+    if (metadata === undefined || metadata === "invalid") {
+      fail("its 39000 does not verify")
+      continue
+    }
+    if (admins === "invalid" || members === "invalid") {
+      fail("its 39001 or 39002 does not verify")
+      continue
+    }
+    const memberKeys: string[] = []
+    let malformed = false
+    for (const t of members?.tags ?? []) {
+      if (t[0] !== "p") continue
+      if (typeof t[1] !== "string" || !HEX_PUBKEY.test(t[1])) malformed = true
+      else memberKeys.push(t[1])
+    }
+    const rolesOf = new Map<string, string[]>()
+    for (const t of admins?.tags ?? []) {
+      if (t[0] !== "p") continue
+      if (typeof t[1] !== "string" || !HEX_PUBKEY.test(t[1])) {
+        malformed = true
+        continue
+      }
+      // 39001 is `["p", pubkey, label, role...]` here and `["p", pubkey, role...]` in NIP-29:
+      // only names the engine knows count as roles, so a label is never one.
+      rolesOf.set(t[1], t.slice(2).filter((r): r is string => typeof r === "string" && roleNames.has(r)))
+    }
+    if (malformed) {
+      fail("a p tag is not a 64-character hex pubkey")
+      continue
+    }
+
+    const tags = metadata.tags
+    const has = (name: string): boolean => tags.some((t) => t[0] === name)
+    const isPrivate = has("private") || !has("public")
+    const isClosed = has("closed") || !has("open")
+    const name = firstTag(tags, "name")
+    const about = firstTag(tags, "about")
+    const picture = firstTag(tags, "picture")
+    const banner = firstTag(tags, "banner")
+    const decision = engine.createGroup({
+      id: groupId,
+      creatorPubkey: relayPubkey,
+      creatorRoles: ["member"],
+      isPrivate,
+      isClosed,
+      isRestricted: isPrivate || has("restricted"),
+      isHidden: has("hidden"),
+      ...(name !== undefined ? { name } : {}),
+      ...(about !== undefined ? { about } : {}),
+      ...(picture !== undefined ? { picture } : {}),
+      ...(banner !== undefined ? { banner } : {}),
+    })
+    if (!decision.admit) {
+      fail(decision.reason)
+      continue
+    }
+    // The relay key made the group only to hold it; it is no member of it.
+    engine.removeUser({ groupId, pubkey: relayPubkey })
+    for (const pubkey of memberKeys) {
+      engine.putUser({ groupId, pubkey, roles: [...new Set(["member", ...(rolesOf.get(pubkey) ?? [])])] })
+    }
+    cutoffs.set(groupId, {
+      metadata: metadata.created_at,
+      members: Math.max(members?.created_at ?? -1, admins?.created_at ?? -1),
+    })
+  }
+  return { cutoffs }
+}
+
 export interface DoNip29HostOptions {
   /**
    * Write the relay-signed 39000-39003 projections the replayed state implies (default
@@ -1000,8 +1135,21 @@ export const createDoNip29Host = (
     if (replaySkipped <= MAX_REPLAY_SKIP_LOGS) console.warn(message)
     else if (replaySkipped === MAX_REPLAY_SKIP_LOGS + 1) console.warn("relay: further replay skips are counted, not logged")
   }
+
+  // A group whose creation is not stored (a Buzz channel that exists only as its relay-signed
+  // projections) is seeded from them before the events replay; see seedFromProjections.
+  const seeds = seedFromProjections(sql, bundle.engine, relayPubkey, skipped)
+  for (const groupId of seeds.cutoffs.keys()) replayed.add(groupId)
+  const coveredBySeed = (event: NostrEvent): boolean => {
+    const groupId = groupIdOf(event)
+    const cutoff = groupId === undefined ? undefined : seeds.cutoffs.get(groupId)
+    if (cutoff === undefined) return false
+    const metadata = event.kind === GROUP_EDIT_METADATA_KIND || event.kind === GROUP_UPDATE_PIN_LIST_KIND
+    return event.created_at <= (metadata ? cutoff.metadata : cutoff.members)
+  }
   for (const batch of replayBatches(sql, REPLAY_KINDS, REPLAY_CREATE_FIRST, REPLAY_PAGE_SIZE)) {
     for (const event of batch) {
+      if (coveredBySeed(event)) continue
       const failure = applyBuzzEvent(bundle.engine, event)
       if (failure !== undefined) {
         skipped(`relay: replay skipped event ${event.id} (kind ${event.kind}): ${failure}`)
@@ -1365,6 +1513,7 @@ export const createDoNip29Host = (
   return {
     relayPubkey,
     replaySkipped,
+    replaySeeded: seeds.cutoffs.size,
     module,
     hasGroup: (groupId) => {
       const group = bundle.engine.getGroup(groupId)
