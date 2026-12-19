@@ -224,8 +224,23 @@ is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
 ## Deployment
 
 ```bash
-just cf-plan; just cf-deploy   # need Cloudflare credentials
+RELAY_URLS=wss://relay.example.com RELAY_PRIVATE_KEY=<64 hex> just cf-plan   # preview
+RELAY_URLS=wss://relay.example.com RELAY_PRIVATE_KEY=<64 hex> just cf-deploy
 ```
+
+Both need Cloudflare credentials. Outside `alchemy dev` the stack requires:
+
+- `RELAY_URLS`: relay URLs a NIP-42 AUTH `relay` tag may name. Without it every
+  client is rejected, so the stack fails to build when it is missing.
+- `RELAY_PRIVATE_KEY`: the relay's stable signing key, 64 lowercase hex chars.
+  It is bound as a `secret_text` binding and never printed. Keep it in `.env`
+  (gitignored) or a secrets manager, not on the command line, in a commit, or in
+  an event.
+
+`DEV_PUBKEY_HEADER` (the unsigned `X-Pubkey` bypass) is only ever bound under
+`alchemy dev`. `RELAY_WORKER_NAME` pins the Worker name; otherwise Alchemy
+derives one from the stack and stage. No Worker named `nostr-relay` existed in
+the account when this was written, so there is nothing to adopt.
 
 ## WebSocket Hibernation
 
