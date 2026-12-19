@@ -212,8 +212,8 @@ SQLite-backed class through Cloudflare's `exports` map, so there is no
 ## Development and verification
 
 ```bash
-pnpm run dev:cf        # alchemy dev: local workerd on 127.0.0.1:8788
-BUZZ_REPO=/path/to/buzz pnpm run verify:cf
+just cf-dev            # alchemy dev: local workerd on 127.0.0.1:8788
+BUZZ_REPO=/path/to/buzz just cf-verify
                        # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e
 ```
 
@@ -224,7 +224,7 @@ is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
 ## Deployment
 
 ```bash
-pnpm exec alchemy deploy   # needs Cloudflare credentials
+just cf-plan; just cf-deploy   # need Cloudflare credentials
 ```
 
 ## WebSocket Hibernation
