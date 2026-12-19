@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test, vi } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { NostrRelayDO } from "./NostrRelayDO.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
-import { isValidRepoName, parseHeadArg, parseRefsArg, parseUpdatesArg, publishableRefs } from "./DoGitRepos.js"
+import { MAX_BIND_FAILURES, createGitRepos, isValidRepoName, parseHeadArg, parseRefsArg, parseUpdatesArg, publishableRefs } from "./DoGitRepos.js"
 import worker from "./worker.js"
 import {
   GIT_CALL_PATHS,
@@ -1054,6 +1054,18 @@ describe("repo names", () => {
     await announce(s, author, ch, "course")
     expect(rows(s, "git_repos").map((r) => r["d"]).sort()).toEqual(["Course", "course"])
     expect(rows(s, "git_repo_names")).toMatchObject([{ d: "Course", owner: pk(author) }])
+  })
+})
+
+describe("git_bind_failures is capped", () => {
+  test("keeps only the last MAX_BIND_FAILURES rows, newest kept", () => {
+    const sql = makeSql()
+    const repos = createGitRepos(sql)
+    for (let i = 0; i < MAX_BIND_FAILURES + 5; i++) repos.recordBindFailure("o", `r${i}`, "error", i)
+    const kept = sql.exec<{ d: string }>("SELECT d FROM git_bind_failures ORDER BY id").toArray()
+    expect(kept).toHaveLength(MAX_BIND_FAILURES)
+    expect(kept[0]?.d).toBe("r5")
+    expect(kept.at(-1)?.d).toBe(`r${MAX_BIND_FAILURES + 4}`)
   })
 })
 

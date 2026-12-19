@@ -115,6 +115,9 @@ const LONG_HEX_IN_NAME = /[0-9a-f]{64,}/i
 export const isValidRepoName = (name: string): boolean =>
   REPO_NAME.test(name) && !name.includes("..") && !name.endsWith(".git") && !UUID_IN_NAME.test(name) && !LONG_HEX_IN_NAME.test(name)
 
+/** Rows kept in `git_bind_failures`; older ones are pruned on insert. */
+export const MAX_BIND_FAILURES = 1000
+
 /** Most updates one `appendRefLog` call may carry. */
 export const MAX_LOG_UPDATES = 500
 /** Most refs one `publishRefState` call may carry. */
@@ -173,7 +176,7 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
       .toArray()[0]?.new
 
   const holder = (repo: string): string | undefined =>
-    sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE lower(d) = lower(?) ORDER BY created ASC, d ASC", repo).toArray()[0]?.owner
+    sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE lower(d) = lower(?) ORDER BY created ASC, rowid ASC LIMIT 1", repo).toArray()[0]?.owner
 
   const check = (owner: string, repo: string, channel: string): "created" | "exists" => {
     if (!isValidRepoName(repo)) throw new GitConflictError("invalid_name", "repo name is not allowed")
@@ -210,6 +213,7 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
     holder,
     recordBindFailure: (owner, repo, reason, nowSec = unixNow()) => {
       sql.exec("INSERT INTO git_bind_failures (owner, d, reason, ts) VALUES (?, ?, ?, ?)", owner, repo, reason, nowSec)
+      sql.exec("DELETE FROM git_bind_failures WHERE id <= (SELECT MAX(id) FROM git_bind_failures) - ?", MAX_BIND_FAILURES)
     },
     recordPublished: (owner, repo, eventId, refs, nowSec = unixNow()) => {
       sql.exec(
