@@ -13,7 +13,7 @@
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
-import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host } from "./DoNip29Host.js"
+import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -24,7 +24,7 @@ import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
 import { CryptoServiceLive } from "../../../services/CryptoService.js"
 import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
-import type { RelayMessage } from "../../../core/Schema.js"
+import type { NostrEvent, RelayMessage } from "../../../core/Schema.js"
 import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
 import type { RelayInfo } from "../../core/RelayInfo.js"
 
@@ -520,11 +520,16 @@ export class NostrRelayDO implements DurableObject {
       throw new HttpError(400, "body must be a signed event object")
     }
     const raw = JSON.stringify(["EVENT", body])
+    const touched = this.threadsTouchedBy(body)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
     const ok = result.responses.find((r) => r[0] === "OK") as
       | readonly ["OK", string, boolean, string]
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
+    if (ok[2] && !ok[3].startsWith("duplicate:")) {
+      this.nip29.emitThreadSummaries(touched)
+      this.nip29.runWorkflows(body as NostrEvent)
+    }
     this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Rejections are still a 200 with accepted=false, as Buzz's relay does;
@@ -565,7 +570,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = result.responses
+    const events = this.withSummaryOverlay(raw, result.responses)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -632,6 +637,7 @@ export class NostrRelayDO implements DurableObject {
         return
       }
 
+      const touched = this.threadsTouchedByFrame(raw)
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
@@ -649,12 +655,19 @@ export class NostrRelayDO implements DurableObject {
       await this.persistConnectionState(connectionId, raw, result.responses)
 
       // Send responses to this connection
-      for (const response of result.responses) {
+      for (const response of this.withSummaryOverlay(raw, result.responses)) {
         ws.send(JSON.stringify(response))
       }
 
       // Broadcast to matching subscriptions
       this.broadcastEvents(result.broadcasts)
+      // A duplicate is OK=true too; re-running side effects on it would let a
+      // replayed event make the relay post again.
+      if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
+        this.nip29.emitThreadSummaries(touched)
+        const event = this.acceptedEvent(raw)
+        if (event !== undefined) this.nip29.runWorkflows(event)
+      }
       await this.deliverNotifications()
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", `internal error: ${(error as Error).message}`]))
@@ -769,6 +782,75 @@ export class NostrRelayDO implements DurableObject {
       ] as unknown as RelayMessage
     }
     return undefined
+  }
+
+  /**
+   * Add computed kind:39005 summaries to a REQ's responses, ahead of EOSE.
+   * Other frames and filters that cannot match 39005 pass through unchanged.
+   */
+  private withSummaryOverlay(raw: string, responses: readonly RelayMessage[]): readonly RelayMessage[] {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return responses
+    }
+    if (!Array.isArray(frame) || frame[0] !== "REQ" || typeof frame[1] !== "string") return responses
+    const subId = frame[1]
+    const eose = responses.findIndex((r) => r[0] === "EOSE" && r[1] === subId)
+    if (eose < 0) return responses
+    const seen = new Set<string>()
+    const overlay: RelayMessage[] = []
+    try {
+      for (const filter of frame.slice(2)) {
+        for (const event of this.nip29.threadSummariesForFilter(filter)) {
+          if (seen.has(event.id)) continue
+          seen.add(event.id)
+          overlay.push(["EVENT", subId, event] as unknown as RelayMessage)
+        }
+      }
+    } catch {
+      return responses
+    }
+    return overlay.length === 0
+      ? responses
+      : [...responses.slice(0, eose), ...overlay, ...responses.slice(eose)]
+  }
+
+  /** Threads whose summary a raw `["EVENT", ...]` frame may change; read before it is handled. */
+  private threadsTouchedByFrame(raw: string): readonly ThreadRef[] {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      return Array.isArray(frame) && frame[0] === "EVENT" ? this.threadsTouchedBy(frame[1]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private acceptedEvent(raw: string): NostrEvent | undefined {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      if (!Array.isArray(frame) || frame[0] !== "EVENT") return undefined
+      const e = frame[1] as { kind?: unknown; pubkey?: unknown; tags?: unknown } | null
+      return typeof e === "object" && e !== null && typeof e.kind === "number" &&
+        typeof e.pubkey === "string" && Array.isArray(e.tags)
+        ? (e as unknown as NostrEvent)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private threadsTouchedBy(event: unknown): readonly ThreadRef[] {
+    if (typeof event !== "object" || event === null) return []
+    const e = event as { kind?: unknown; pubkey?: unknown; tags?: unknown }
+    if (typeof e.kind !== "number" || typeof e.pubkey !== "string" || !Array.isArray(e.tags)) return []
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return []
+    try {
+      return this.nip29.threadRootsTouched(event as NostrEvent)
+    } catch {
+      return []
+    }
   }
 
   /** Push relay-signed membership notifications to matching live subscriptions. */
