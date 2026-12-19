@@ -44,6 +44,7 @@ import {
 } from "../../../core/Nip29GroupPolicy.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
 import { matchesFilter } from "../../core/FilterMatcher.js"
+import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
 
 const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
@@ -933,6 +934,8 @@ export const createDoNip29Host = (
 
   /** Buzz-specific authorization; undefined means "no opinion, the engine decides". */
   const evaluate = (event: NostrEvent): Verdict | undefined => {
+    const malformed = validateSharedGatedEnvelope(event)
+    if (malformed !== undefined) return { reject: malformed }
     if (BUZZ_KINDS.has(event.kind)) return buzzRules(bundle.engine, event, channelAddPolicy)
     if (event.kind === GROUP_DELETE_EVENT_KIND) return deleteRules(bundle.engine, event, lookupEvent)
     if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event, channelAddPolicy)
@@ -989,6 +992,7 @@ export const createDoNip29Host = (
   }
 
   const canRead = (event: NostrEvent, viewer: string | undefined): boolean => {
+    if (isUnsharedForeign(event, viewer)) return false
     const groupId = (PROJECTION_KINDS as readonly number[]).includes(event.kind)
       ? tagValue(event, "d")
       : groupIdOf(event)

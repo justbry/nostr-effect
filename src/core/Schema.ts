@@ -59,9 +59,9 @@ export const Tag = Schema.Array(Schema.String).pipe(
 )
 export type Tag = typeof Tag.Type
 
-/** Subscription ID (1-64 characters) */
+/** Subscription ID (1-256 characters; NIP-01 says 64, Buzz relays accept 256 and its clients rely on it) */
 export const SubscriptionId = Schema.String.pipe(
-  Schema.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+  Schema.check(Schema.isMinLength(1), Schema.isMaxLength(256)),
   Schema.brand("SubscriptionId")
 )
 export type SubscriptionId = typeof SubscriptionId.Type

@@ -13,6 +13,8 @@
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
+import type { EventStore } from "../../storage/EventStore.js"
+import { withSharedOverlay } from "./DoSharedProjections.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
 import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
@@ -103,6 +105,7 @@ export class NostrRelayDO implements DurableObject {
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
   private readonly nip29: DoNip29Host
+  private readonly store: EventStore
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -131,7 +134,8 @@ export class NostrRelayDO implements DurableObject {
     state.blockConcurrencyWhile(() => this.restoreConnections())
 
     // Durable NIP-29 groups, signed by the relay's own key
-    const nip29 = createDoNip29Host(this.sql, makeDoSqliteStore(this.sql), env.RELAY_PRIVATE_KEY)
+    this.store = makeDoSqliteStore(this.sql)
+    const nip29 = createDoNip29Host(this.sql, this.store, env.RELAY_PRIVATE_KEY)
     this.nip29 = nip29
 
     // Create custom NIP-11 module with environment config
@@ -622,7 +626,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = this.readableBy(this.withSummaryOverlay(raw, result.responses), pubkey)
+    const events = this.readableBy(this.withSharedOverlay(raw, this.withSummaryOverlay(raw, result.responses), pubkey), pubkey)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -719,7 +723,7 @@ export class NostrRelayDO implements DurableObject {
 
       // Send responses to this connection
       const viewer = this.authenticatedPubkey(connectionId)
-      for (const response of this.readableBy(this.withSummaryOverlay(raw, result.responses), viewer)) {
+      for (const response of this.readableBy(this.withSharedOverlay(raw, this.withSummaryOverlay(raw, result.responses), viewer), viewer)) {
         ws.send(JSON.stringify(response))
       }
 
@@ -945,6 +949,15 @@ export class NostrRelayDO implements DurableObject {
     return overlay.length === 0
       ? responses
       : [...responses.slice(0, eose), ...overlay, ...responses.slice(eose)]
+  }
+
+  /** Add shared-gated events the core's LIMIT starved behind hidden ones; see DoSharedProjections. */
+  private withSharedOverlay(
+    raw: string,
+    responses: readonly RelayMessage[],
+    viewer: string | undefined
+  ): readonly RelayMessage[] {
+    return withSharedOverlay(raw, responses, viewer, this.store)
   }
 
   /** Threads whose summary a raw `["EVENT", ...]` frame may change; read before it is handled. */
