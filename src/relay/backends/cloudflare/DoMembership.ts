@@ -23,6 +23,8 @@ export interface Membership {
   isMember(pubkey: string): boolean
   roleOf(pubkey: string): MemberRole | undefined
   add(pubkey: string, role: "admin" | "member"): void
+  /** Upsert any role, owner included. For invites and dev seeding, never for 9030 events. */
+  setRole(pubkey: string, role: MemberRole): void
   remove(pubkey: string): void
   list(): ReadonlyArray<{ pubkey: string; role: MemberRole; addedAt: number }>
 }
@@ -52,7 +54,7 @@ export const createMembership = (
     const row = sql
       .exec<{ role: string }>("SELECT role FROM relay_members WHERE pubkey = ?", pubkey)
       .toArray()[0]
-    return row?.role === "admin" || row?.role === "member" ? row.role : undefined
+    return row?.role === "owner" || row?.role === "admin" || row?.role === "member" ? row.role : undefined
   }
 
   return {
@@ -64,6 +66,14 @@ export const createMembership = (
       if (pubkey === ownerPubkey) return
       sql.exec(
         "INSERT OR IGNORE INTO relay_members (pubkey, role, added_at) VALUES (?, ?, ?)",
+        pubkey,
+        role,
+        Math.floor(Date.now() / 1000)
+      )
+    },
+    setRole: (pubkey, role) => {
+      sql.exec(
+        "INSERT INTO relay_members (pubkey, role, added_at) VALUES (?, ?, ?) ON CONFLICT(pubkey) DO UPDATE SET role = excluded.role",
         pubkey,
         role,
         Math.floor(Date.now() / 1000)

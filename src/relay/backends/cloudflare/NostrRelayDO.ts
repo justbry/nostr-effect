@@ -43,6 +43,7 @@ import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionM
 import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
 import { CryptoServiceLive } from "../../../services/CryptoService.js"
+import { handleInviteRoutes, initInviteSchema, type InviteRoutesDeps } from "./DoInvites.js"
 import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
 import type { NostrEvent, RelayMessage } from "../../../core/Schema.js"
 import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
@@ -78,6 +79,10 @@ export interface Env {
   RELAY_VERSION?: string
   /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
   DEV_PUBKEY_HEADER?: string
+  /** "true" enables `POST /dev/seed` (relay members for tests). Set only by the Alchemy dev stage. */
+  DEV_SEED?: string
+  /** Terms version claims must acknowledge with a `policy_receipt`. Unset: no terms. */
+  JOIN_POLICY_VERSION?: string
   /** R2 bucket for Buzz-compatible Blossom media. Without it the media routes answer 501. */
   MEDIA?: R2Bucket
   /** Largest media upload buffered, in bytes. Default 32 MiB. */
@@ -144,6 +149,7 @@ export class NostrRelayDO implements DurableObject {
   >
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
+  private readonly invites: InviteRoutesDeps
   private readonly uploadLimiter = new UploadLimiter()
   private readonly nip29: DoNip29Host
   private readonly media: MediaBucket | undefined
@@ -179,6 +185,16 @@ export class NostrRelayDO implements DurableObject {
     })
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
+    initInviteSchema(this.sql)
+    this.invites = {
+      sql: this.sql,
+      members: this.membership,
+      tenant: () => this.tenant,
+      devSeed: env.DEV_SEED === "true",
+      policyVersion: env.JOIN_POLICY_VERSION || undefined,
+      authenticate: (request, url, bodyText) => this.authenticateHttp(request, url, bodyText),
+      corsHeaders: () => this.corsHeaders(),
+    }
     this.operatorPubkey = env.RELAY_PUBKEY || undefined
     this.media = env.MEDIA as unknown as MediaBucket | undefined
     const maxBytes = Number.parseInt(env.MEDIA_MAX_BYTES ?? "", 10)
@@ -591,10 +607,9 @@ export class NostrRelayDO implements DurableObject {
       return this.handleNip05(url)
     }
 
-    // Buzz invite claim: the DO mints no invites, so every code is invalid
-    if (request.method === "POST" && url.pathname === "/api/invites/claim") {
-      return this.handleInviteClaim(request, url)
-    }
+    // Buzz invites (mint, claim) and the dev-only member seed
+    const invite = await handleInviteRoutes(this.invites, request, url)
+    if (invite !== undefined) return invite
 
     // HTTP bridge
     if (
@@ -718,21 +733,6 @@ export class NostrRelayDO implements DurableObject {
       }
     }
     return this.jsonResponse({ names, relays })
-  }
-
-  /** POST /api/invites/claim: authenticated, but no code can verify yet. */
-  private async handleInviteClaim(request: Request, url: URL): Promise<Response> {
-    try {
-      const bodyText = await request.text()
-      if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
-      await this.authenticateHttp(request, url, bodyText)
-      return this.jsonResponse({ error: "invite_invalid" }, 403)
-    } catch (error) {
-      if (error instanceof HttpError) {
-        return this.jsonResponse({ error: error.message }, error.status)
-      }
-      return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
-    }
   }
 
   private membershipRequired(): Response {
