@@ -143,6 +143,15 @@ export interface MediaContext {
   readonly extraHeaders: Record<string, string>
   /** Current unix time in seconds; injectable for tests. */
   readonly nowSec?: number
+  /**
+   * Relay-membership gate. Omitted means no gate. When it returns false for a
+   * signer whose token verified, the request is refused with 403.
+   */
+  readonly isMember?: (pubkey: string) => boolean
+}
+
+const requireMember = (ctx: MediaContext, pubkey: string): void => {
+  if (ctx.isMember !== undefined && !ctx.isMember(pubkey)) throw new MediaError(403, "relay membership required")
 }
 
 type AuthVerb = "upload" | "get"
@@ -316,6 +325,7 @@ export const handleUpload = async (request: Request, url: URL, ctx: MediaContext
   const nowSec = ctx.nowSec ?? Math.floor(Date.now() / 1000)
   const auth = extractBlossomAuth(request.headers.get("authorization"))
   verifyBlossomAuthEvent(auth, "upload", url.host, nowSec)
+  requireMember(ctx, auth.pubkey)
   const release = ctx.limiter?.acquire(auth.pubkey, nowSec)
   try {
     return await storeUpload(request, url, ctx, auth, nowSec)
@@ -412,6 +422,7 @@ export const handleRead = async (request: Request, url: URL, ctx: MediaContext):
   const path = parseMediaPath(url.pathname.slice("/media/".length))
   const auth = extractBlossomAuth(request.headers.get("authorization"))
   verifyBlossomAuthEvent(auth, "get", url.host, nowSec)
+  requireMember(ctx, auth.pubkey)
   verifyGetScope(auth, path.sha256, url.host)
 
   // Resolve the stored object: an explicit ext must equal the stored one.
@@ -486,6 +497,7 @@ export const handleMediaRequest = async (
     extraHeaders: options.extraHeaders,
     ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
     ...(options.nowSec === undefined ? {} : { nowSec: options.nowSec }),
+    ...(options.isMember === undefined ? {} : { isMember: options.isMember }),
   }
   try {
     if (request.method === "PUT") {
