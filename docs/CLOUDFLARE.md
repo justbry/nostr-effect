@@ -224,8 +224,16 @@ is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
 ## Deployment
 
 ```bash
-pnpm exec alchemy deploy   # needs Cloudflare credentials
+RELAY_PRIVATE_KEY=<64 hex> RELAY_URLS=wss://your.relay alchemy deploy   # needs Cloudflare credentials
 ```
+
+- The Worker keeps the script name `nostr-relay` from the old `wrangler.toml`, so
+  a deploy targets the existing Worker rather than a new one. This has not been
+  tested against a live account: run the first deploy on a throwaway stage and
+  confirm the Durable Object storage carries over before pointing production at it.
+- Set `RELAY_PRIVATE_KEY` to the existing key. Left unset, the Durable Object keeps
+  its own generated key; a fresh one changes the relay identity.
+- `alchemy deploy` refuses to run with `DEV_PUBKEY_HEADER` set.
 
 ## WebSocket Hibernation
 

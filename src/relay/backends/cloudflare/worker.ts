@@ -6,7 +6,7 @@
  */
 import { NostrRelayDO, type Env } from "./NostrRelayDO.js"
 
-// Re-export the Durable Object class for Wrangler
+// Re-export the Durable Object class for the Worker runtime
 export { NostrRelayDO }
 
 export default {
