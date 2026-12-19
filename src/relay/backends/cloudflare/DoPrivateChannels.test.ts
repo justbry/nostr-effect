@@ -222,6 +222,21 @@ describe("silently ignored authority (open channels)", () => {
     }
   })
 
+  test("9000 changing an active member's role by a non-elevated actor is rejected", () => {
+    const h = harness()
+    for (const who of ["outsider", "member"] as const) {
+      const ch = h.create("open")
+      // Demote the owner, and promote/demote a plain member: all refused, roster untouched.
+      for (const [target, role] of [[h.pk.owner, "member"], [h.pk.member, "admin"], [h.pk.admin, "member"]] as const) {
+        const before = h.roster(ch)[target]
+        const r = h.submit(who, 9000, [["h", ch], ["p", target], ["role", role]])
+        expect(r.accepted).toBe(false)
+        expect(r.reason).toContain("only owners/admins may change an active member's role")
+        expect(h.roster(ch)[target]).toBe(before)
+      }
+    }
+  })
+
   test("an ignored role grant is not replayed after a restart", () => {
     const h = harness()
     const ch = h.create("open")
