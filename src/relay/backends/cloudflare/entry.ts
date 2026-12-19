@@ -10,7 +10,20 @@
 import { WorkerEntrypoint } from "cloudflare:workers"
 import type { Admission, Env } from "./NostrRelayDO.js"
 import type { RepoAccess } from "./DoGitAccess.js"
-import { requestAdmission, requestRepoAccess, type AdmissionArgs, type RepoAccessArgs } from "./RelayAuthority.js"
+import {
+  requestAdmission,
+  requestAppendRefLog,
+  requestListBoundRepos,
+  requestPublishRefState,
+  requestRepoAccess,
+  requestRepoCreated,
+  type AdmissionArgs,
+  type AppendRefLogArgs,
+  type BoundRepo,
+  type GitRepoArgs,
+  type PublishRefStateArgs,
+  type RepoAccessArgs,
+} from "./RelayAuthority.js"
 
 export { default } from "./worker.js"
 export { NostrRelayDO } from "./NostrRelayDO.js"
@@ -28,10 +41,46 @@ export class RelayAuthority extends WorkerEntrypoint<Env> {
   /**
    * The git read gate (Buzz `authorize_git_read`): admission first, then the
    * live kind:30617 for `(owner, repo)`, its single `buzz-channel` tag and the
-   * caller's role there. `null` is a denial; a rejection is an error (answer 503,
+   * caller's role there, then a binding row naming that same channel. `null` is a
+   * denial (including no binding row, or a 30617 naming another channel than the
+   * row); a rejection is an error (answer 503,
    * cache nothing). No owner bypass.
    */
   repoAccess(args: RepoAccessArgs): Promise<RepoAccess | null> {
     return requestRepoAccess(this.env, args)
+  }
+
+  /**
+   * Sign and store the kind 30618 for a bound repo with the tenant's relay key.
+   * Resolves the event id, or `null` when no live 30617 matches the binding row;
+   * throws for a repo with no binding row. It trusts `args.actor` for the `p` tag.
+   */
+  publishRefState(args: PublishRefStateArgs): Promise<string | null> {
+    return requestPublishRefState(this.env, args)
+  }
+
+  /**
+   * Append one `git_ref_log` row per accepted ref update. It trusts `args.actor`,
+   * so it exists only here, never on the create-only entrypoint.
+   */
+  appendRefLog(args: AppendRefLogArgs): Promise<void> {
+    return requestAppendRefLog(this.env, args)
+  }
+
+  /** Every bound repo of the tenant with what was last published and last logged. */
+  listBoundRepos(args: { readonly tenant: string }): Promise<BoundRepo[]> {
+    return requestListBoundRepos(this.env, args)
+  }
+}
+
+/**
+ * Create-only entrypoint for the relay Worker's 30617 handling: it can bind a
+ * repo and claim its name, nothing else, and takes no actor. Bound only to the
+ * `b4u-git` gateway, like `RelayAuthority`.
+ */
+export class RepoCreation extends WorkerEntrypoint<Env> {
+  /** Write the binding row and the name registry entry. Idempotent; rejects on a rebind or a taken name. */
+  repoCreated(args: GitRepoArgs): Promise<void> {
+    return requestRepoCreated(this.env, args)
   }
 }

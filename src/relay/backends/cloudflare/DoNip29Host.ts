@@ -279,6 +279,12 @@ export interface DoNip29Host {
    */
   readonly recordOwnerAttestation: (authEvent: NostrEvent) => void
   /**
+   * Sign `kind` with the relay key as the replaceable event for `d`, store it
+   * (newer than any prior one) and queue it for live delivery. Throws when the
+   * store refuses it.
+   */
+  readonly publishRelaySigned: (kind: number, d: string, tags: readonly (readonly string[])[]) => NostrEvent
+  /**
    * The facts the git read gate needs (see DoGitAccess.ts): the live kind:30617
    * tags for `(owner, d)`, a pubkey's current role in a channel, whether it is archived.
    */
@@ -825,6 +831,21 @@ export const createDoNip29Host = (
     return archived.delete(groupId)
   }
 
+  const publishRelaySigned = (kind: number, d: string, tags: readonly (readonly string[])[]): NostrEvent => {
+    const [prior] = run(
+      eventStore.queryEvents([{ authors: [relayPubkey], kinds: [kind], "#d": [d], limit: 1 } as never])
+    )
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (prior?.created_at ?? 0) + 1)
+    const event = finalizeEvent(
+      { kind, created_at: createdAt, tags: tags.map((t) => [...t]), content: "" },
+      secretKey
+    ) as unknown as NostrEvent
+    const result = run(eventStore.storeParameterizedReplaceableEvent(event, d))
+    if (!result.stored) throw new Error(`relay: could not store kind ${kind} for ${d} (${result.reason ?? "unknown"})`)
+    pending.push(event)
+    return event
+  }
+
   const lookupEvent = (id: string): NostrEvent | undefined => {
     if (!/^[0-9a-f]{64}$/i.test(id)) return undefined
     const [found] = run(eventStore.queryEvents([{ ids: [id.toLowerCase()], limit: 1 } as never]))
@@ -1293,6 +1314,7 @@ export const createDoNip29Host = (
     threadSummariesForFilter,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
+    publishRelaySigned,
     gitFacts: {
       announcementTags: (owner, repo) => {
         const [found] = run(
