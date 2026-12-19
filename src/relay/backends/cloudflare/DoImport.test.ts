@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { describe, expect, test } from "vite-plus/test"
+import { describe, expect, test, vi } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { makeRelay, makeWorld, type MadeRelay, type TestWorld } from "../../../testing/do-relay.js"
 import { ADMISSION_PATH, INTERNAL_HEADER, REPO_ACCESS_PATH } from "./RelayAuthority.js"
@@ -752,7 +752,7 @@ describe("close against an export that lacks what the relay writes at startup", 
 
     // close compares the rows as loaded, then the object writes its derived events
     const closed = await ok<Record<string, unknown>>(await post(w, "close", { events: exported.count, digest: exported.digest, members: 0, bans: 0 }))
-    expect(closed).toMatchObject({ phase: "closed", events: exported.count, digest: exported.digest })
+    expect(closed).toMatchObject({ ok: true, phase: "closed", events: exported.count, digest: exported.digest })
     const served = await status(w)
     expect(served["events"] as number).toBeGreaterThan(exported.count)
     expect(served).toMatchObject({ closedWith: { events: exported.count, digest: exported.digest } })
@@ -807,6 +807,24 @@ describe("close against an export that lacks what the relay writes at startup", 
     expect(await status(w)).toHaveProperty("closedWith")
     await ok(await post(w, "reopen", { confirm: `reopen-${HOST}` }))
     expect(await status(w)).not.toHaveProperty("closedWith")
+  })
+
+  test("a failed write of the projections after close is a 500 with ok:false; the phase stays closed and a restart writes them", async () => {
+    const exported = await buzzShapedExport()
+    const w = world()
+    const made = w.relayOf(HOST)
+    await ok(await post(w, "events", exported.lines))
+    made.sql.exec("CREATE TRIGGER no_roles BEFORE INSERT ON events WHEN NEW.kind = 39003 BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    const res = await post(w, "close", { events: exported.count, digest: exported.digest, members: 0, bans: 0 })
+    error.mockRestore()
+    expect(res.status).toBe(500)
+    expect(await res.json()).toMatchObject({ ok: false, error: "projections failed", phase: "closed", events: exported.count, digest: exported.digest })
+    expect(await status(w)).toMatchObject({ phase: "closed", closedWith: { events: exported.count, digest: exported.digest } })
+
+    made.sql.exec("DROP TRIGGER no_roles")
+    const restarted = makeRelay({ RELAY_OWNER_PUBKEY: pk(relayOwner), RELAY_IMPORT_TOKEN: TOKEN }, made.sql)
+    expect(kindsOf(restarted)["39003"]).toBeGreaterThan(0)
   })
 })
 

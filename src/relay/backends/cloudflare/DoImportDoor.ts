@@ -416,12 +416,22 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       projectionError = (error as Error).message
       console.error(`import: writing projections after close failed: ${projectionError}`)
     }
-    return json({
-      ...compared(got),
-      phase: "closed",
-      afterProjections: compared(status()),
-      ...(projectionError === undefined ? {} : { projectionError }),
-    })
+    const closedBody = { ...compared(got), phase: "closed", afterProjections: compared(status()) }
+    if (projectionError !== undefined) {
+      // The import is closed and compared; only the object's own writes failed. Not a 2xx:
+      // a caller that only checks the status must not read this as a tenant ready to serve.
+      return json(
+        {
+          ok: false,
+          error: "projections failed",
+          projectionError,
+          hint: "the import is closed and matched; restart the object (a deploy does) to write the projections, then check status",
+          ...closedBody,
+        },
+        500
+      )
+    }
+    return json({ ok: true, ...closedBody })
   }
 
   const reopen = async (request: Request): Promise<Response> => {
