@@ -83,18 +83,19 @@ const setup = (extra: Record<string, string> = {}, others: Record<string, Made> 
     )
     return (await res.json()) as { accepted?: boolean; message?: string }
   }
-  const query = async (filter: Record<string, unknown>, host = HOST) => {
+  const queryAs = async (viewer: Uint8Array, filter: Record<string, unknown>, host = HOST) => {
     const relay = (relays[host] ?? main).relay
     const res = await relay.fetch(
       new Request(`http://${host}/query`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-pubkey": pk(relayOwner) },
+        headers: { "content-type": "application/json", "x-pubkey": pk(viewer) },
         body: JSON.stringify(filter),
       })
     )
     const body = (await res.json()) as { events?: Array<{ id: string; pubkey: string; kind: number; tags: string[][] }> }
     return body.events ?? (body as unknown as Array<{ id: string; pubkey: string; kind: number; tags: string[][] }>)
   }
+  const query = (filter: Record<string, unknown>, host = HOST) => queryAs(relayOwner, filter, host)
   const repoArgs = (over: Record<string, unknown> = {}) => ({ tenant: HOST, owner: pk(author), repo: "course", ...over })
   const created = (over: Record<string, unknown> = {}) => requestRepoCreated(env, repoArgs(over) as never)
   const publish = (over: Record<string, unknown> = {}) =>
@@ -109,7 +110,7 @@ const setup = (extra: Record<string, string> = {}, others: Record<string, Made> 
   const list = (...tenant: unknown[]) => requestListBoundRepos(env, { tenant: tenant.length === 0 ? HOST : tenant[0] } as never)
   const access = (who: Uint8Array, over: Record<string, unknown> = {}) =>
     requestRepoAccess(env, { ...repoArgs(), pubkey: pk(who), ...over } as never)
-  return { main, env, send, query, repoArgs, created, publish, log, list, access }
+  return { main, env, send, query, queryAs, repoArgs, created, publish, log, list, access }
 }
 
 type S = ReturnType<typeof setup>
@@ -119,10 +120,11 @@ const announce = async (s: S, who: Uint8Array, channel: string, repo = "course",
   expect(res.accepted).toBe(true)
 }
 
-const channel = async (s: S): Promise<string> => {
+const channel = async (s: S, visibility = "open"): Promise<string> => {
   const ch = crypto.randomUUID()
-  expect((await s.send(relayOwner, 9007, [["h", ch], ["name", "course"], ["visibility", "open"]])).accepted).toBe(true)
+  expect((await s.send(relayOwner, 9007, [["h", ch], ["name", "course"], ["visibility", visibility]])).accepted).toBe(true)
   expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(admin)], ["role", "admin"]])).accepted).toBe(true)
+  expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(author)], ["role", "admin"]])).accepted).toBe(true)
   expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(member)]])).accepted).toBe(true)
   return ch
 }
@@ -204,6 +206,7 @@ describe("repoCreated (create-only entrypoint)", () => {
     const ch = await channel(s)
     await announce(s, author, ch)
     await s.created()
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
     await announce(s, rival, ch)
     await expect(s.created({ owner: pk(rival) })).rejects.toThrow("name_taken")
     expect(rows(s, "git_repos")).toHaveLength(1)
@@ -229,6 +232,71 @@ describe("repoCreated (create-only entrypoint)", () => {
     await expect(s.created({ owner: "zz" })).rejects.toThrow("owner must be 64 hex")
     await expect(s.created({ repo: "" })).rejects.toThrow("repo required")
     await expect(requestRepoCreated(s.env, undefined as never)).rejects.toThrow("arguments required")
+  })
+})
+
+describe("repoCreated requires a channel role for the announcement author", () => {
+  const joined = async (s: S, ch: string, who: Uint8Array, role?: string) =>
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(who)], ...(role === undefined ? [] : [["role", role]])])).accepted).toBe(true)
+  const writesNothing = (s: S) => {
+    expect(rows(s, "git_repos")).toEqual([])
+    expect(rows(s, "git_repo_names")).toEqual([])
+  }
+
+  test("a relay member who is not in the channel is denied and writes no binding row and no name row", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, outsider, ch)
+    await expect(s.created({ owner: pk(outsider) })).rejects.toThrow("403")
+    writesNothing(s)
+  })
+
+  test("a plain member and a guest are denied", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, member, ch)
+    await expect(s.created({ owner: pk(member) })).rejects.toThrow("403")
+    await joined(s, ch, rival, "guest")
+    await announce(s, rival, ch, "other")
+    await expect(s.created({ owner: pk(rival), repo: "other" })).rejects.toThrow("403")
+    writesNothing(s)
+  })
+
+  test("a channel owner, admin and bot are allowed", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const botKey = sk(9)
+    await joined(s, ch, botKey, "bot")
+    await announce(s, relayOwner, ch, "by-owner")
+    await announce(s, admin, ch, "by-admin")
+    await announce(s, botKey, ch, "by-bot")
+    for (const [who, repo] of [[relayOwner, "by-owner"], [admin, "by-admin"], [botKey, "by-bot"]] as const) {
+      await s.created({ owner: pk(who), repo })
+    }
+    expect(rows(s, "git_repos").map((r) => r["d"]).sort()).toEqual(["by-admin", "by-bot", "by-owner"])
+  })
+
+  test("a squatter cannot take a name the real owner then claims", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, outsider, ch, "wiki-ana")
+    await expect(s.created({ owner: pk(outsider), repo: "wiki-ana" })).rejects.toThrow("403")
+    await announce(s, author, ch, "wiki-ana")
+    await s.created({ repo: "wiki-ana" })
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "wiki-ana", owner: pk(author) }])
+    expect(rows(s, "git_repos")).toMatchObject([{ owner: pk(author), d: "wiki-ana", channel: ch }])
+  })
+
+  test("the role is read in the channel the first valid buzz-channel tag names, not another one", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const elsewhere = await channel(s)
+    expect((await s.send(relayOwner, 9001, [["h", elsewhere], ["p", pk(author)]])).accepted).toBe(true)
+    await announce(s, author, elsewhere)
+    await expect(s.created()).rejects.toThrow("403")
+    expect((await s.send(author, 30617, [["d", "two"], ["buzz-channel", "not-a-uuid"], ["buzz-channel", ch]])).accepted).toBe(true)
+    await expect(s.created({ repo: "two" })).rejects.toThrow("409")
+    writesNothing(s)
   })
 })
 
@@ -275,11 +343,14 @@ describe("repoAccess checks the binding row", () => {
     expect(await s.access(admin)).toMatchObject({ role: "admin" })
   })
 
-  test("a non-member and a never-joined announcer get null", async () => {
+  test("a non-member gets null, and an announcer who left the channel gets no owner bypass", async () => {
     const s = setup()
-    await announce(s, author, await channel(s))
+    const ch = await channel(s)
+    await announce(s, author, ch)
     await s.created()
     expect(await s.access(outsider)).toBeNull()
+    expect(await s.access(author)).toMatchObject({ role: "admin" })
+    expect((await s.send(relayOwner, 9001, [["h", ch], ["p", pk(author)]])).accepted).toBe(true)
     expect(await s.access(author)).toBeNull()
   })
 
@@ -309,8 +380,8 @@ describe("publishRefState", () => {
     return { s, ch }
   }
 
-  test("signs a 30618 with the relay key: d, heads and tags sorted, HEAD with the ref prefix, p for the actor", async () => {
-    const { s } = await setupBound()
+  test("signs a 30618 with the relay key: d, heads and tags sorted, HEAD with the ref prefix, p for the actor, h for the channel", async () => {
+    const { s, ch } = await setupBound()
     const id = await s.publish({
       refs: { "refs/tags/v1": SHA_B, "refs/heads/main": SHA_A, "refs/notes/x": SHA_B, "refs/heads/zero": ZERO, "HEAD": SHA_A },
       actor: pk(admin),
@@ -326,6 +397,7 @@ describe("publishRefState", () => {
       ["refs/tags/v1", SHA_B],
       ["HEAD", "ref: refs/heads/main"],
       ["p", pk(admin)],
+      ["h", ch],
     ])
   })
 
@@ -363,6 +435,54 @@ describe("publishRefState", () => {
     await expect(s.publish({ actor: "nope" })).rejects.toThrow("actor must be 64")
     await expect(s.publish({ owner: "zz" })).rejects.toThrow("owner must be 64 hex")
     expect(await s.query({ kinds: [30618] })).toEqual([])
+  })
+})
+
+describe("who reads the relay-signed 30618", () => {
+  const boundIn = async (visibility: string) => {
+    const s = setup()
+    const ch = await channel(s, visibility)
+    await announce(s, author, ch)
+    await s.created()
+    const id = await s.publish({ actor: pk(admin) })
+    return { s, ch, id }
+  }
+  const readers = async (s: S) => ({
+    member: (await s.queryAs(member, { kinds: [30618] })).length,
+    outsider: (await s.queryAs(outsider, { kinds: [30618] })).length,
+  })
+
+  test("carries an h tag with the bound channel id", async () => {
+    const { s, ch } = await boundIn("open")
+    const [event] = await s.query({ kinds: [30618] })
+    expect(event?.tags.filter((t) => t[0] === "h")).toEqual([["h", ch]])
+  })
+
+  test("private channel: a member reads it on REQ, a relay member outside the channel gets nothing", async () => {
+    const { s, id } = await boundIn("private")
+    expect(await readers(s)).toEqual({ member: 1, outsider: 0 })
+    expect((await s.queryAs(member, { kinds: [30618] }))[0]?.id).toBe(id)
+    expect(await s.queryAs(outsider, { ids: [id as string] })).toEqual([])
+  })
+
+  test("private channel: live delivery reaches a member and not an outsider", async () => {
+    const { s, ch } = await boundIn("private")
+    const host = (s.main.relay as unknown as { nip29: { canRead: (e: unknown, v: string) => boolean; publishRelaySigned: (k: number, d: string, t: string[][]) => unknown } }).nip29
+    const event = host.publishRelaySigned(30618, "course", [["d", "course"], ["h", ch]])
+    expect(host.canRead(event, pk(member))).toBe(true)
+    expect(host.canRead(event, pk(outsider))).toBe(false)
+    expect(host.canRead(event, undefined as never)).toBe(false)
+  })
+
+  test("open channel: readable by any relay reader, like the channel's own events", async () => {
+    const { s } = await boundIn("open")
+    expect(await readers(s)).toEqual({ member: 1, outsider: 1 })
+  })
+
+  test("a private channel's 30618 stays scoped after the channel goes private later", async () => {
+    const { s, ch } = await boundIn("open")
+    expect((await s.send(relayOwner, 9002, [["h", ch], ["visibility", "private"]])).accepted).toBe(true)
+    expect(await readers(s)).toEqual({ member: 1, outsider: 0 })
   })
 })
 

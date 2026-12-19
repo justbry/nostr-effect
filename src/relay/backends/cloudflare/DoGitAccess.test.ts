@@ -154,6 +154,7 @@ const channelWithRepo = async (s: ReturnType<typeof setup>, announceTags: string
   expect((await s.send(relayOwner, 9007, [["h", ch], ["name", "course"], ["visibility", "open"]])).accepted).toBe(true)
   expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(admin)], ["role", "admin"]])).accepted).toBe(true)
   expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(member)]])).accepted).toBe(true)
+  expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(author)], ["role", "admin"]])).accepted).toBe(true)
   const announce = await s.send(author, 30617, [["d", "course"], ["name", "course"], ["buzz-channel", ch], ...announceTags])
   expect(announce.accepted).toBe(true)
   await s.created()
@@ -161,14 +162,16 @@ const channelWithRepo = async (s: ReturnType<typeof setup>, announceTags: string
 }
 
 describe("repoAccess through the Durable Object", () => {
-  test("channel roles read; an outsider and a non-member author do not (no owner bypass)", async () => {
+  test("channel roles read; an outsider and an announcer who left the channel do not (no owner bypass)", async () => {
     const s = setup()
     const ch = await channelWithRepo(s)
     expect(await s.access(relayOwner)).toMatchObject({ channelId: ch, role: "owner", archived: false })
     expect(await s.access(admin)).toMatchObject({ role: "admin", protect: [{ pattern: "refs/**", pushRole: "admin" }], protectMalformed: false })
     expect(await s.access(member)).toMatchObject({ role: "member" })
     expect(await s.access(outsider)).toBeNull()
-    expect(await s.access(author)).toBeNull() // announced it, never joined the channel
+    expect(await s.access(author)).toMatchObject({ role: "admin" })
+    expect((await s.send(relayOwner, 9001, [["h", ch], ["p", pk(author)]])).accepted).toBe(true)
+    expect(await s.access(author)).toBeNull() // announced it, then left: the announcement grants nothing
   })
 
   test("a removed member loses read at once", async () => {

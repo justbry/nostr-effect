@@ -998,6 +998,10 @@ export class NostrRelayDO implements DurableObject {
       if (path === REPO_CREATED_PATH) {
         const channel = this.liveChannel(owner, repo)
         if (channel === undefined) return this.jsonResponse({ error: "no live bound announcement" }, 409)
+        const authorRole = this.nip29.gitFacts.roleIn(channel, owner)
+        if (authorRole !== "owner" && authorRole !== "admin" && authorRole !== "bot") {
+          return this.jsonResponse({ error: "not_authorized", message: "the announcement author holds no owner, admin or bot role in the channel" }, 403)
+        }
         return this.jsonResponse({ ok: true, result: this.gitRepos.create(owner, repo, channel) })
       }
       if (path === PUBLISH_REF_STATE_PATH) {
@@ -1012,6 +1016,7 @@ export class NostrRelayDO implements DurableObject {
         const tags: string[][] = [["d", repo], ...Object.entries(published).map(([name, oid]) => [name, oid])]
         if (head !== undefined) tags.push(["HEAD", `ref: ${head}`])
         if (typeof actor === "string") tags.push(["p", actor])
+        tags.push(["h", row.channel])
         const event = this.nip29.publishRelaySigned(KIND_REPO_STATE, repo, tags)
         this.gitRepos.recordPublished(owner, repo, event.id, published)
         await this.deliverNotifications()
