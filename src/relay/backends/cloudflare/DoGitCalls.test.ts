@@ -974,7 +974,7 @@ describe("the calls are not reachable from outside", () => {
     for (const path of GIT_CALL_PATHS) {
       expect(isInternalPath(path)).toBe(true)
       const res = await s.main.relay.fetch(
-        new Request(`http://${HOST}${path}`, { method: "POST", headers: { "x-pubkey": pk(admin) }, body: "{}" })
+        new Request(`http://${HOST}${path}`, { method: "POST", headers: { "x-pubkey": pk(admin) }, body: JSON.stringify({ owner: pk(author), repo: "course" }) })
       )
       expect(res.status).toBe(400)
     }

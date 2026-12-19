@@ -173,7 +173,7 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
       .toArray()[0]?.new
 
   const holder = (repo: string): string | undefined =>
-    sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE lower(d) = lower(?)", repo).toArray()[0]?.owner
+    sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE lower(d) = lower(?) ORDER BY created ASC, d ASC", repo).toArray()[0]?.owner
 
   const check = (owner: string, repo: string, channel: string): "created" | "exists" => {
     if (!isValidRepoName(repo)) throw new GitConflictError("invalid_name", "repo name is not allowed")
