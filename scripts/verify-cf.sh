@@ -26,11 +26,11 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -z "${BUZZ_REPO:-}" ] || [ ! -d "$BUZZ_REPO" ]; then
-  echo "verify:cf FAILED: set BUZZ_REPO to a Buzz checkout (the e2e suite is required)." >&2
+  echo "cf-verify FAILED: set BUZZ_REPO to a Buzz checkout (the e2e suite is required)." >&2
   exit 2
 fi
 if lsof -ti "tcp:$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-  echo "verify:cf FAILED: port $PORT is already in use." >&2
+  echo "cf-verify FAILED: port $PORT is already in use." >&2
   exit 2
 fi
 
@@ -48,10 +48,10 @@ RELAY_PID=$!
 
 for _ in $(seq 1 90); do
   curl -sf "http://127.0.0.1:$PORT/info" >/dev/null 2>&1 && break
-  kill -0 "$RELAY_PID" 2>/dev/null || { echo "verify:cf FAILED: alchemy dev exited"; tail -20 "$LOG"; exit 1; }
+  kill -0 "$RELAY_PID" 2>/dev/null || { echo "cf-verify FAILED: alchemy dev exited"; tail -20 "$LOG"; exit 1; }
   sleep 1
 done
-curl -sf "http://127.0.0.1:$PORT/info" >/dev/null || { echo "verify:cf FAILED: relay never came up"; tail -20 "$LOG"; exit 1; }
+curl -sf "http://127.0.0.1:$PORT/info" >/dev/null || { echo "cf-verify FAILED: relay never came up"; tail -20 "$LOG"; exit 1; }
 
 echo "== Buzz e2e, log: $E2E_LOG"
 (
@@ -64,7 +64,7 @@ grep -E "^test .*(FAILED|failed)|^test result" "$E2E_LOG"
 
 # Tests the DO relay cannot pass. Each connects straight to a Buzz Postgres to
 # seed owners and hosts (`connect to e2e Postgres: PoolTimedOut`), so the
-# relay is never reached. Keep this list exact: verify:cf fails on any other
+# relay is never reached. Keep this list exact: cf-verify fails on any other
 # failure, and fails when a listed test starts passing (remove it then).
 KNOWN_FAILURES=(
   test_invite_mint_and_claim_admits_new_pubkey
@@ -73,7 +73,7 @@ KNOWN_FAILURES=(
 )
 
 if ! grep -q "^test result" "$E2E_LOG"; then
-  echo "verify:cf FAILED: e2e run did not finish (build error or timeout); see $E2E_LOG" >&2
+  echo "cf-verify FAILED: e2e run did not finish (build error or timeout); see $E2E_LOG" >&2
   exit 1
 fi
 
@@ -84,16 +84,16 @@ FIXED="$(comm -13 <(printf '%s\n' "$FAILED") <(printf '%s\n' "$KNOWN") | sed '/^
 
 STATUS=0
 if [ -n "$UNEXPECTED" ]; then
-  echo "verify:cf FAILED: unexpected e2e failures:" >&2
+  echo "cf-verify FAILED: unexpected e2e failures:" >&2
   printf '  %s\n' $UNEXPECTED >&2
   STATUS=1
 fi
 if [ -n "$FIXED" ]; then
-  echo "verify:cf FAILED: listed in KNOWN_FAILURES but did not fail (passed, or missing); update the list:" >&2
+  echo "cf-verify FAILED: listed in KNOWN_FAILURES but did not fail (passed, or missing); update the list:" >&2
   printf '  %s\n' $FIXED >&2
   STATUS=1
 fi
 if [ "$STATUS" -eq 0 ]; then
-  echo "verify:cf OK (e2e exit $E2E_STATUS; only the ${#KNOWN_FAILURES[@]} known Postgres-seeding failures)"
+  echo "cf-verify OK (e2e exit $E2E_STATUS; only the ${#KNOWN_FAILURES[@]} known Postgres-seeding failures)"
 fi
 exit $STATUS
