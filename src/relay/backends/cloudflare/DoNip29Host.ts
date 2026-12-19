@@ -491,13 +491,25 @@ const deleteRules = (
 }
 
 /** kind:41010 DM open: `d` names the DM, each `p` is a participant. */
-const dmOpenRules = (engine: GroupPolicyEngine, event: NostrEvent): Verdict | undefined => {
+const dmOpenRules = (
+  engine: GroupPolicyEngine,
+  event: NostrEvent,
+  channelAddPolicy: (pubkey: string) => string | undefined
+): Verdict | undefined => {
   const id = tagValue(event, "d")
   if (id === undefined) return { reject: "invalid: DM open requires a d tag" }
   const participants = getPTags(event)
   if (participants.length === 0) return { reject: "invalid: kind requires a p tag" }
   if (participants.length > MAX_DM_PARTICIPANTS || participants.some((p) => !HEX_64.test(p))) {
     return { reject: "invalid: DM participants must be at most 50 hex pubkeys" }
+  }
+  // Opening a DM adds everyone named, so a target's `channel_add_policy` limits it like a 9000.
+  for (const target of participants) {
+    if (target === event.pubkey) continue
+    const policy = channelAddPolicy(target)
+    if (policy === "nobody" || policy === "owner_only") {
+      return { reject: `policy:${policy}: target does not accept being added by others` }
+    }
   }
   const existing = engine.getGroup(id)
   if (existing && !existing.deleted) return { reject: "duplicate: DM already exists" }
@@ -541,7 +553,8 @@ const normalizeMetadataEvent = (engine: GroupPolicyEngine, event: NostrEvent): N
     if (group.supportedKinds !== undefined) {
       tags.push(["supported_kinds", ...group.supportedKinds.map(String)])
     }
-  } else if (visibility === "private") {
+  } else if (visibility === "private" || (visibility === undefined && group.isPrivate)) {
+    // An edit that names other flags (`closed`, say) must not make a private channel public.
     if (!tags.some((t) => t[0] === "private")) tags.push(["private"])
     if (!tags.some((t) => t[0] === "restricted")) tags.push(["restricted"])
   } else if (visibility === "open") {
@@ -917,7 +930,7 @@ export const createDoNip29Host = (
   const evaluate = (event: NostrEvent): Verdict | undefined => {
     if (BUZZ_KINDS.has(event.kind)) return buzzRules(bundle.engine, event, channelAddPolicy)
     if (event.kind === GROUP_DELETE_EVENT_KIND) return deleteRules(bundle.engine, event, lookupEvent)
-    if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event)
+    if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event, channelAddPolicy)
     if (event.kind === GROUP_JOIN_REQUEST_KIND) return joinRules(bundle.engine, event)
     return undefined
   }
@@ -973,7 +986,7 @@ export const createDoNip29Host = (
   const canRead = (event: NostrEvent, viewer: string | undefined): boolean => {
     const groupId = (PROJECTION_KINDS as readonly number[]).includes(event.kind)
       ? tagValue(event, "d")
-      : getHTag(event)
+      : groupIdOf(event)
     if (groupId === undefined) return true
     const group = bundle.engine.getGroup(groupId)
     if (!group || group.deleted || !group.isPrivate) return true

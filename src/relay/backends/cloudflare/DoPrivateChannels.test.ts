@@ -337,3 +337,35 @@ describe("41010 dm open", () => {
     expect(h.submit("outsider", DM_OPEN_KIND, [["p", h.pk.newcomer], ["d", id]]).accepted).toBe(false)
   })
 })
+
+describe("review fixes", () => {
+  test("a 9002 that names only `closed` keeps a private channel private", () => {
+    const h = harness()
+    const ch = h.create("private")
+    expect(h.submit("owner", 9002, [["h", ch], ["closed"]]).accepted).toBe(true)
+    const meta = h.query({ kinds: [39000], "#d": [ch] }, "member")[0]!
+    expect(meta.tags.some((t) => t[0] === "private")).toBe(true)
+    expect(h.query({ kinds: [39000], "#d": [ch] }, "outsider")).toHaveLength(0)
+  })
+
+  test("a 41010 DM open is readable only by its participants", () => {
+    const h = harness()
+    const dm = crypto.randomUUID()
+    expect(h.submit("owner", DM_OPEN_KIND, [["d", dm], ["p", h.pk.member]]).accepted).toBe(true)
+    const filter = { kinds: [DM_OPEN_KIND] }
+    expect(h.query(filter, "owner")).toHaveLength(1)
+    expect(h.query(filter, "member")).toHaveLength(1)
+    expect(h.query(filter, "outsider")).toHaveLength(0)
+    expect(h.query(filter, undefined)).toHaveLength(0)
+  })
+
+  test("a DM open respects the target's channel_add_policy", () => {
+    const h = harness()
+    expect(h.submit("newcomer", 10100, [], JSON.stringify({ channel_add_policy: "nobody" })).accepted).toBe(true)
+    const refused = h.submit("owner", DM_OPEN_KIND, [["d", crypto.randomUUID()], ["p", h.pk.newcomer]])
+    expect(refused.accepted).toBe(false)
+    expect(refused.reason).toContain("policy:nobody")
+    // Without a policy the same open is fine.
+    expect(h.submit("owner", DM_OPEN_KIND, [["d", crypto.randomUUID()], ["p", h.pk.member]]).accepted).toBe(true)
+  })
+})

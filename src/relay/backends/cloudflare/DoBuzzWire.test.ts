@@ -37,9 +37,10 @@ describe("bridgeAnswer", () => {
     expect(bridgeAnswer(9002, false, "restricted: missing permission edit-metadata").message).toContain(
       "not authorized for name/about"
     )
-    expect(bridgeAnswer(9005, false, "restricted: missing permission delete-event").message).toContain(
-      "event author or channel owner/admin"
-    )
+    expect(
+      bridgeAnswer(9005, false, "restricted: only the event author or channel owner/admin can delete an event")
+        .message
+    ).toContain("event author or channel owner/admin")
     expect(
       bridgeAnswer(9000, false, "restricted: not authorized; elevated roles require owner or admin").message
     ).toContain("only owners/admins may grant elevated roles")

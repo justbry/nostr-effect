@@ -49,9 +49,6 @@ export const bridgeAnswer = (kind: number, accepted: boolean, message: string): 
   if (message.startsWith("duplicate:") || message.includes("signature")) return { message, status: 200 }
   if (message.startsWith("restricted: missing permission")) {
     if (kind === 9002) return { message: "restricted: not authorized for name/about", status: 400 }
-    if (kind === 9005) {
-      return { message: "restricted: not authorized; event author or channel owner/admin", status: 400 }
-    }
   }
   if (message.startsWith("restricted: not authorized; elevated roles require owner or admin")) {
     return { message: "restricted: only owners/admins may grant elevated roles", status: 400 }
