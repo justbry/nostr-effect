@@ -584,7 +584,7 @@ export class NostrRelayDO implements DurableObject {
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
-    this.broadcastEvents(result.broadcasts)
+    await this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Rejections are still a 200 with accepted=false, as Buzz's relay does;
     // malformed events are a 400.
@@ -592,8 +592,9 @@ export class NostrRelayDO implements DurableObject {
       !ok[2] &&
       ((/^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")) ||
         ok[3] === "restricted: relay-only kind")
+    // A 400 carries `error` like every other HTTP error from this relay.
     return this.jsonResponse(
-      { event_id: ok[1], accepted: ok[2], message: ok[3] },
+      { event_id: ok[1], accepted: ok[2], message: ok[3], ...(malformed ? { error: ok[3] } : {}) },
       malformed ? 400 : 200
     )
   }
@@ -624,7 +625,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = this.withSummaryOverlay(raw, result.responses)
+    const events = this.readableTo(pubkey, raw, this.withSummaryOverlay(raw, result.responses))
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -639,7 +640,7 @@ export class NostrRelayDO implements DurableObject {
     const subId = `http-count-${crypto.randomUUID()}`
     const raw = JSON.stringify(["COUNT", subId, ...filters])
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
-    const counted = result.responses.find((r) => r[0] === "COUNT") as
+    const counted = this.readableTo(pubkey, raw, result.responses).find((r) => r[0] === "COUNT") as
       | readonly ["COUNT", string, { count: number }]
       | undefined
     if (!counted) throw new HttpError(403, "count not permitted")
@@ -707,14 +708,16 @@ export class NostrRelayDO implements DurableObject {
       )
 
       await this.persistConnectionState(connectionId, raw, result.responses)
+      this.recordOwnerAttestation(raw, result.responses)
 
       // Send responses to this connection
-      for (const response of this.withSummaryOverlay(raw, result.responses)) {
+      const viewer = await this.authPubkeyOf(connectionId)
+      for (const response of this.readableTo(viewer, raw, this.withSummaryOverlay(raw, result.responses))) {
         ws.send(JSON.stringify(response))
       }
 
       // Broadcast to matching subscriptions
-      this.broadcastEvents(result.broadcasts)
+      await this.broadcastEvents(result.broadcasts)
       // A duplicate is OK=true too; re-running side effects on it would let a
       // replayed event make the relay post again.
       if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
@@ -881,6 +884,20 @@ export class NostrRelayDO implements DurableObject {
     }
   }
 
+  /** NIP-OA: remember the owner a successful NIP-42 AUTH attested for its agent. */
+  private recordOwnerAttestation(raw: string, responses: readonly RelayMessage[]): void {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      if (!Array.isArray(frame) || frame[0] !== "AUTH") return
+      const event = frame[1] as { id?: unknown } | null
+      if (typeof event !== "object" || event === null) return
+      if (!responses.some((r) => r[0] === "OK" && r[1] === event.id && r[2] === true)) return
+      this.nip29.recordOwnerAttestation(event as NostrEvent)
+    } catch {
+      // A malformed attestation never fails the handshake.
+    }
+  }
+
   private acceptedEvent(raw: string): NostrEvent | undefined {
     try {
       const frame: unknown = JSON.parse(raw)
@@ -919,7 +936,7 @@ export class NostrRelayDO implements DurableObject {
           return yield* manager.getMatchingSubscriptions(event)
         })
       )
-      this.broadcastEvents(
+      await this.broadcastEvents(
         subs.map((sub) => ({
           connectionId: sub.connectionId,
           subscriptionId: sub.subscriptionId,
@@ -929,13 +946,61 @@ export class NostrRelayDO implements DurableObject {
     }
   }
 
+  /** The NIP-42 pubkey a connection authenticated as, if any. */
+  private async authPubkeyOf(connectionId: string): Promise<string | undefined> {
+    return this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const ctx = yield* connections.get(connectionId)
+        return ctx?.authPubkey as string | undefined
+      })
+    )
+  }
+
+  /**
+   * Drop what `viewer` may not read from a REQ/COUNT reply: author-only events
+   * and their deletions, and their share of a COUNT.
+   */
+  private readableTo(
+    viewer: string | undefined,
+    raw: string,
+    responses: readonly RelayMessage[]
+  ): readonly RelayMessage[] {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return responses
+    }
+    if (!Array.isArray(frame)) return responses
+    if (frame[0] === "REQ") {
+      return responses.filter(
+        (r) => r[0] !== "EVENT" || this.nip29.isReadableBy(r[2] as unknown as NostrEvent, viewer)
+      )
+    }
+    if (frame[0] !== "COUNT") return responses
+    const hidden = this.nip29.hiddenCount(frame.slice(2), viewer)
+    if (hidden === 0) return responses
+    return responses.map((r) =>
+      r[0] === "COUNT"
+        ? (["COUNT", r[1], { ...(r[2] as object), count: Math.max(0, (r[2] as { count: number }).count - hidden) }] as unknown as RelayMessage)
+        : r
+    )
+  }
+
   /**
    * Broadcast events to matching subscriptions
    */
-  private broadcastEvents(broadcasts: readonly BroadcastMessage[]): void {
+  private async broadcastEvents(broadcasts: readonly BroadcastMessage[]): Promise<void> {
+    const viewers = new Map<string, string | undefined>()
     for (const broadcast of broadcasts) {
       const ws = this.getWebSocketByConnectionId(broadcast.connectionId)
       if (ws) {
+        if (!viewers.has(broadcast.connectionId)) {
+          viewers.set(broadcast.connectionId, await this.authPubkeyOf(broadcast.connectionId))
+        }
+        // Author-only kinds, and deletions of them, never reach another reader.
+        if (!this.nip29.isReadableBy(broadcast.event as NostrEvent, viewers.get(broadcast.connectionId))) continue
         const message: RelayMessage = [
           "EVENT",
           broadcast.subscriptionId,
