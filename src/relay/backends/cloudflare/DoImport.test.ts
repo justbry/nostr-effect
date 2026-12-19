@@ -591,10 +591,18 @@ describe("an open import serves only static NIP-11 and preflights", () => {
     expect((await nip05()).status).toBe(503)
   })
 
-  test("without the token bound a half-open import is not gated by this object", async () => {
+  test("an import left open stays shut when the token is unbound: re-binding it is how it is closed", async () => {
     const w = world({}, { RELAY_IMPORT_TOKEN: undefined })
     const made = w.relayOf(HOST)
     made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'open')")
+    expect((await made.relay.fetch(new Request(`https://${HOST}/.well-known/nostr.json?name=x`))).status).toBe(503)
+  })
+
+  test("a refused close or a backfill does not begin an import on a live tenant", async () => {
+    const w = world()
+    const made = w.relayOf(HOST)
+    expect((await post(w, "close", { events: 5, digest: "0".repeat(64), members: 0, bans: 0 })).status).toBe(409)
+    await ok(await post(w, "backfill-git", {}))
     expect((await made.relay.fetch(new Request(`https://${HOST}/.well-known/nostr.json?name=x`))).status).not.toBe(503)
   })
 

@@ -326,7 +326,9 @@ export const runBackupSlice = async (deps: BackupDeps): Promise<{ done: boolean;
     // Overtaken by a reset: nothing of this slice is kept; the next one starts a new run.
     if (error instanceof StaleRun) {
       // The slice may have written the manifest before it noticed: take it back (best effort).
-      await deps.bucket.delete(`${backupPrefix(deps.tenant, run?.date ?? today)}manifest.json`).catch(() => undefined)
+      await deps.bucket.delete(`${backupPrefix(deps.tenant, run?.date ?? today)}manifest.json`).catch((e: unknown) => {
+        console.error(`backup: removing the manifest of an overtaken run failed for ${deps.tenant}: ${(e as Error).message}`)
+      })
       return { done: false, date: run?.date ?? today }
     }
     throw error

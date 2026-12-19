@@ -466,12 +466,13 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * The import door was written to and not closed: the stored events are not yet a
-   * settled whole, so nothing is served. Needs the token bound and a phase row of `open`
-   * (a tenant the door never touched is served as usual).
+   * The import door loaded rows and was not closed: the stored events are not yet a
+   * settled whole, so nothing is served. Read from the phase row alone, so a tenant whose
+   * token was unbound mid-import stays shut (re-binding the token is how it is closed);
+   * a tenant the door never wrote to has no row and is served as usual.
    */
   private importActive(): boolean {
-    return this.importToken !== undefined && importInProgress(this.sql)
+    return importInProgress(this.sql)
   }
 
   /**

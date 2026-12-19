@@ -122,6 +122,8 @@ export interface ImportDoorDeps {
   readonly rebuild: () => Promise<void>
 }
 
+const LOADING_ROUTES: ReadonlySet<string> = new Set(["reset", "events", "members", "bans"])
+
 export const getPhase = (sql: SqlStorage): ImportPhase => {
   const row = sql.exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = ?", IMPORT_PHASE_KEY).toArray()[0]
   return row?.v === "closed" ? "closed" : "open"
@@ -368,6 +370,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     if (body instanceof Response) return body
     if (!isRecord(body) || body["confirm"] !== `reopen-${tenant}`) return fail(400, `reopen needs {"confirm":"reopen-${tenant}"}`)
     setPhase(sql, "open")
+    deps.onWipe()
     return json(status())
   }
 
@@ -394,7 +397,13 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       const handler = writes.get(route)
       if (handler === undefined) return fail(404, "not found")
       if (getPhase(sql) === "closed") return fail(409, "closed", { phase: "closed" })
-      if (!importInProgress(sql)) setPhase(sql, "open")
+      // The loading routes begin the import: from here on the object serves nothing until
+      // `close`, and a backup run in flight over the old rows is overtaken. `close` and
+      // `backfill-git` do not begin one: a refused close must not take a live tenant down.
+      if (LOADING_ROUTES.has(route) && !importInProgress(sql)) {
+        setPhase(sql, "open")
+        deps.onWipe()
+      }
       return handler(request)
     },
   }
