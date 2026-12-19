@@ -19,14 +19,16 @@ const makeSql = (): SqlStorage => {
 }
 
 const makeRelay = () => {
+  const sql = makeSql()
   const state = {
-    storage: { sql: makeSql() },
+    storage: { sql },
+    getTags: (ws: { tags: string[] }) => ws.tags,
     blockConcurrencyWhile: <T>(fn: () => Promise<T>) => fn(),
     getWebSockets: () => [] as WebSocket[],
     acceptWebSocket: () => undefined,
   }
-  const env = { DEV_PUBKEY_HEADER: "true", RELAY_PRIVATE_KEY: "11".repeat(32) }
-  return new NostrRelayDO(state as never, env as never)
+  const env = { DEV_PUBKEY_HEADER: "true", RELAY_PRIVATE_KEY: "11".repeat(32), RELAY_URLS: "ws://relay.test" }
+  return { relay: new NostrRelayDO(state as never, env as never), sql }
 }
 
 const ownerSk = new Uint8Array(32).fill(2)
@@ -52,9 +54,43 @@ const count = async (relay: NostrRelayDO, sk: Uint8Array, filter: object) => {
   return ((await res.json()) as { count: number }).count
 }
 
+// A WebSocket that answers the relay's NIP-42 challenge as `sk`, then sends COUNT.
+const countOverWebSocket = async (
+  { relay }: ReturnType<typeof makeRelay>,
+  sk: Uint8Array,
+  filter: object
+): Promise<number> => {
+  const connId = `conn_test_${getPublicKey(sk).slice(0, 8)}`
+  const sent: unknown[][] = []
+  const ws = { tags: [connId], send: (m: string) => sent.push(JSON.parse(m) as unknown[]) }
+  await relay.webSocketMessage(ws as never, JSON.stringify(["REQ", "probe", { kinds: [0], limit: 1 }]))
+  const challenge = sent.find((f) => f[0] === "AUTH")?.[1] as string
+  const authEvent = finalizeEvent(
+    { kind: 22242, created_at: now(), tags: [["relay", "ws://relay.test"], ["challenge", challenge]], content: "" },
+    sk
+  )
+  await relay.webSocketMessage(ws as never, JSON.stringify(["AUTH", authEvent]))
+  await relay.webSocketMessage(ws as never, JSON.stringify(["COUNT", "c1", filter]))
+  const frame = sent.find((f) => f[0] === "COUNT") as [string, string, { count: number }] | undefined
+  if (frame === undefined) throw new Error(`no COUNT frame: ${JSON.stringify(sent)}`)
+  return frame[2].count
+}
+
+describe("COUNT over WebSocket on a private channel", () => {
+  test("members see the real count, outsiders see zero", async () => {
+    const harness = makeRelay()
+    const ch = "private-ws-count-channel"
+    await post(harness.relay, ownerSk, 9007, [["h", ch], ["name", "secret"], ["visibility", "private"]])
+    await post(harness.relay, ownerSk, 9, [["h", ch]], "one")
+    const filter = { kinds: [9], "#h": [ch] }
+    expect(await countOverWebSocket(harness, ownerSk, filter)).toBe(1)
+    expect(await countOverWebSocket(harness, outsiderSk, filter)).toBe(0)
+  })
+})
+
 describe("POST /count on a private channel", () => {
   test("members see the real count, outsiders see zero", async () => {
-    const relay = makeRelay()
+    const { relay } = makeRelay()
     const ch = "private-count-channel"
     await post(relay, ownerSk, 9007, [["h", ch], ["name", "secret"], ["visibility", "private"]])
     await post(relay, ownerSk, 9, [["h", ch]], "one")
@@ -65,7 +101,7 @@ describe("POST /count on a private channel", () => {
   })
 
   test("an open channel counts for everyone", async () => {
-    const relay = makeRelay()
+    const { relay } = makeRelay()
     const ch = "open-count-channel"
     await post(relay, ownerSk, 9007, [["h", ch], ["name", "open"]])
     await post(relay, ownerSk, 9, [["h", ch]], "hello")
