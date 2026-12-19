@@ -5,6 +5,9 @@
 #
 # BUZZ_REPO must point at a Buzz checkout; the e2e step is not optional, so an
 # unset BUZZ_REPO fails instead of quietly skipping the layer it protects.
+# The relay runs with DEV_SEED=true and the e2e goes through
+# scripts/run-buzz-seeded.sh (a patched scratch copy of Buzz; BUZZ_REPO is not
+# modified), so no Postgres is needed.
 # Optional: PORT (default 8788), ALCHEMY_BIN, CARGO_TARGET_DIR.
 set -uo pipefail
 
@@ -41,7 +44,7 @@ echo "== cloudflare unit tests"
 ./node_modules/.bin/vp test --run src/relay/backends/cloudflare || exit 1
 
 echo "== alchemy dev (port $PORT), log: $LOG"
-DEV_PUBKEY_HEADER=true PORT="$PORT" \
+DEV_SEED=true DEV_PUBKEY_HEADER=true PORT="$PORT" \
   RELAY_URLS="ws://127.0.0.1:$PORT,ws://localhost:$PORT" \
   "$ALCHEMY_BIN" dev --no-input >"$LOG" 2>&1 &
 RELAY_PID=$!
@@ -55,22 +58,17 @@ curl -sf "http://127.0.0.1:$PORT/info" >/dev/null || { echo "cf-verify FAILED: r
 
 echo "== Buzz e2e, log: $E2E_LOG"
 (
-  cd "$BUZZ_REPO" || exit 1
-  RELAY_URL="ws://127.0.0.1:$PORT" perl -e 'alarm 280; exec @ARGV' \
-    cargo test -p buzz-test-client --test e2e_relay -- --ignored --test-threads=4
+  BUZZ_SCRATCH="$(mktemp -d -t verify-cf-buzz.XXXXXX)" perl -e 'alarm 560; exec @ARGV' \
+    bash scripts/run-buzz-seeded.sh "$BUZZ_REPO" "ws://127.0.0.1:$PORT"
 ) >"$E2E_LOG" 2>&1
 E2E_STATUS=$?
 grep -E "^test .*(FAILED|failed)|^test result" "$E2E_LOG"
 
-# Tests the DO relay cannot pass. Each connects straight to a Buzz Postgres to
-# seed owners and hosts (`connect to e2e Postgres: PoolTimedOut`), so the
-# relay is never reached. Keep this list exact: cf-verify fails on any other
-# failure, and fails when a listed test starts passing (remove it then).
-KNOWN_FAILURES=(
-  test_invite_mint_and_claim_admits_new_pubkey
-  test_invite_mint_requires_owner_or_admin
-  test_invite_code_minted_for_one_host_fails_on_another
-)
+# Tests the DO relay cannot pass. Seeding goes through the relay's dev-only
+# POST /dev/seed (scripts/buzz-cf-seed.patch), so none are expected. Keep this
+# list exact: cf-verify fails on any other failure, and fails when a listed
+# test starts passing (remove it then).
+KNOWN_FAILURES=()
 
 if ! grep -q "^test result" "$E2E_LOG"; then
   echo "cf-verify FAILED: e2e run did not finish (build error or timeout); see $E2E_LOG" >&2
@@ -78,7 +76,7 @@ if ! grep -q "^test result" "$E2E_LOG"; then
 fi
 
 FAILED="$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$E2E_LOG" | sort)"
-KNOWN="$(printf '%s\n' "${KNOWN_FAILURES[@]}" | sort)"
+KNOWN="$(printf '%s\n' ${KNOWN_FAILURES[@]+"${KNOWN_FAILURES[@]}"} | sed '/^$/d' | sort)"
 UNEXPECTED="$(comm -23 <(printf '%s\n' "$FAILED") <(printf '%s\n' "$KNOWN") | sed '/^$/d')"
 FIXED="$(comm -13 <(printf '%s\n' "$FAILED") <(printf '%s\n' "$KNOWN") | sed '/^$/d')"
 
@@ -94,6 +92,6 @@ if [ -n "$FIXED" ]; then
   STATUS=1
 fi
 if [ "$STATUS" -eq 0 ]; then
-  echo "cf-verify OK (e2e exit $E2E_STATUS; only the ${#KNOWN_FAILURES[@]} known Postgres-seeding failures)"
+  echo "cf-verify OK (e2e exit $E2E_STATUS; ${#KNOWN_FAILURES[@]} known failures)"
 fi
 exit $STATUS
