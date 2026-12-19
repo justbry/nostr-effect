@@ -13,7 +13,7 @@
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
-import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host } from "./DoNip29Host.js"
+import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -24,7 +24,7 @@ import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
 import { CryptoServiceLive } from "../../../services/CryptoService.js"
 import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
-import type { RelayMessage } from "../../../core/Schema.js"
+import type { NostrEvent, RelayMessage } from "../../../core/Schema.js"
 import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
 import type { RelayInfo } from "../../core/RelayInfo.js"
 
@@ -520,11 +520,13 @@ export class NostrRelayDO implements DurableObject {
       throw new HttpError(400, "body must be a signed event object")
     }
     const raw = JSON.stringify(["EVENT", body])
+    const touched = this.threadsTouchedBy(body)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
     const ok = result.responses.find((r) => r[0] === "OK") as
       | readonly ["OK", string, boolean, string]
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
+    if (ok[2]) this.nip29.emitThreadSummaries(touched)
     this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Rejections are still a 200 with accepted=false, as Buzz's relay does;
@@ -632,6 +634,7 @@ export class NostrRelayDO implements DurableObject {
         return
       }
 
+      const touched = this.threadsTouchedByFrame(raw)
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
@@ -655,6 +658,9 @@ export class NostrRelayDO implements DurableObject {
 
       // Broadcast to matching subscriptions
       this.broadcastEvents(result.broadcasts)
+      if (result.responses.some((r) => r[0] === "OK" && r[2] === true)) {
+        this.nip29.emitThreadSummaries(touched)
+      }
       await this.deliverNotifications()
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", `internal error: ${(error as Error).message}`]))
@@ -769,6 +775,28 @@ export class NostrRelayDO implements DurableObject {
       ] as unknown as RelayMessage
     }
     return undefined
+  }
+
+  /** Threads whose summary a raw `["EVENT", ...]` frame may change; read before it is handled. */
+  private threadsTouchedByFrame(raw: string): readonly ThreadRef[] {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      return Array.isArray(frame) && frame[0] === "EVENT" ? this.threadsTouchedBy(frame[1]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private threadsTouchedBy(event: unknown): readonly ThreadRef[] {
+    if (typeof event !== "object" || event === null) return []
+    const e = event as { kind?: unknown; pubkey?: unknown; tags?: unknown }
+    if (typeof e.kind !== "number" || typeof e.pubkey !== "string" || !Array.isArray(e.tags)) return []
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return []
+    try {
+      return this.nip29.threadRootsTouched(event as NostrEvent)
+    } catch {
+      return []
+    }
   }
 
   /** Push relay-signed membership notifications to matching live subscriptions. */
