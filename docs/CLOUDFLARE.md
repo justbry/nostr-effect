@@ -194,9 +194,8 @@ export interface Env {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Single global relay instance
-    const id = env.NOSTR_RELAY.idFromName("global")
-    const stub = env.NOSTR_RELAY.get(id)
-    return stub.fetch(request)
+    // stubFor (Namespace.ts) is the only place an id is made: it applies DO_JURISDICTION.
+    return stubFor(env, "global").fetch(request)
   }
 }
 ```
@@ -323,7 +322,7 @@ See [Cloudflare Durable Objects Pricing](https://developers.cloudflare.com/durab
 Route all traffic to one DO instance:
 
 ```typescript
-const id = env.NOSTR_RELAY.idFromName("global")
+const stub = stubFor(env, "global")
 ```
 
 Good for: Personal relays, low-medium traffic.
@@ -335,7 +334,7 @@ Route by pubkey prefix or event kind:
 ```typescript
 // Shard by first 2 chars of author pubkey
 const shard = request.headers.get("X-Nostr-Pubkey")?.slice(0, 2) ?? "default"
-const id = env.NOSTR_RELAY.idFromName(`relay-${shard}`)
+const stub = stubFor(env, `relay-${shard}`)
 ```
 
 Trade-off: Cross-shard subscriptions require coordination.
@@ -346,7 +345,7 @@ Route by region for latency optimization:
 
 ```typescript
 const colo = request.cf?.colo ?? "default"
-const id = env.NOSTR_RELAY.idFromName(`relay-${colo}`)
+const stub = stubFor(env, `relay-${colo}`)
 ```
 
 Trade-off: Events stored in one region may not be visible from another without replication.
@@ -469,3 +468,43 @@ its own unban); 9040/9041 are stored (author-only) instead of executed and dropp
 the ban is simply over, as in Buzz, but the live sockets are still closed; the NIP-98 event's own `auth` tag is also
 accepted on HTTP, not only the header; moderator authority is only the owner and `relay_members` admins, with the
 roster managed through 9030/9031 only while the allowlist is on.
+
+
+## Jurisdiction, import door, backup and git forwarding
+
+**`DO_JURISDICTION`** (`us`, `none`, or unset). A Durable Object's jurisdiction is part of its id and cannot
+change, so it must be set before the first byte of a tenant is written. `Namespace.ts` (`tenantNamespace`,
+`stubFor`) is the only place that makes an id; any other value throws. `Namespace.test.ts` fails the build if
+anything else calls `idFromName`. Switching a deployed Worker that already has tenant data from unset to `us`
+names new, empty objects and orphans the old ones.
+
+**Import door** (`/__import/*`, `DoImport.ts` in the Worker, `DoImportDoor.ts` in the object). Answers only while
+`RELAY_IMPORT_TOKEN` (at least 32 characters) is bound; otherwise 404. Bearer in constant time, tenant from
+`?tenant=` (must be in `ALLOWED_HOSTS`). The Worker forwards the bearer with the internal marker (`import`), and
+the object checks both against its own `RELAY_IMPORT_TOKEN`: a request that carries only the marker is a 404 there.
+While the token is bound and the phase is `open`, the object serves **nothing** but static NIP-11 and CORS
+preflights (every other route and every WebSocket message answers 503 / closes with 1013): the loaded rows are not
+yet a settled whole, and the in-memory NIP-29 state does not know them. `reset` and `close` rebuild group state from
+the stored events and drop the Effect runtime, connections and subscriptions, so after `close` private channels
+are enforced from the imported rows. Bind the token for the migration, and unbind it after cutover. `canRead` now
+denies a message of a group the engine does not know to everyone but the relay's own key (the engine refuses such
+events on the protocol, so they can only come from the door). Routes: `GET status`; `POST reset | events | members | bans |
+backfill-git | close | reopen`. The phase (`open` or `closed`) is in `tenant_meta.import_phase`; every write but
+`reopen` answers 409 once closed, and `reopen` works only when `RELAY_IMPORT_REOPEN` is the tenant. Rows are
+loaded as they are (id and signature checked, no policy, no replacement, `d_tag` filled). The digest in `status` is
+the sha256 of the sorted event ids joined by `\n`, as buzz-school's `relay-move/manifest.ts`.
+
+**Backup** (`DoBackup.ts`). With an R2 `BACKUP` binding each tenant object sets a daily alarm at 08:00 UTC and
+writes `relay-do/<tenant>/<YYYY-MM-DD>/events-NNNN.ndjson.gz`, `members.json`, `bans.json` and, last,
+`manifest.json` (buzz-school manifest v1, including `channelState` and `duplicateReplaceables`; `channelState.attributes`
+is a digest of the DO's projection tags and is not comparable with the one buzz-school computes from Postgres).
+Chunk files are gzip; in the manifest a chunk's `bytes` and `sha256` are of the **uncompressed** ndjson. Restore is the
+import door: `gunzip` each chunk and post the ndjson to `events`, then `members`, `bans`, `backfill-git`, and `close`
+with the manifest's numbers. A reset during a slice is detected with a run generation number checked after every
+R2 write; a run deletes the date's earlier `manifest.json` before it starts. The status field `gitBindings` is the row
+count of `git_repo_names`, which buzz-school compares with the manifest's `notExported.git_repo_names`; `gitRepos`
+(rows of `git_repos`) is additive.
+
+**Git forwarding.** `/git/*` of a tenant host goes to the optional `GIT` service binding with its URL and Host
+kept; the internal and unmapped markers are stripped. Only for hosts named in `ALLOWED_HOSTS` (unset: not
+forwarded). Unbound: 503 `git unavailable`.

@@ -45,3 +45,7 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 relay.db
 relay.db-shm
 relay.db-wal
+
+# Bun is retired: a stray lockfile must not come back.
+bun.lock
+bun.lockb
