@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { describe, expect, test } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { makeRelay, makeWorld, type MadeRelay, type TestWorld } from "../../../testing/do-relay.js"
-import { INTERNAL_HEADER } from "./RelayAuthority.js"
+import { ADMISSION_PATH, INTERNAL_HEADER, REPO_ACCESS_PATH } from "./RelayAuthority.js"
 import { MAX_IMPORT_BODY_BYTES, MIN_IMPORT_TOKEN_LENGTH, tokensEqual } from "./DoImport.js"
 import { stubFor } from "./Namespace.js"
 import worker from "./worker.js"
@@ -580,10 +580,33 @@ describe("an open import serves only static NIP-11 and preflights", () => {
     expect((await get("/", { method: "OPTIONS" })).status).toBe(204)
   })
 
-  test("a tenant whose import was never opened by a token is served: the gate needs the token bound", async () => {
+  test("a tenant the door never wrote to is served even with the token bound; the first write opens the gate", async () => {
+    const w = world()
+    const made = w.relayOf(HOST)
+    const nip05 = () => made.relay.fetch(new Request(`https://${HOST}/.well-known/nostr.json?name=x`))
+    expect((await nip05()).status).not.toBe(503)
+    await status(w) // a read does not begin an import
+    expect((await nip05()).status).not.toBe(503)
+    await ok(await post(w, "events", ndjson(fixtureEvents())))
+    expect((await nip05()).status).toBe(503)
+  })
+
+  test("without the token bound a half-open import is not gated by this object", async () => {
     const w = world({}, { RELAY_IMPORT_TOKEN: undefined })
     const made = w.relayOf(HOST)
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'open')")
     expect((await made.relay.fetch(new Request(`https://${HOST}/.well-known/nostr.json?name=x`))).status).not.toBe(503)
+  })
+
+  test("the Worker's admission and repo-access questions are refused while the import is open", async () => {
+    const w = world()
+    await ok(await post(w, "events", ndjson(fixtureEvents())))
+    for (const path of [ADMISSION_PATH, REPO_ACCESS_PATH]) {
+      const res = await stubFor(w.env, HOST).fetch(
+        new Request(`https://${HOST}${path}`, { method: "POST", headers: { [INTERNAL_HEADER]: "admission" }, body: "{}" })
+      )
+      expect(res.status).toBe(503)
+    }
   })
 })
 

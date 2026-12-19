@@ -324,7 +324,11 @@ export const runBackupSlice = async (deps: BackupDeps): Promise<{ done: boolean;
     return { done: false, date: run.date }
   } catch (error) {
     // Overtaken by a reset: nothing of this slice is kept; the next one starts a new run.
-    if (error instanceof StaleRun) return { done: false, date: run?.date ?? today }
+    if (error instanceof StaleRun) {
+      // The slice may have written the manifest before it noticed: take it back (best effort).
+      await deps.bucket.delete(`${backupPrefix(deps.tenant, run?.date ?? today)}manifest.json`).catch(() => undefined)
+      return { done: false, date: run?.date ?? today }
+    }
     throw error
   }
 }

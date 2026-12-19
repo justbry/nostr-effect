@@ -127,6 +127,14 @@ export const getPhase = (sql: SqlStorage): ImportPhase => {
   return row?.v === "closed" ? "closed" : "open"
 }
 
+/**
+ * An import was begun here and not closed: the phase row says `open`. A tenant the door
+ * never wrote to has no row, so a Worker-wide token does not gate the tenants it is not
+ * importing. The first write through the door adds the row.
+ */
+export const importInProgress = (sql: SqlStorage): boolean =>
+  sql.exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = ?", IMPORT_PHASE_KEY).toArray()[0]?.v === "open"
+
 const setPhase = (sql: SqlStorage, phase: ImportPhase): void => {
   sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES (?, ?)", IMPORT_PHASE_KEY, phase)
 }
@@ -386,6 +394,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       const handler = writes.get(route)
       if (handler === undefined) return fail(404, "not found")
       if (getPhase(sql) === "closed") return fail(409, "closed", { phase: "closed" })
+      if (!importInProgress(sql)) setPhase(sql, "open")
       return handler(request)
     },
   }

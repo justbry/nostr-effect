@@ -314,6 +314,35 @@ describe("a run, in slices", () => {
     expect(chunk.split("\n").filter(Boolean).map((l) => (JSON.parse(l) as { id: string }).id).sort()).toEqual([...fresh].sort())
   })
 
+  test("a slice overtaken while it writes the manifest takes the manifest back", async () => {
+    const bucket = makeBucket()
+    const made = backed(bucket)
+    await touch(made)
+    insertFake(made, 0, 4)
+    bucket.hooks.afterPut = (key) => {
+      if (!key.endsWith("manifest.json")) return
+      made.sql.exec("DELETE FROM events")
+      clearBackupRun(made.sql)
+    }
+    await made.relay.alarm()
+    expect(bucket.objects.has(`${PREFIX}manifest.json`)).toBe(false)
+  })
+
+  test("no slice runs while the import is open: the alarm is set for later and nothing is written", async () => {
+    const bucket = makeBucket()
+    const w = makeWorld({ ALLOWED_HOSTS: HOST, RELAY_IMPORT_TOKEN: TOKEN }, { BACKUP: bucket, RELAY_OWNER_PUBKEY: pk(relayOwner) })
+    const made = w.relayOf(HOST)
+    await touch(made)
+    insertFake(made, 0, 4)
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'open')")
+    await made.relay.alarm()
+    expect(bucket.order).toEqual([])
+    expect(made.alarm()).toBe(NOON.getTime() + RETRY_DELAY_MS)
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'closed')")
+    await made.relay.alarm()
+    expect(bucket.objects.has(`${PREFIX}manifest.json`)).toBe(true)
+  })
+
   test("a run starts by deleting the date's earlier manifest, so a manifest never sits beside another run's chunks", async () => {
     const bucket = makeBucket()
     const made = backed(bucket)
@@ -410,8 +439,10 @@ describe("backup, then reset, then import through the door: an equal status", ()
     expect(before["channelMembers"] as number).toBeGreaterThanOrEqual(3)
     const eventRowsBefore = made.sql.exec<{ id: string; d_tag: string | null }>("SELECT id, d_tag FROM events ORDER BY id").toArray()
 
-    // backup
+    // backup (the source tenant is live: an import that was begun on it would hold the backup back)
+    serving(made)
     await made.relay.alarm()
+    importing(made)
     const manifest = manifestOf(bucket)
     expect(manifest).toMatchObject({ events: before["events"], digest: before["digest"], members: { count: 1 }, bans: { count: 1 } })
     // buzz-school manifest v1: every field push.ts reads is present, and the channel numbers equal status

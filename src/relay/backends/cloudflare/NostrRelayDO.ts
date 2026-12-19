@@ -70,7 +70,7 @@ import {
   type GitRepos,
 } from "./DoGitRepos.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
-import { createImportDoor, getPhase, importAuthorized, MIN_IMPORT_TOKEN_LENGTH, type ImportDoor } from "./DoImportDoor.js"
+import { createImportDoor, importAuthorized, importInProgress, MIN_IMPORT_TOKEN_LENGTH, type ImportDoor } from "./DoImportDoor.js"
 import { RETRY_DELAY_MS, SLICE_DELAY_MS, clearBackupRun, nextBackupTime, runBackupSlice, type BackupBucket } from "./DoBackup.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -431,6 +431,12 @@ export class NostrRelayDO implements DurableObject {
    * this after it wrote rows around the engine, on reset and on close.
    */
   private async rebuildGroupState(): Promise<void> {
+    // Build first: anything that asks for the runtime while the old one is disposed
+    // gets one made from the new layers.
+    const pipeline = this.buildPipeline()
+    this.nip29 = pipeline.nip29
+    this.nipRegistryLayer = pipeline.nipRegistryLayer
+    this.layers = pipeline.layers
     const old = this.runtime
     this.runtime = null
     this.relayInfo = null
@@ -450,15 +456,22 @@ export class NostrRelayDO implements DurableObject {
         console.error(`import: disposing the previous runtime failed: ${(error as Error).message}`)
       }
     }
-    const pipeline = this.buildPipeline()
-    this.nip29 = pipeline.nip29
-    this.nipRegistryLayer = pipeline.nipRegistryLayer
-    this.layers = pipeline.layers
   }
 
-  /** The import door is open: the stored events are not yet a settled whole, so nothing is served. */
+  private importInProgressResponse(): Response {
+    return new Response(JSON.stringify({ error: "import in progress" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Retry-After": "60", ...this.corsHeaders() },
+    })
+  }
+
+  /**
+   * The import door was written to and not closed: the stored events are not yet a
+   * settled whole, so nothing is served. Needs the token bound and a phase row of `open`
+   * (a tenant the door never touched is served as usual).
+   */
   private importActive(): boolean {
-    return this.importToken !== undefined && getPhase(this.sql) === "open"
+    return this.importToken !== undefined && importInProgress(this.sql)
   }
 
   /**
@@ -772,6 +785,11 @@ export class NostrRelayDO implements DurableObject {
   async alarm(): Promise<void> {
     if (this.backupBucket === undefined || this.tenant === undefined) return
     let next = nextBackupTime(Date.now())
+    // A half-loaded tenant is not backed up: a finished run would hold today's date.
+    if (this.importActive()) {
+      await this.state.storage.setAlarm(Date.now() + RETRY_DELAY_MS)
+      return
+    }
     try {
       const { done } = await runBackupSlice({
         sql: this.sql,
@@ -1052,9 +1070,13 @@ export class NostrRelayDO implements DurableObject {
       (url.pathname === ADMISSION_PATH || url.pathname === REPO_ACCESS_PATH) &&
       request.headers.has(INTERNAL_HEADER)
     ) {
+      // Admission reads relay_members, bans and group state: half-loaded while an import is open.
+      if (this.importActive()) return this.importInProgressResponse()
       return this.handleAdmissionCall(request, url.pathname === REPO_ACCESS_PATH)
     }
     if (request.method === "POST" && GIT_CALL_PATHS.has(url.pathname) && request.headers.has(INTERNAL_HEADER)) {
+      // A git call can sign a kind 30618 event, which would change the digest the import closes on.
+      if (this.importActive()) return this.importInProgressResponse()
       return this.handleGitCall(request, url.pathname)
     }
     // The import door. The Worker's door checks the token and sets the marker, and
@@ -1083,10 +1105,7 @@ export class NostrRelayDO implements DurableObject {
     // state is not rebuilt until the door's close, so nothing but static NIP-11
     // and CORS preflights is served (reads, subscriptions and writes alike).
     if (!staticInfo && request.method !== "OPTIONS" && this.importActive()) {
-      return new Response(JSON.stringify({ error: "import in progress" }), {
-        status: 503,
-        headers: { "Content-Type": "application/json", "Retry-After": "60", ...this.corsHeaders() },
-      })
+      return this.importInProgressResponse()
     }
     if (!staticInfo && request.method !== "OPTIONS" && !this.bindTenant(request)) {
       return new Response("not found", { status: 404 })
@@ -1580,6 +1599,7 @@ export class NostrRelayDO implements DurableObject {
 
     if (this.importActive()) {
       ws.close(1013, "import in progress")
+      this.forgetConnection(connectionId)
       return
     }
 
