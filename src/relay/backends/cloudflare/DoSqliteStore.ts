@@ -91,7 +91,7 @@ const rowToEvent = (row: EventRow): NostrEvent =>
 // Store Implementation
 // =============================================================================
 
-const makeDoSqliteStore = (sql: SqlStorage): EventStore => ({
+export const makeDoSqliteStore = (sql: SqlStorage): EventStore => ({
   _tag: "EventStore",
 
   storeEvent: (event) =>
@@ -134,7 +134,7 @@ const makeDoSqliteStore = (sql: SqlStorage): EventStore => ({
             event.pubkey,
             event.kind
           )
-          .one()
+          .toArray()[0] ?? null
 
         if (existing) {
           // Same event ID = duplicate
@@ -203,7 +203,7 @@ const makeDoSqliteStore = (sql: SqlStorage): EventStore => ({
             event.kind,
             dTagValue
           )
-          .one()
+          .toArray()[0] ?? null
 
         if (existing) {
           // Same event ID = duplicate
@@ -300,7 +300,7 @@ const makeDoSqliteStore = (sql: SqlStorage): EventStore => ({
       try: () => {
         const result = sql
           .exec<{ found: number }>("SELECT 1 as found FROM events WHERE id = ?", id)
-          .one()
+          .toArray()[0] ?? null
         return result !== null
       },
       catch: (error) =>

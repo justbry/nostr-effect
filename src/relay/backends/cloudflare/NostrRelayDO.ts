@@ -12,7 +12,8 @@
 /// <reference types="@cloudflare/workers-types" />
 
 import { Effect, Layer, ManagedRuntime } from "effect"
-import { DoSqliteStoreLive, initDoSchema, type SqlStorage } from "./DoSqliteStore.js"
+import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
+import { createDoNip29Host } from "./DoNip29Host.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -39,6 +40,8 @@ export interface Env {
   RELAY_PUBKEY?: string
   RELAY_CONTACT?: string
   /** Comma-separated relay URLs a NIP-42 AUTH event's `relay` tag may name. */
+  /** 64-char hex signing key for relay-signed NIP-29 state. Default: generated and kept in the DO. */
+  RELAY_PRIVATE_KEY?: string
   RELAY_URLS?: string
   /** "false" lets unauthenticated clients write to NIP-29 groups. Default: required. */
   AUTH_REQUIRED?: string
@@ -101,17 +104,23 @@ export class NostrRelayDO implements DurableObject {
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
 
+    // Durable NIP-29 groups, signed by the relay's own key
+    const nip29 = createDoNip29Host(this.sql, makeDoSqliteStore(this.sql), env.RELAY_PRIVATE_KEY)
+
     // Create custom NIP-11 module with environment config
     const nip11Config: { name: string; description: string; pubkey?: string; contact?: string } = {
       name: env.RELAY_NAME ?? "nostr-effect relay (Cloudflare)",
       description: env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
     }
-    if (env.RELAY_PUBKEY) nip11Config.pubkey = env.RELAY_PUBKEY
+    nip11Config.pubkey = env.RELAY_PUBKEY ?? nip29.relayPubkey
     if (env.RELAY_CONTACT) nip11Config.contact = env.RELAY_CONTACT
     const customNip11 = createNip11Module(nip11Config)
 
     // Build modules list - replace default Nip11 with custom one
-    const modules = DefaultModules.filter((m) => m.id !== "nip-11").concat([customNip11])
+    const modules = DefaultModules.filter((m) => m.id !== "nip-11" && m.id !== "nip-29").concat([
+      customNip11,
+      nip29.module,
+    ])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)

@@ -1,0 +1,486 @@
+/**
+ * Durable NIP-29 host for the Cloudflare Durable Object relay.
+ *
+ * Groups are created by clients (kind 9007), unlike the seeded Node host. The
+ * host keeps a GroupPolicyEngine in memory, rebuilds it from the stored
+ * moderation history when the Durable Object starts, and writes relay-signed
+ * group projections (39000-39003, 39005) after each state change.
+ *
+ * The relay signing key comes from `RELAY_PRIVATE_KEY`, or is generated once
+ * and kept in the Durable Object's own SQLite storage.
+ */
+/// <reference types="@cloudflare/workers-types" />
+
+import { Effect } from "effect"
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils"
+import type { NostrEvent } from "../../../core/Schema.js"
+import { StorageError } from "../../../core/Errors.js"
+import {
+  finalizeEvent,
+  getPublicKey,
+  verifyEvent,
+  type Event as PureEvent,
+} from "../../../wrappers/pure.js"
+import type { EventStore } from "../../storage/EventStore.js"
+import type { NipModule, PreStoreHook } from "../../core/nip/NipModule.js"
+import { Accept, Reject, type Policy } from "../../core/policy/Policy.js"
+import { createNip29GroupPolicyModule, type GroupPolicyEngine } from "../../core/nip/modules/Nip29Module.js"
+import {
+  GROUP_ADMINS_KIND,
+  GROUP_CREATE_GROUP_KIND,
+  GROUP_EDIT_METADATA_KIND,
+  GROUP_JOIN_REQUEST_KIND,
+  GROUP_LEAVE_REQUEST_KIND,
+  GROUP_MEMBERS_KIND,
+  GROUP_METADATA_KIND,
+  GROUP_PINNED_EVENTS_KIND,
+  GROUP_PUT_USER_KIND,
+  GROUP_REMOVE_USER_KIND,
+  GROUP_ROLES_KIND,
+  GROUP_UPDATE_PIN_LIST_KIND,
+  getHTag,
+  getPTags,
+  type EventTemplate,
+} from "../../../core/Nip29GroupPolicy.js"
+import type { SqlStorage } from "./DoSqliteStore.js"
+
+const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
+
+/** Buzz agent profile; its JSON content may carry `channel_add_policy`. */
+const AGENT_PROFILE_KIND = 10100
+
+/** NIP-42 AUTH is a protocol message, never a stored event. */
+const AUTH_KIND = 22242
+
+/** Kinds only the relay's own key may publish (membership and notification state). */
+const RELAY_SIGNED_ONLY_KINDS = new Set<number>([8000, 8001, 8002, 8003, 13534, 13535, 44100, 44101])
+
+/** Chat kinds that must name a group with an `h` tag. */
+const H_TAG_REQUIRED_KINDS = new Set<number>([9, 40002, 40003])
+
+const PROJECTION_KINDS = [
+  GROUP_METADATA_KIND,
+  GROUP_ADMINS_KIND,
+  GROUP_MEMBERS_KIND,
+  GROUP_ROLES_KIND,
+  GROUP_PINNED_EVENTS_KIND,
+] as const
+
+/** Moderation kinds that change group state and are replayed on startup. */
+const REPLAY_KINDS = [
+  GROUP_CREATE_GROUP_KIND,
+  GROUP_PUT_USER_KIND,
+  GROUP_REMOVE_USER_KIND,
+  GROUP_EDIT_METADATA_KIND,
+  GROUP_UPDATE_PIN_LIST_KIND,
+  GROUP_JOIN_REQUEST_KIND,
+  GROUP_LEAVE_REQUEST_KIND,
+] as const
+const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
+
+export interface DoNip29Host {
+  readonly relayPubkey: string
+  /** NIP-29 module that replaces the default advertisement-only module. */
+  readonly module: NipModule
+}
+
+const loadOrCreateRelayKey = (sql: SqlStorage, configured: string | undefined): Uint8Array => {
+  if (configured !== undefined) {
+    if (!HEX_PRIVATE_KEY.test(configured)) {
+      throw new Error("relay: RELAY_PRIVATE_KEY must be 64 lowercase hexadecimal characters")
+    }
+    return hexToBytes(configured)
+  }
+  sql.exec("CREATE TABLE IF NOT EXISTS relay_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+  const rows = sql
+    .exec<{ value: string }>("SELECT value FROM relay_meta WHERE key = 'relay_private_key'")
+    .toArray()
+  const stored = rows[0]?.value
+  if (stored !== undefined && HEX_PRIVATE_KEY.test(stored)) return hexToBytes(stored)
+  const generated = crypto.getRandomValues(new Uint8Array(32))
+  sql.exec(
+    "INSERT OR REPLACE INTO relay_meta (key, value) VALUES ('relay_private_key', ?)",
+    bytesToHex(generated)
+  )
+  return generated
+}
+
+const templateForKind = (
+  projections: {
+    readonly metadata: EventTemplate
+    readonly admins: EventTemplate
+    readonly members: EventTemplate
+    readonly roles: EventTemplate
+    readonly pinned: EventTemplate
+  },
+  kind: (typeof PROJECTION_KINDS)[number]
+): EventTemplate => {
+  switch (kind) {
+    case GROUP_METADATA_KIND:
+      return projections.metadata
+    case GROUP_ADMINS_KIND:
+      return projections.admins
+    case GROUP_MEMBERS_KIND:
+      return projections.members
+    case GROUP_ROLES_KIND:
+      return projections.roles
+    case GROUP_PINNED_EVENTS_KIND:
+      return projections.pinned
+  }
+}
+
+const sameProjection = (
+  event: NostrEvent | undefined,
+  template: EventTemplate,
+  relayPubkey: string
+): boolean =>
+  event !== undefined &&
+  event.pubkey === relayPubkey &&
+  event.kind === template.kind &&
+  event.content === template.content &&
+  JSON.stringify(event.tags) === JSON.stringify(template.tags) &&
+  verifyEvent(event as unknown as PureEvent)
+
+
+// =============================================================================
+// Buzz group rules
+// =============================================================================
+//
+// Buzz's role model differs from the generic engine: `kind:9000` carries a
+// separate `["role", <role>]` tag, any member of an open channel may add
+// members, only owners and admins may grant elevated roles, and the last owner
+// may neither leave nor be demoted. These rules run in place of the engine's
+// permission check for kinds 9000, 9001 and 9022.
+
+type Role = "owner" | "admin" | "member" | "guest" | "bot"
+const RANK: Record<string, number> = { owner: 3, admin: 2, bot: 1, member: 1, guest: 0 }
+const BUZZ_KINDS = new Set<number>([
+  GROUP_PUT_USER_KIND,
+  GROUP_REMOVE_USER_KIND,
+  GROUP_LEAVE_REQUEST_KIND,
+])
+
+const isElevated = (role: string | undefined): boolean => (RANK[role ?? ""] ?? 0) >= 2
+
+const memberRole = (roles: readonly string[] | undefined): Role | undefined => {
+  if (roles === undefined) return undefined
+  if (roles.includes("owner")) return "owner"
+  if (roles.includes("admin")) return "admin"
+  // The engine adds "member" to every record, so check the narrower roles first.
+  if (roles.includes("guest")) return "guest"
+  if (roles.includes("bot")) return "bot"
+  return "member"
+}
+
+const rolesFor = (role: Role): readonly string[] =>
+  role === "owner"
+    ? ["owner", "admin", "member"]
+    : role === "admin"
+      ? ["admin", "member"]
+      : role === "guest" || role === "bot"
+        ? [role, "member"]
+        : ["member"]
+
+const requestedRole = (event: { readonly tags: readonly (readonly string[])[] }): Role | undefined => {
+  const value = event.tags.find((t) => t[0] === "role" && t[1])?.[1]
+  return value === "owner" || value === "admin" || value === "member" || value === "guest" || value === "bot"
+    ? value
+    : undefined
+}
+
+type Reject = { readonly reject: string }
+
+const buzzRules = (
+  engine: GroupPolicyEngine,
+  event: NostrEvent,
+  channelAddPolicy: (pubkey: string) => string | undefined
+): Reject | undefined => {
+  const groupId = getHTag(event)
+  if (groupId === undefined) return { reject: "invalid: moderation event requires h tag" }
+  const group = engine.getGroup(groupId)
+  if (!group || group.deleted) return { reject: "invalid: channel not found" }
+  const actor = event.pubkey
+  const actorRole = memberRole(group.members.get(actor)?.roles)
+  const owners = [...group.members.values()].filter((m) => m.roles.includes("owner"))
+  const lastOwner = (pubkey: string): boolean =>
+    owners.length === 1 && owners[0]?.pubkey === pubkey
+
+  const selfDeparture = (): Reject | undefined => {
+    if (actorRole === undefined) return { reject: "invalid: actor is not an active member" }
+    if (actorRole === "owner" && lastOwner(actor)) return { reject: "invalid: cannot remove the last owner" }
+    return undefined
+  }
+
+  if (event.kind === GROUP_LEAVE_REQUEST_KIND) return selfDeparture()
+
+  const targets = getPTags(event)
+  if (targets.length === 0) return { reject: "invalid: kind requires a p tag" }
+
+  if (event.kind === GROUP_REMOVE_USER_KIND) {
+    for (const target of targets) {
+      if (target === actor) {
+        const denied = selfDeparture()
+        if (denied) return denied
+        continue
+      }
+      const targetRole = memberRole(group.members.get(target)?.roles)
+      if (!isElevated(actorRole)) return { reject: "restricted: not authorized to remove members" }
+      if (targetRole === "owner") {
+        if (actorRole !== "owner") return { reject: "restricted: only an owner can remove an owner" }
+        if (lastOwner(target)) return { reject: "invalid: cannot remove the last owner" }
+      }
+    }
+    return undefined
+  }
+
+  // kind:9000 put-user
+  const asked = requestedRole(event)
+  for (const target of targets) {
+    // A target's own `channel_add_policy` (kind:10100) limits who may add it.
+    // Self-adds always pass. Owner attestation is not modelled here, so
+    // "owner_only" blocks every third party.
+    if (target !== actor) {
+      const policy = channelAddPolicy(target)
+      if (policy === "nobody" || policy === "owner_only") {
+        return { reject: `policy:${policy}: target does not accept being added by others` }
+      }
+    }
+    const current = memberRole(group.members.get(target)?.roles)
+    const next: Role = asked ?? current ?? "member"
+    const changesElevated = isElevated(next) || (isElevated(current) && next !== current)
+    if (changesElevated) {
+      if (target === actor && actorRole === next) continue // idempotent self re-add
+      if (!isElevated(actorRole)) {
+        return { reject: "restricted: not authorized; elevated roles require owner or admin" }
+      }
+      if ((next === "owner" || current === "owner") && actorRole !== "owner") {
+        return { reject: "restricted: not authorized; only an owner can change an owner" }
+      }
+      if (current === "owner" && next !== "owner" && lastOwner(target)) {
+        return { reject: "invalid: cannot remove the last owner" }
+      }
+      continue
+    }
+    if (target === actor) {
+      if (group.isPrivate && actorRole === undefined) {
+        return { reject: "restricted: not a channel member; private channel requires an invite" }
+      }
+      continue
+    }
+    if (group.isPrivate && actorRole === undefined) {
+      return { reject: "restricted: not authorized; not a channel member" }
+    }
+  }
+  return undefined
+}
+
+/** Apply a stored Buzz-shaped group event to the engine. Returns an error message on failure. */
+const applyBuzzEvent = (engine: GroupPolicyEngine, event: NostrEvent): string | undefined => {
+  const groupId = getHTag(event)
+  if (groupId === undefined) return "missing h tag"
+
+  if (event.kind === GROUP_CREATE_GROUP_KIND) {
+    const tag = (name: string): string | undefined => event.tags.find((t) => t[0] === name)?.[1]
+    const isPrivate = tag("visibility") === "private" || event.tags.some((t) => t[0] === "private")
+    const name = tag("name")
+    const about = tag("about")
+    const decision = engine.createGroup({
+      id: groupId,
+      creatorPubkey: event.pubkey,
+      isPrivate,
+      isRestricted: isPrivate,
+      ...(name !== undefined ? { name } : {}),
+      ...(about !== undefined ? { about } : {}),
+    })
+    return decision.admit ? undefined : decision.reason
+  }
+
+  if (event.kind === GROUP_PUT_USER_KIND) {
+    const group = engine.getGroup(groupId)
+    const asked = requestedRole(event)
+    for (const target of getPTags(event)) {
+      const current = memberRole(group?.members.get(target)?.roles)
+      const decision = engine.putUser({
+        groupId,
+        pubkey: target,
+        roles: rolesFor(asked ?? current ?? "member"),
+      })
+      if (!decision.admit) return decision.reason
+    }
+    return undefined
+  }
+
+  if (event.kind === GROUP_REMOVE_USER_KIND) {
+    for (const target of getPTags(event)) engine.removeUser({ groupId, pubkey: target })
+    return undefined
+  }
+
+  if (event.kind === GROUP_LEAVE_REQUEST_KIND) {
+    engine.removeUser({ groupId, pubkey: event.pubkey })
+    return undefined
+  }
+
+  const applied = engine.applyEvent(event)
+  return applied.applied ? undefined : applied.reason ?? "unknown"
+}
+
+/**
+ * Buzz shapes kind:39002 member tags as `["p", pubkey, relay_url, role]`; the
+ * engine's own template has no role.
+ */
+const withBuzzMemberTags = (
+  engine: GroupPolicyEngine,
+  groupId: string,
+  template: EventTemplate
+): EventTemplate => {
+  const group = engine.getGroup(groupId)
+  if (!group) return template
+  const tags: string[][] = [["d", groupId]]
+  for (const member of group.members.values()) {
+    tags.push(["p", member.pubkey, "", memberRole(member.roles) ?? "member"])
+  }
+  return { ...template, tags }
+}
+
+/**
+ * Build the host. Synchronous: the Durable Object SQLite store is synchronous,
+ * so replay finishes before the constructor returns.
+ */
+export const createDoNip29Host = (
+  sql: SqlStorage,
+  eventStore: EventStore,
+  configuredKey?: string
+): DoNip29Host => {
+  const secretKey = loadOrCreateRelayKey(sql, configuredKey)
+  const relayPubkey = getPublicKey(secretKey)
+  const bundle = createNip29GroupPolicyModule({
+    relayPubkey,
+    defaultClosed: false,
+    defaultRestricted: false,
+  })
+
+  const run = <A, E>(effect: Effect.Effect<A, E>): A => Effect.runSync(effect)
+
+  const channelAddPolicy = (pubkey: string): string | undefined => {
+    const [profile] = run(
+      eventStore.queryEvents([{ authors: [pubkey], kinds: [AGENT_PROFILE_KIND], limit: 1 } as never])
+    )
+    if (!profile) return undefined
+    try {
+      const parsed: unknown = JSON.parse(profile.content)
+      const value = (parsed as { channel_add_policy?: unknown }).channel_add_policy
+      return typeof value === "string" ? value : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const persistGroupProjections = (groupId: string): void => {
+    const existing = run(
+      eventStore.queryEvents([
+        { authors: [relayPubkey], kinds: [...PROJECTION_KINDS], "#d": [groupId] } as never,
+      ])
+    )
+    const existingByKind = new Map<number, NostrEvent>(existing.map((e) => [e.kind, e]))
+    const newest = existing.reduce((latest, e) => Math.max(latest, e.created_at), 0)
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), newest + 1)
+    const projections = bundle.controller.buildRelaySignedProjections(groupId, createdAt)
+    if (!projections.ok) {
+      throw new Error(`relay: cannot build NIP-29 projections for ${groupId}: ${projections.reason}`)
+    }
+    for (const kind of PROJECTION_KINDS) {
+      const base = templateForKind(projections, kind)
+      const template =
+        kind === GROUP_MEMBERS_KIND ? withBuzzMemberTags(bundle.engine, groupId, base) : base
+      if (sameProjection(existingByKind.get(kind), template, relayPubkey)) continue
+      const event = finalizeEvent(
+        { ...template, tags: template.tags.map((t) => [...t]) },
+        secretKey
+      ) as unknown as NostrEvent
+      const result = run(eventStore.storeParameterizedReplaceableEvent(event, groupId))
+      if (!result.stored && result.reason !== "duplicate") {
+        throw new Error(
+          `relay: could not store NIP-29 projection ${kind}:${groupId} (${result.reason ?? "unknown"})`
+        )
+      }
+    }
+  }
+
+  // Rebuild group state from durable history, oldest first. A stored event the
+  // engine no longer accepts is skipped; it cannot be un-stored, and failing
+  // here would leave the whole relay down.
+  const history = run(eventStore.queryEvents([{ kinds: [...REPLAY_KINDS] } as never]))
+  const ordered = [...history].sort(
+    (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)
+  )
+  const replayed = new Set<string>()
+  for (const event of ordered) {
+    if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
+    const groupId = getHTag(event)
+    if (groupId !== undefined) replayed.add(groupId)
+  }
+  for (const groupId of replayed) persistGroupProjections(groupId)
+
+  const preStoreHook: PreStoreHook = (event) =>
+    Effect.sync(() => {
+      if (BUZZ_KINDS.has(event.kind)) {
+        const denied = buzzRules(bundle.engine, event, channelAddPolicy)
+        return denied
+          ? { action: "reject" as const, reason: denied.reject }
+          : { action: "store" as const, event }
+      }
+      const decision = bundle.engine.admitEvent(event)
+      return decision.admit
+        ? { action: "store" as const, event }
+        : { action: "reject" as const, reason: decision.reason }
+    })
+
+  // The engine's own policy also runs on every EVENT. Kinds 9000, 9001 and 9022
+  // are authorized by `buzzRules` in the pre-store hook, so the engine check
+  // must not run for them.
+  const groupPolicy: Policy<never> = (ctx) => {
+    if (BUZZ_KINDS.has(ctx.event.kind)) return Effect.succeed(Accept)
+    if (ctx.event.kind === AUTH_KIND) {
+      return Effect.succeed(Reject("invalid: AUTH events must use the AUTH message, not EVENT"))
+    }
+    if (RELAY_SIGNED_ONLY_KINDS.has(ctx.event.kind) && ctx.event.pubkey !== relayPubkey) {
+      return Effect.succeed(Reject("restricted: relay-signed only; clients may not submit this kind"))
+    }
+    if (H_TAG_REQUIRED_KINDS.has(ctx.event.kind) && getHTag(ctx.event) === undefined) {
+      return Effect.succeed(Reject("invalid: group messages require an h tag"))
+    }
+    const decision = bundle.engine.admitEvent(ctx.event)
+    return Effect.succeed(decision.admit ? Accept : Reject(decision.reason))
+  }
+
+  const module: NipModule = {
+    ...bundle.module,
+    policies: [groupPolicy],
+    preStoreHook,
+    // State changes are applied only after the original event is stored, so a
+    // duplicate or failed write never changes the engine without a durable event.
+    postStoreHook: (event) => {
+      const groupId = getHTag(event)
+      if (groupId === undefined || !REGENERATE_KINDS.has(event.kind)) return Effect.void
+      const failure = applyBuzzEvent(bundle.engine, event)
+      if (failure !== undefined) {
+        return Effect.fail(
+          new StorageError({
+            operation: "upsert",
+            message: `Failed to apply stored NIP-29 event ${event.id}: ${failure}`,
+          })
+        )
+      }
+      return Effect.try({
+        try: () => persistGroupProjections(groupId),
+        catch: (error) =>
+          new StorageError({
+            operation: "upsert",
+            message: `Failed to regenerate NIP-29 projections: ${error instanceof Error ? error.message : String(error)}`,
+          }),
+      })
+    },
+  }
+
+  return { relayPubkey, module }
+}
