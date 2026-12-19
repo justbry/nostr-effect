@@ -41,6 +41,7 @@ import {
   KIND_UNBAN,
   type Bans,
 } from "./DoBans.js"
+import { ADMISSION_PATH, INTERNAL_HEADER } from "./RelayAuthority.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -667,6 +668,12 @@ export class NostrRelayDO implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
 
+    // The RelayAuthority entrypoint's admission question. Only the Worker sends the
+    // marker (it deletes it from every public request), and it never binds a tenant.
+    if (request.method === "POST" && url.pathname === ADMISSION_PATH && request.headers.has(INTERNAL_HEADER)) {
+      return this.handleAdmissionCall(request)
+    }
+
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
     // an unmapped host cannot create or reveal one.
     const mapped = !request.headers.has(UNMAPPED_HEADER)
@@ -874,6 +881,28 @@ export class NostrRelayDO implements DurableObject {
       }
       return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
     }
+  }
+
+  /** POST /__internal/admission: `{pubkey, authTag?, authCreatedAt?}` answers an {@link Admission}. */
+  private async handleAdmissionCall(request: Request): Promise<Response> {
+    let body: { pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown }
+    try {
+      body = (await request.json()) as typeof body
+    } catch {
+      return this.jsonResponse({ error: "invalid JSON" }, 400)
+    }
+    const { pubkey, authTag, authCreatedAt } = body
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) {
+      return this.jsonResponse({ error: "pubkey must be 64 lowercase hex" }, 400)
+    }
+    const tag =
+      Array.isArray(authTag) && authTag.every((v) => typeof v === "string")
+        ? (authTag as string[])
+        : typeof authTag === "string"
+          ? authTag
+          : undefined
+    const createdAt = typeof authCreatedAt === "number" ? authCreatedAt : undefined
+    return this.jsonResponse(this.admission(pubkey, { tag, createdAt }))
   }
 
   private membershipRequired(): Response {

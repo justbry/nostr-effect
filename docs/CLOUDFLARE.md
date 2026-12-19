@@ -204,7 +204,7 @@ export default {
 ### Alchemy Configuration
 
 The Worker and its Durable Object are declared in `alchemy.run.ts` at the repo
-root (this replaces `wrangler.toml`). `main` is the plain worker module, so
+root (this replaces `wrangler.toml`). `main` is `entry.ts` (the plain worker module plus the `RelayAuthority` entrypoint), so
 `NostrRelayDO` stays an ordinary Durable Object class. Alchemy ships the
 SQLite-backed class through Cloudflare's `exports` map, so there is no
 `new_sqlite_classes` migration to maintain.
@@ -432,6 +432,19 @@ hex only, owner must differ from agent, bad conditions or two tags mean no crede
   it presents is a relay member, as Buzz's `BUZZ_ALLOW_NIP_OA_AUTH` does; production Buzz leaves it off. The agent is
   never added to `relay_members`. Removing the owner closes the agent's sockets, and a wake keeps a virtual member only
   while the owner it attested is still a member and the flag is on.
+
+**Calling the gate from the git gateway.** `entry.ts` (the Worker module Alchemy bundles) exports a named
+`RelayAuthority` WorkerEntrypoint with `admission({ tenant, pubkey, authTag?, authCreatedAt? })`. Bind it from the
+gateway Worker as a service binding with `entrypoint: "RelayAuthority"`; it has no HTTP route. `tenant` is the request
+host (normalised like the Worker does; with `ALLOWED_HOSTS` set, other hosts are refused), `authTag` the NIP-OA tag
+(array, or its JSON text) from the NIP-98 event and `authCreatedAt` that event's `created_at` (without it a tag is no
+credential). It resolves `{ok: true, via: "open"|"member"|"owner", owner?}` or
+`{ok: false, reason: "relay_membership_required"|"banned", message}`, and **rejects** on a bad argument, an unknown
+tenant or a failing Durable Object: a gateway must answer 503 then, never treat it as a refusal. The Durable Object is
+a plain class, so the entrypoint reaches it with an internal `fetch` to `/__internal/admission`; the public Worker
+answers 404 on `/__internal/*` and deletes the `x-relay-internal` marker from every request it forwards (also in
+`mount.ts`). The call does not bind a tenant or add a NIP-42 authority. Only the admission gate is exposed; the
+`repoAccess` channel and role lookup is separate work.
 
 **Differences from Buzz:** nobody can ban the relay owner (the owner is configuration here, so a stored ban would block
 its own unban); 9040/9041 are stored (author-only) instead of executed and dropped; a past `expiration` is accepted and

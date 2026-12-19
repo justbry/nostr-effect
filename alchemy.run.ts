@@ -58,7 +58,7 @@ export default Alchemy.Stack(
     const media = yield* Cloudflare.R2.Bucket("Media")
     const relay = yield* Cloudflare.Worker("Relay", {
       ...workerName(stage),
-      main: "./src/relay/backends/cloudflare/worker.ts",
+      main: "./src/relay/backends/cloudflare/entry.ts",
       compatibility: { date: "2024-11-01" },
       // 8788, not wrangler's old 8787: the Buzz e2e suite runs against RELAY_URL on this port.
       dev: { host: "127.0.0.1", port: Number(process.env.PORT ?? 8788), strictPort: true },
