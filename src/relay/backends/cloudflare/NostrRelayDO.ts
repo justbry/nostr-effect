@@ -14,6 +14,7 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -384,6 +385,16 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
+    // NIP-05: resolve `?name=` from the newest stored kind:0 of each author
+    if (request.method === "GET" && url.pathname === "/.well-known/nostr.json") {
+      return this.handleNip05(url)
+    }
+
+    // Buzz invite claim: the DO mints no invites, so every code is invalid
+    if (request.method === "POST" && url.pathname === "/api/invites/claim") {
+      return this.handleInviteClaim(request, url)
+    }
+
     // HTTP bridge
     if (
       request.method === "POST" &&
@@ -459,6 +470,49 @@ export class NostrRelayDO implements DurableObject {
       return claimed
     }
     throw new HttpError(401, "missing Nostr auth")
+  }
+
+  /**
+   * GET /.well-known/nostr.json?name=: names resolve from each author's newest
+   * kind:0 `nip05` handle, and only when the handle's domain is this host. A
+   * newer kind:0 with another (or no) handle therefore clears the mapping.
+   */
+  private handleNip05(url: URL): Response {
+    const name = (url.searchParams.get("name") ?? "").toLowerCase()
+    const names: Record<string, string> = {}
+    if (isValidNip05Name(name)) {
+      const host = url.hostname.toLowerCase()
+      // Prefilter on the full handle so profiles claiming the same name on
+      // other domains cannot crowd the real one out of the LIMIT.
+      const rows = this.sql
+        .exec(
+          `SELECT pubkey, content FROM events e
+           WHERE kind = 0 AND content LIKE ? ESCAPE '\\'
+             AND created_at = (SELECT MAX(created_at) FROM events WHERE kind = 0 AND pubkey = e.pubkey)
+           ORDER BY created_at ASC, pubkey ASC
+           LIMIT 50`,
+          `%${escapeLike(`${name}@${host}`)}%`
+        )
+        .toArray() as Array<{ pubkey: string; content: string }>
+      const claimant = rows.find((row) => claimsNip05(row.content, name, host))
+      if (claimant !== undefined) names[name] = claimant.pubkey
+    }
+    return this.jsonResponse({ names })
+  }
+
+  /** POST /api/invites/claim: authenticated, but no code can verify yet. */
+  private async handleInviteClaim(request: Request, url: URL): Promise<Response> {
+    try {
+      const bodyText = await request.text()
+      if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
+      await this.authenticateHttp(request, url, bodyText)
+      return this.jsonResponse({ error: "invite_invalid" }, 403)
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return this.jsonResponse({ error: error.message }, error.status)
+      }
+      return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
+    }
   }
 
   private async handleBridge(request: Request, url: URL): Promise<Response> {
