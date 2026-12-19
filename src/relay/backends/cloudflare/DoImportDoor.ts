@@ -2,13 +2,14 @@
  * The import door, Durable Object side. The Worker (DoImport.ts) has already
  * checked the token and the tenant; this file holds the routes.
  *
- *   GET  status        {phase, tenant, events, digest, members, bans, gitBindings, channels, channelMembers}
+ *   GET  status        {phase, tenant, events, digest, members, bans, gitBindings, gitRepos, replaySkipped, channels, channelMembers}
  *   POST reset         {confirm:"wipe-this-tenant"}; open phase only
  *   POST events        ndjson, at most 4 MiB and 2000 lines; raw INSERT OR IGNORE
  *   POST members       [{pubkey, role, added_at}]; upsert; owner rows refused
  *   POST bans          [{pubkey, expires_at, reason, actor, updated_at}]; upsert
  *   POST backfill-git  the existing backfillBindings
- *   POST close         {events, digest, members, bans}; only when all four equal status
+ *   POST close         {events, digest, members, bans, acceptReplaySkips?}; only when all four equal status,
+ *                      and replaySkipped is 0 or acceptReplaySkips is true
  *   POST reopen        {confirm:"reopen-<tenant>"}; only when RELAY_IMPORT_REOPEN is the tenant
  *
  * Every call answers HTTP 200 JSON on success. Every write but `reopen` answers
@@ -109,6 +110,8 @@ export interface ImportDoorDeps {
   readonly ownerPubkey: string | undefined
   /** `RELAY_IMPORT_REOPEN`. */
   readonly reopenTenant: string | undefined
+  /** What the last rebuild of group state could not apply (events refused, groups never created). */
+  readonly replaySkipped: () => number
   /** The existing `backfillBindings`, run on group state rebuilt from the rows just imported. */
   readonly backfillGit: () => BackfillResult
   /** Called after `reset`, so state derived from the events (a running backup) is dropped. */
@@ -192,7 +195,7 @@ export interface ImportDoor {
 export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
   const { sql } = deps
 
-  const status = (): TenantCounts & { phase: ImportPhase; tenant: string } => {
+  const status = (): TenantCounts & { phase: ImportPhase; tenant: string; replaySkipped: number } => {
     const counts = tenantCounts(sql, deps.relayPubkey())
     return {
       phase: getPhase(sql),
@@ -203,6 +206,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       bans: counts.bans,
       gitBindings: counts.gitBindings,
       gitRepos: counts.gitRepos,
+      replaySkipped: deps.replaySkipped(),
       channels: counts.channels,
       channelMembers: counts.channelMembers,
     }
@@ -345,6 +349,9 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     const body = await readJson(request)
     if (body instanceof Response) return body
     if (!isRecord(body)) return fail(400, "close needs {events, digest, members, bans}")
+    if (body["acceptReplaySkips"] !== undefined && typeof body["acceptReplaySkips"] !== "boolean") {
+      return fail(400, "acceptReplaySkips must be a boolean")
+    }
     const want = { events: body["events"], digest: body["digest"], members: body["members"], bans: body["bans"] }
     if (!isCount(want.events) || typeof want.digest !== "string" || !isCount(want.members) || !isCount(want.bans)) {
       return fail(400, "close needs {events, digest, members, bans}: three counts and the id digest")
@@ -357,6 +364,14 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       .filter((field) => want[field] !== got[field])
       .map((field) => ({ field, want: want[field], got: got[field] }))
     if (differences.length > 0) return fail(409, "mismatch", { differences })
+    // Events the rebuild could not apply are state the tenant will not have: say so, and
+    // close only when the operator, having read the log, accepts them.
+    if (got.replaySkipped > 0 && body["acceptReplaySkips"] !== true) {
+      return fail(409, "replay skipped", {
+        replaySkipped: got.replaySkipped,
+        hint: "the group state replayed from these rows skipped events (see the log); close again with acceptReplaySkips:true to accept",
+      })
+    }
     setPhase(sql, "closed")
     return json(status())
   }

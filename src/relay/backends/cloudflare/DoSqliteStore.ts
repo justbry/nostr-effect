@@ -87,41 +87,69 @@ const rowToEvent = (row: EventRow): NostrEvent =>
     sig: row.sig,
   }) as NostrEvent
 
-/** Where a {@link eventsInReplayOrder} page stopped: the next page starts after it. */
-export interface ReplayCursor {
-  readonly created_at: number
-  readonly id: string
+interface ReplayRow extends EventRow {
+  rid: number
 }
 
 /**
- * One page of the stored events of `kinds`, oldest first by `(created_at, id)` and
- * strictly after `after`. Unlike `queryEvents` (newest first, at most 1000 and 100 by
- * default) walking the pages visits every row, which a state rebuild has to.
+ * The stored events of `kinds` in the order group state is rebuilt, in batches of whole
+ * seconds. Within a second, the kinds in `createFirst` come first and the rest follow in
+ * arrival order (`rowid`): `id` is a hash, so ordering by it would put a member add
+ * before the creation of its group, and a second's events cannot be told apart by time.
+ * Kinds are deliberately not otherwise ranked, so a remove and a re-add within one
+ * second keep the order they arrived in.
+ *
+ * Each query walks `idx_created_at` from where the last batch ended and stops at
+ * `limit` rows, so the whole replay is one pass over the index, never a sort of all
+ * the rows. (A batch holds a whole second, so it can exceed `limit` when one second
+ * holds more rows than that.)
  */
-export const eventsInReplayOrder = (
+export function* replayBatches(
   sql: SqlStorage,
   kinds: readonly number[],
-  after: ReplayCursor | undefined,
+  createFirst: readonly number[],
   limit: number
-): NostrEvent[] => {
-  if (kinds.length === 0) return []
+): Generator<NostrEvent[]> {
+  if (kinds.length === 0) return
   const marks = kinds.map(() => "?").join(", ")
-  const rows =
-    after === undefined
-      ? sql
-          .exec<EventRow>(`SELECT * FROM events WHERE kind IN (${marks}) ORDER BY created_at, id LIMIT ?`, ...kinds, limit)
-          .toArray()
-      : sql
-          .exec<EventRow>(
-            `SELECT * FROM events WHERE kind IN (${marks}) AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?`,
-            ...kinds,
-            after.created_at,
-            after.created_at,
-            after.id,
-            limit
-          )
-          .toArray()
-  return rows.map(rowToEvent)
+  const first = new Set(createFirst)
+  let since = -1
+  for (;;) {
+    const rows = sql
+      .exec<ReplayRow>(
+        `SELECT rowid AS rid, * FROM events INDEXED BY idx_created_at WHERE created_at > ? AND kind IN (${marks}) ORDER BY created_at, rowid LIMIT ?`,
+        since,
+        ...kinds,
+        limit
+      )
+      .toArray()
+    if (rows.length === 0) return
+    let batch = rows
+    if (rows.length === limit) {
+      // The last second may continue on the next page: keep to whole seconds.
+      const lastSecond = (rows[rows.length - 1] as ReplayRow).created_at
+      const whole = rows.filter((r) => r.created_at < lastSecond)
+      batch =
+        whole.length > 0
+          ? whole
+          : sql
+              .exec<ReplayRow>(
+                `SELECT rowid AS rid, * FROM events INDEXED BY idx_created_at WHERE created_at = ? AND kind IN (${marks}) ORDER BY rowid`,
+                lastSecond,
+                ...kinds
+              )
+              .toArray()
+    }
+    batch.sort(
+      (a, b) =>
+        a.created_at - b.created_at ||
+        Number(first.has(b.kind)) - Number(first.has(a.kind)) ||
+        a.rid - b.rid
+    )
+    yield batch.map(rowToEvent)
+    if (rows.length < limit) return
+    since = (batch[batch.length - 1] as ReplayRow).created_at
+  }
 }
 
 // =============================================================================

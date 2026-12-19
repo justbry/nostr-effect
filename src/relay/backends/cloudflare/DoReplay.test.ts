@@ -80,6 +80,7 @@ describe("group state replayed at startup", () => {
     try {
       const host = w.host() // used to throw "cannot build NIP-29 projections ... group not found"
       expect(warn).toHaveBeenCalledTimes(1)
+      expect(host.replaySkipped).toBe(1)
       expect(String(warn.mock.calls[0]?.[0])).toContain(lost)
       expect(String(warn.mock.calls[0]?.[0])).not.toContain("orphan") // ids only, never content
       // deny by default for the group nothing vouches for, even for its former member
@@ -95,3 +96,92 @@ describe("group state replayed at startup", () => {
     }
   })
 })
+
+describe("events of one second replay in arrival order, creations first", () => {
+  const unreadableBy = (host: ReturnType<ReturnType<typeof world>["host"]>, notes: NostrEvent[], who: Uint8Array) =>
+    notes.filter((n) => !host.canRead(n, getPublicKey(who)))
+
+  test("a member add stored before its group's creation in the same second still applies", () => {
+    const w = world()
+    // 400 groups, one per second, so the replay crosses several batches; the add arrived first
+    const notes = Array.from({ length: 400 }, (_, i) => {
+      const ch = crypto.randomUUID()
+      w.put(creator, 9000, BASE + i, [["h", ch], ["p", getPublicKey(member)]])
+      w.put(creator, 9007, BASE + i, [["h", ch], ["name", `g${i}`], ["visibility", "private"]])
+      return w.put(creator, 9, BASE + i + 1, [["h", ch]], `n${i}`)
+    })
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    try {
+      const host = w.host()
+      expect(host.replaySkipped).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      expect(unreadableBy(host, notes, member)).toHaveLength(0)
+      expect(notes.filter((n) => host.canRead(n, getPublicKey(outsider)))).toHaveLength(0)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  test("a private flip stored before the creation of an open group in the same second still applies", () => {
+    const w = world()
+    const notes = Array.from({ length: 60 }, (_, i) => {
+      const ch = crypto.randomUUID()
+      w.put(creator, 9002, BASE + i, [["h", ch], ["visibility", "private"]])
+      w.put(creator, 9007, BASE + i, [["h", ch], ["name", `g${i}`], ["visibility", "open"]])
+      return w.put(creator, 9, BASE + i + 1, [["h", ch]], `n${i}`)
+    })
+    const host = w.host()
+    expect(host.replaySkipped).toBe(0)
+    // private after the flip: a stranger reads nothing, the creator everything
+    expect(notes.filter((n) => host.canRead(n, getPublicKey(outsider)))).toHaveLength(0)
+    expect(unreadableBy(host, notes, creator)).toHaveLength(0)
+  })
+
+  test("add, remove and re-add in one second end as a member; add and remove ends as none", () => {
+    const w = world()
+    const readded: NostrEvent[] = []
+    const removed: NostrEvent[] = []
+    for (let i = 0; i < 40; i += 1) {
+      const a = crypto.randomUUID()
+      const b = crypto.randomUUID()
+      for (const ch of [a, b]) w.put(creator, 9007, BASE + 2 * i, [["h", ch], ["name", `g${i}`], ["visibility", "private"]])
+      const t = BASE + 2 * i + 1
+      const who = [["p", getPublicKey(member)]]
+      w.put(creator, 9000, t, [["h", a], ...who], "add")
+      w.put(creator, 9001, t, [["h", a], ...who], "remove")
+      w.put(creator, 9000, t, [["h", a], ...who], "add again")
+      w.put(creator, 9000, t, [["h", b], ...who], "add")
+      w.put(creator, 9001, t, [["h", b], ...who], "remove")
+      readded.push(w.put(creator, 9, t + 1, [["h", a]], `a${i}`))
+      removed.push(w.put(creator, 9, t + 1, [["h", b]], `b${i}`))
+    }
+    const host = w.host()
+    expect(host.replaySkipped).toBe(0)
+    expect(unreadableBy(host, readded, member)).toHaveLength(0)
+    expect(removed.filter((n) => host.canRead(n, getPublicKey(member)))).toHaveLength(0)
+  })
+
+  test("an event the engine refuses is logged with its id, kind and reason, counted, and the rest replays", () => {
+    const w = world()
+    const ch = crypto.randomUUID()
+    const tags = [["h", ch], ["name", "once"], ["visibility", "private"]]
+    w.put(creator, 9007, BASE, tags)
+    const again = w.put(creator, 9007, BASE + 1, tags, "again")
+    const note = w.put(creator, 9, BASE + 2, [["h", ch]], "after")
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    try {
+      const host = w.host()
+      expect(host.replaySkipped).toBe(1)
+      expect(warn).toHaveBeenCalledTimes(1)
+      const line = String(warn.mock.calls[0]?.[0])
+      expect(line).toContain(again.id)
+      expect(line).toContain("kind 9007")
+      expect(line).not.toContain("again") // never content
+      expect(host.canRead(note, getPublicKey(creator))).toBe(true)
+      expect(host.canRead(note, getPublicKey(outsider))).toBe(false)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})
+
