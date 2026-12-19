@@ -70,6 +70,7 @@ import {
   verifyOwnerAttestation,
   type GuardEnv,
 } from "./DoGuards.js"
+import { KIND_REPO_ANNOUNCEMENT, type GitAccessFacts } from "./DoGitAccess.js"
 import { schnorr } from "@noble/curves/secp256k1"
 import { sha256 } from "@noble/hashes/sha256"
 
@@ -277,6 +278,11 @@ export interface DoNip29Host {
    * first attestation for an agent wins; later ones are ignored.
    */
   readonly recordOwnerAttestation: (authEvent: NostrEvent) => void
+  /**
+   * The facts the git read gate needs (see DoGitAccess.ts): the live kind:30617
+   * tags for `(owner, d)`, a pubkey's current role in a channel, whether it is archived.
+   */
+  readonly gitFacts: GitAccessFacts
   /** The owner an agent attested on a NIP-42 AUTH (first attestation wins), if any. */
   readonly ownerOf: (agent: string) => string | undefined
   /** Agents that attested `owner` as theirs. */
@@ -1276,6 +1282,20 @@ export const createDoNip29Host = (
     threadSummariesForFilter,
     buildThreadSummary,
     drainNotifications: () => pending.splice(0, pending.length),
+    gitFacts: {
+      announcementTags: (owner, repo) => {
+        const [found] = run(
+          eventStore.queryEvents([{ kinds: [KIND_REPO_ANNOUNCEMENT], authors: [owner], "#d": [repo], limit: 1 } as never])
+        )
+        return found === undefined ? undefined : (found.tags as readonly (readonly string[])[])
+      },
+      roleIn: (channelId, pubkey) => {
+        const group = bundle.engine.getGroup(channelId)
+        if (!group || group.deleted) return undefined
+        return memberRole(group.members.get(pubkey)?.roles)
+      },
+      isArchived: (channelId) => archived.has(channelId),
+    },
     ownerOf: (agent) =>
       sql.exec<{ owner: string }>("SELECT owner FROM agent_owners WHERE agent = ?", agent).toArray()[0]?.owner,
     agentsOf: (owner) =>

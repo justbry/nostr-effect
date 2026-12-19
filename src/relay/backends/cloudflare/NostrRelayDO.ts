@@ -41,7 +41,8 @@ import {
   KIND_UNBAN,
   type Bans,
 } from "./DoBans.js"
-import { ADMISSION_PATH, INTERNAL_HEADER } from "./RelayAuthority.js"
+import { ADMISSION_PATH, INTERNAL_HEADER, REPO_ACCESS_PATH } from "./RelayAuthority.js"
+import { authorizeGitRead, type RepoAccess } from "./DoGitAccess.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -670,8 +671,12 @@ export class NostrRelayDO implements DurableObject {
 
     // The RelayAuthority entrypoint's admission question. Only the Worker sends the
     // marker (it deletes it from every public request), and it never binds a tenant.
-    if (request.method === "POST" && url.pathname === ADMISSION_PATH && request.headers.has(INTERNAL_HEADER)) {
-      return this.handleAdmissionCall(request)
+    if (
+      request.method === "POST" &&
+      (url.pathname === ADMISSION_PATH || url.pathname === REPO_ACCESS_PATH) &&
+      request.headers.has(INTERNAL_HEADER)
+    ) {
+      return this.handleAdmissionCall(request, url.pathname === REPO_ACCESS_PATH)
     }
 
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
@@ -884,8 +889,8 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /** POST /__internal/admission: `{pubkey, authTag?, authCreatedAt?}` answers an {@link Admission}. */
-  private async handleAdmissionCall(request: Request): Promise<Response> {
-    let body: { pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown }
+  private async handleAdmissionCall(request: Request, repoAccess: boolean): Promise<Response> {
+    let body: { pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown; owner?: unknown; repo?: unknown }
     try {
       body = (await request.json()) as typeof body
     } catch {
@@ -902,7 +907,22 @@ export class NostrRelayDO implements DurableObject {
           ? authTag
           : undefined
     const createdAt = typeof authCreatedAt === "number" ? authCreatedAt : undefined
-    return this.jsonResponse(this.admission(pubkey, { tag, createdAt }))
+    if (!repoAccess) return this.jsonResponse(this.admission(pubkey, { tag, createdAt }))
+    const { owner, repo } = body
+    if (typeof owner !== "string" || typeof repo !== "string" || repo === "") {
+      return this.jsonResponse({ error: "owner and repo are required" }, 400)
+    }
+    return this.jsonResponse(this.repoAccess(owner, repo, pubkey, { tag, createdAt }))
+  }
+
+  /**
+   * Git read gate for `(owner, repo)` as `pubkey`: the relay-membership and ban
+   * gates first ({@link admission}), then Buzz's `authorize_git_read` against the
+   * live kind:30617. `null` for every denial; no owner bypass.
+   */
+  repoAccess(owner: string, repo: string, pubkey: string, attestation?: AttestationInput): RepoAccess | null {
+    if (!this.admission(pubkey, attestation).ok) return null
+    return authorizeGitRead(this.nip29.gitFacts, owner, repo, pubkey)
   }
 
   private membershipRequired(): Response {

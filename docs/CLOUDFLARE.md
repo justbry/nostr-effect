@@ -443,8 +443,24 @@ credential). It resolves `{ok: true, via: "open"|"member"|"owner", owner?}` or
 tenant or a failing Durable Object: a gateway must answer 503 then, never treat it as a refusal. The Durable Object is
 a plain class, so the entrypoint reaches it with an internal `fetch` to `/__internal/admission`; the public Worker
 answers 404 on `/__internal/*` and deletes the `x-relay-internal` marker from every request it forwards (also in
-`mount.ts`). The call does not bind a tenant or add a NIP-42 authority. Only the admission gate is exposed; the
-`repoAccess` channel and role lookup is separate work.
+`mount.ts`). The call does not bind a tenant or add a NIP-42 authority. 
+
+**`repoAccess`.** The same entrypoint has `repoAccess({ tenant, owner, repo, pubkey, authTag?, authCreatedAt? })`
+(`authCreatedAt` is an addition to the git-gateway design table: the tag is judged at the NIP-98 event's time). It ports
+Buzz `authorize_git_read`: admission first (relay membership, then ban, same as above), then the live kind 30617 for
+`(owner, d=repo)`, its **first** `buzz-channel` tag (must be a UUID; a bad first tag is broken even if a later one is
+valid; none is unbound), the caller's role in that NIP-29 channel, the archived flag and the parsed `buzz-protect` tags.
+It resolves `{ channelId, role, archived, protect, protectMalformed }` or `null`. `null` is one generic denial for a
+missing, deleted, unbound or broken announcement, a non-member, an unknown role, a banned key, a banned attested owner
+and a non-member of the relay; there is no owner bypass (the announcement author must hold a channel role). Bad
+arguments, an unknown tenant and a failing Durable Object **reject**, so the gateway answers 503, not 404. Archived
+channels still read; `archived` tells the gateway to refuse pushes. `protect` rules are
+`{ pattern, pushRole?, noForcePush, noDelete, requirePatch }` (`push:owner|admin|member`, strictest wins; unknown rules
+skipped; patterns must start with `refs/` and are kept raw, so `refs/**` glob matching is the gateway's job). Buzz
+denies a push on a malformed or over-50 `buzz-protect` set; here the read still succeeds and `protectMalformed: true`
+says the gateway must treat the repo as read-only. Not built here: the `git_repos` binding row (`repoCreated`),
+`publishRefState`, `appendRefLog`, `listBoundRepos`. The internal route is `/__internal/repo-access`, hidden like
+`/__internal/admission`.
 
 **Differences from Buzz:** nobody can ban the relay owner (the owner is configuration here, so a stored ban would block
 its own unban); 9040/9041 are stored (author-only) instead of executed and dropped; a past `expiration` is accepted and
