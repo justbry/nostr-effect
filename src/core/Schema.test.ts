@@ -8,6 +8,7 @@ import {
   Filter,
   UnixTimestamp,
   RelayEoseMessage,
+  SubscriptionId,
 } from "./Schema"
 
 describe("Schema", () => {
@@ -137,6 +138,14 @@ describe("Schema", () => {
       expect(result.authors).toHaveLength(1)
       expect(result.since).toBe(decodeTimestamp(1700000000))
       expect(result.limit).toBe(100)
+    })
+  })
+
+  describe("SubscriptionId", () => {
+    test("accepts the 256 characters Buzz clients may send, not 257", () => {
+      expect(Schema.is(SubscriptionId)("s".repeat(256))).toBe(true)
+      expect(Schema.is(SubscriptionId)("s".repeat(257))).toBe(false)
+      expect(Schema.is(SubscriptionId)("")).toBe(false)
     })
   })
 
