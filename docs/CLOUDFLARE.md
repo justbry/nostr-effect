@@ -249,7 +249,15 @@ and releases. A cold `cargo build` of the Buzz test client is not in the 80s.
 
 ### Testing a deploy
 
-Use a throwaway stage so nothing prod-like is touched:
+**The Worker name is pinned to `nostr-relay` in `alchemy.run.ts`, so every stage
+targets that one script. A "throwaway" stage is not isolated from production:**
+deploying `test_$USER` would create, or take over, the same Worker and its
+Durable Object storage. Before testing a deploy on an account that has (or will
+have) the real relay, change `name` to a unique test value on a scratch branch.
+Alchemy's local state (`Alchemy.localState()`, under `.alchemy/`) does not
+protect you from this, because Cloudflare resolves the name.
+
+With a unique name:
 
 ```bash
 KEY=$(openssl rand -hex 32)   # keep it out of history and logs; or put it in .env
@@ -268,7 +276,7 @@ deployment: it sends unsigned `X-Pubkey` requests and `DEV_PUBKEY_HEADER` is
 never bound outside `alchemy dev`.
 
 Tear down from the same checkout, since the stack keeps its state under
-`.alchemy/` (`Alchemy.localState()`):
+`.alchemy/`:
 
 ```bash
 just cf-destroy test_$USER
