@@ -70,8 +70,73 @@ export interface BlobDescriptor {
   duration?: number
 }
 
+/** Buzz upload limits: 30 uploads per key per minute, 2 in flight per key. */
+export const UPLOAD_RATE_LIMIT = 30
+export const UPLOAD_RATE_WINDOW_SECS = 60
+export const UPLOAD_MAX_IN_FLIGHT = 2
+const LIMITER_PRUNE_AT = 1_000
+
+/** A 429 that tells the client how long to wait (`Retry-After` and `retry_after_secs`). */
+export class RateLimitedError extends MediaError {
+  constructor(
+    message: string,
+    readonly retryAfterSecs: number
+  ) {
+    super(429, message)
+  }
+}
+
+/**
+ * Sliding-window upload limiter. The relay Durable Object is a single
+ * instance, so counting in its memory is exact; a hibernation wake only
+ * forgets the last minute.
+ */
+export class UploadLimiter {
+  private readonly recent = new Map<string, number[]>()
+  private readonly inFlight = new Map<string, number>()
+
+  /** Take a slot for `pubkey`; returns the release function, or throws 429. */
+  acquire(pubkey: string, nowSec: number): () => void {
+    if (this.recent.size > LIMITER_PRUNE_AT) this.prune(nowSec)
+    const windowStart = nowSec - UPLOAD_RATE_WINDOW_SECS
+    const times = (this.recent.get(pubkey) ?? []).filter((t) => t > windowStart)
+    if (times.length >= UPLOAD_RATE_LIMIT) {
+      this.recent.set(pubkey, times)
+      const retryAfter = Math.max(1, (times[0] ?? nowSec) + UPLOAD_RATE_WINDOW_SECS - nowSec)
+      throw new RateLimitedError(
+        `Upload limit reached: at most ${UPLOAD_RATE_LIMIT} uploads per minute per key. Try again in ${retryAfter} second${retryAfter === 1 ? "" : "s"}.`,
+        retryAfter
+      )
+    }
+    const active = this.inFlight.get(pubkey) ?? 0
+    if (active >= UPLOAD_MAX_IN_FLIGHT) {
+      throw new RateLimitedError(
+        `Too many uploads in progress: at most ${UPLOAD_MAX_IN_FLIGHT} at a time per key. Wait for one to finish, then try again.`,
+        2
+      )
+    }
+    times.push(nowSec)
+    this.recent.set(pubkey, times)
+    this.inFlight.set(pubkey, active + 1)
+    return () => {
+      const left = (this.inFlight.get(pubkey) ?? 1) - 1
+      if (left <= 0) this.inFlight.delete(pubkey)
+      else this.inFlight.set(pubkey, left)
+    }
+  }
+
+  private prune(nowSec: number): void {
+    const windowStart = nowSec - UPLOAD_RATE_WINDOW_SECS
+    for (const [pubkey, times] of this.recent) {
+      if (!times.some((t) => t > windowStart) && !this.inFlight.has(pubkey)) this.recent.delete(pubkey)
+    }
+  }
+}
+
 export interface MediaContext {
   readonly bucket: MediaBucket
+  /** Per-key upload limits; omitted means unlimited (tests). */
+  readonly limiter?: UploadLimiter
   /** Largest upload body buffered, in bytes. */
   readonly maxBytes: number
   /** Headers added to every response (CORS). */
@@ -251,7 +316,21 @@ export const handleUpload = async (request: Request, url: URL, ctx: MediaContext
   const nowSec = ctx.nowSec ?? Math.floor(Date.now() / 1000)
   const auth = extractBlossomAuth(request.headers.get("authorization"))
   verifyBlossomAuthEvent(auth, "upload", url.host, nowSec)
+  const release = ctx.limiter?.acquire(auth.pubkey, nowSec)
+  try {
+    return await storeUpload(request, url, ctx, auth, nowSec)
+  } finally {
+    release?.()
+  }
+}
 
+const storeUpload = async (
+  request: Request,
+  url: URL,
+  ctx: MediaContext,
+  auth: NostrEvent,
+  nowSec: number
+): Promise<BlobDescriptor> => {
   // BUD-11: X-SHA-256 is mandatory and must be named by the signed `x` tag.
   const claimed = request.headers.get("x-sha-256") ?? undefined
   if (!hasHex64(claimed)) throw unauthorized()
@@ -390,7 +469,7 @@ export const handleMediaRequest = async (
   request: Request,
   url: URL,
   bucket: MediaBucket | undefined,
-  options: { maxBytes?: number; extraHeaders: Record<string, string>; nowSec?: number }
+  options: { maxBytes?: number; extraHeaders: Record<string, string>; nowSec?: number; limiter?: UploadLimiter }
 ): Promise<Response> => {
   if (bucket === undefined) {
     return json({ error: "media storage is not configured" }, 501, options.extraHeaders)
@@ -399,6 +478,7 @@ export const handleMediaRequest = async (
     bucket,
     maxBytes: options.maxBytes ?? DEFAULT_MAX_UPLOAD_BYTES,
     extraHeaders: options.extraHeaders,
+    ...(options.limiter === undefined ? {} : { limiter: options.limiter }),
     ...(options.nowSec === undefined ? {} : { nowSec: options.nowSec }),
   }
   try {
@@ -407,6 +487,10 @@ export const handleMediaRequest = async (
     }
     return await handleRead(request, url, ctx)
   } catch (error) {
+    if (error instanceof RateLimitedError) {
+      const headers = { ...ctx.extraHeaders, "Retry-After": String(error.retryAfterSecs) }
+      return json({ error: error.message, retry_after_secs: error.retryAfterSecs }, 429, headers)
+    }
     if (error instanceof MediaError) {
       // HEAD must not carry a body.
       return request.method === "HEAD"

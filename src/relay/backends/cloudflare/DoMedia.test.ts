@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vite-plus/test"
-import { finalizeEvent, generateSecretKey, type Event } from "../../../wrappers/pure.js"
+import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "../../../wrappers/pure.js"
 import {
   MediaError,
   extractBlossomAuth,
@@ -8,6 +8,9 @@ import {
   validateImetaTags,
   verifyBlossomAuthEvent,
   type MediaBucket,
+  UploadLimiter,
+  UPLOAD_MAX_IN_FLIGHT,
+  UPLOAD_RATE_LIMIT,
 } from "./DoMedia.js"
 
 const HOST = "relay.test"
@@ -291,5 +294,77 @@ describe("parseByteRange", () => {
     expect(parseByteRange("bytes=-100", 1000)).toEqual([900, 999])
     expect(parseByteRange("bytes=10-", 1000)?.[0]).toBe(10)
     expect(parseByteRange("bytes=9-3", 1000)).toBeUndefined()
+  })
+})
+
+describe("upload limits", () => {
+  const sk = generateSecretKey()
+  const put = async (bucket: MediaBucket, limiter: UploadLimiter, text: string, key = sk, nowSec = NOW) => {
+    const body = new TextEncoder().encode(text)
+    const sha = await hex(body)
+    const auth = finalizeEvent(
+      { kind: 24242, content: "Upload test", created_at: nowSec, tags: uploadTags(sha).map((t) => (t[0] === "expiration" ? ["expiration", String(nowSec + 55)] : t)) },
+      key
+    )
+    return handleMediaRequest(
+      new Request(`http://${HOST}/upload`, { method: "PUT", headers: { authorization: header(auth), "x-sha-256": sha }, body }),
+      new URL(`http://${HOST}/upload`),
+      bucket,
+      { extraHeaders: {}, nowSec, limiter }
+    )
+  }
+
+  test("the 31st upload in a minute is a clear 429 with Retry-After", async () => {
+    const bucket = fakeBucket()
+    const limiter = new UploadLimiter()
+    for (let i = 0; i < UPLOAD_RATE_LIMIT; i++) expect((await put(bucket, limiter, `file ${i}`)).status).toBe(200)
+    const res = await put(bucket, limiter, "one too many")
+    expect(res.status).toBe(429)
+    expect(res.headers.get("retry-after")).toBe("60")
+    const body = (await res.json()) as { error: string; retry_after_secs: number }
+    expect(body.retry_after_secs).toBe(60)
+    expect(body.error).toBe("Upload limit reached: at most 30 uploads per minute per key. Try again in 60 seconds.")
+  })
+
+  test("the limit is per key and lifts as the window slides", async () => {
+    const bucket = fakeBucket()
+    const limiter = new UploadLimiter()
+    for (let i = 0; i < UPLOAD_RATE_LIMIT; i++) await put(bucket, limiter, `file ${i}`)
+    expect((await put(bucket, limiter, "other key", generateSecretKey())).status).toBe(200)
+    const later = await put(bucket, limiter, "after the window", sk, NOW + 61)
+    expect(later.status).toBe(200)
+  })
+
+  test("more than two uploads in flight per key is a 429; a slot frees on release", () => {
+    const limiter = new UploadLimiter()
+    const releases = Array.from({ length: UPLOAD_MAX_IN_FLIGHT }, () => limiter.acquire("k", NOW))
+    expect(() => limiter.acquire("k", NOW)).toThrow(/at most 2 at a time/)
+    expect(() => limiter.acquire("other", NOW)).not.toThrow()
+    releases[0]?.()
+    expect(() => limiter.acquire("k", NOW)).not.toThrow()
+  })
+
+  test("a failed upload still frees its in-flight slot", async () => {
+    const bucket = fakeBucket()
+    const limiter = new UploadLimiter()
+    const body = new TextEncoder().encode("x")
+    const sha = await hex(body)
+    for (let i = 0; i < 5; i++) {
+      const res = await handleMediaRequest(
+        new Request(`http://${HOST}/upload`, {
+          method: "PUT",
+          headers: { authorization: header(finalizeEvent({ kind: 24242, content: "u", created_at: NOW, tags: uploadTags(sha) }, sk)), "x-sha-256": "0".repeat(64) },
+          body,
+        }),
+        new URL(`http://${HOST}/upload`),
+        bucket,
+        { extraHeaders: {}, nowSec: NOW, limiter }
+      )
+      expect(res.status).toBe(401)
+    }
+    expect(() => limiter.acquire("k", NOW)).not.toThrow()
+    const pubkey = getPublicKey(sk)
+    expect(() => limiter.acquire(pubkey, NOW)).not.toThrow()
+    expect(() => limiter.acquire(pubkey, NOW)).not.toThrow()
   })
 })
