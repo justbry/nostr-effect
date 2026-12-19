@@ -18,7 +18,7 @@ import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandle
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
 import { NipRegistryLive, NipRegistry } from "../../core/nip/NipRegistry.js"
-import { DefaultModules, createNip11Module } from "../../core/nip/modules/index.js"
+import { DefaultModules, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
 import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionManager.js"
 import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
@@ -45,6 +45,8 @@ export interface Env {
   RELAY_URLS?: string
   /** "false" lets unauthenticated clients write to NIP-29 groups. Default: required. */
   AUTH_REQUIRED?: string
+  /** Version string advertised in NIP-11. Default "0.1.0". */
+  RELAY_VERSION?: string
   /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
   DEV_PUBKEY_HEADER?: string
 }
@@ -53,6 +55,18 @@ type Runtime = ManagedRuntime.ManagedRuntime<
   MessageHandler | SubscriptionManager | ConnectionManager | AuthService,
   never
 >
+
+/** Largest WebSocket frame accepted, in bytes. Advertised as `max_message_length`. */
+const MAX_MESSAGE_BYTES = 512 * 1024
+/** Largest event `content`, in bytes. Always fits inside one frame. */
+const MAX_CONTENT_BYTES = 256 * 1024
+/**
+ * Per-connection subscription ceiling advertised in NIP-11. Enforcement lives
+ * in the subscription layer; this value only has to match it.
+ */
+const MAX_SUBSCRIPTIONS = 1024
+/** Client messages that require an authenticated connection (NIP-42). */
+const AUTH_GATED_MESSAGES = new Set(["REQ", "EVENT", "COUNT"])
 
 /** Largest accepted HTTP request body. */
 const MAX_HTTP_BODY_BYTES = 1_048_576
@@ -108,19 +122,25 @@ export class NostrRelayDO implements DurableObject {
     const nip29 = createDoNip29Host(this.sql, makeDoSqliteStore(this.sql), env.RELAY_PRIVATE_KEY)
 
     // Create custom NIP-11 module with environment config
-    const nip11Config: { name: string; description: string; pubkey?: string; contact?: string } = {
+    const nip11Config: {
+      name: string
+      description: string
+      version: string
+      pubkey?: string
+      contact?: string
+    } = {
       name: env.RELAY_NAME ?? "nostr-effect relay (Cloudflare)",
       description: env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
+      version: env.RELAY_VERSION ?? "0.1.0",
     }
     nip11Config.pubkey = env.RELAY_PUBKEY ?? nip29.relayPubkey
     if (env.RELAY_CONTACT) nip11Config.contact = env.RELAY_CONTACT
     const customNip11 = createNip11Module(nip11Config)
 
     // Build modules list - replace default Nip11 with custom one
-    const modules = DefaultModules.filter((m) => m.id !== "nip-11" && m.id !== "nip-29").concat([
-      customNip11,
-      nip29.module,
-    ])
+    const modules = DefaultModules.filter(
+      (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
+    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
@@ -172,7 +192,19 @@ export class NostrRelayDO implements DurableObject {
         }).pipe(Effect.provide(this.nipRegistryLayer))
       )
       const nips = new Set<number>([...(info.supported_nips ?? []), 42])
-      this.relayInfo = { ...info, supported_nips: [...nips].sort((a, b) => a - b) }
+      this.relayInfo = {
+        ...info,
+        supported_nips: [...nips].sort((a, b) => a - b),
+        // Every REQ, EVENT and COUNT needs an authenticated connection, and
+        // writes to groups need membership.
+        limitation: {
+          ...info.limitation,
+          auth_required: true,
+          restricted_writes: true,
+          max_message_length: MAX_MESSAGE_BYTES,
+          max_subscriptions: MAX_SUBSCRIPTIONS,
+        },
+      }
     }
     return this.relayInfo
   }
@@ -473,6 +505,10 @@ export class NostrRelayDO implements DurableObject {
     }
 
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message)
+    if (raw.length > MAX_MESSAGE_BYTES) {
+      ws.send(JSON.stringify(["NOTICE", `invalid: message exceeds ${MAX_MESSAGE_BYTES} bytes`]))
+      return
+    }
 
     try {
       const runtime = this.getRuntime()
@@ -486,6 +522,12 @@ export class NostrRelayDO implements DurableObject {
         })
       )
       if (!known) await this.openConnection(connectionId, ws)
+
+      const denied = await this.rejectUnauthenticated(connectionId, raw)
+      if (denied) {
+        ws.send(JSON.stringify(denied))
+        return
+      }
 
       const result = await runtime.runPromise(
         Effect.gen(function* () {
@@ -511,6 +553,41 @@ export class NostrRelayDO implements DurableObject {
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", `internal error: ${(error as Error).message}`]))
     }
+  }
+
+  /**
+   * NIP-42: REQ, EVENT and COUNT need an authenticated connection. Returns the
+   * rejection frame to send, or undefined when the message may proceed.
+   * Malformed frames fall through so the handler reports the parse error.
+   */
+  private async rejectUnauthenticated(
+    connectionId: string,
+    raw: string
+  ): Promise<RelayMessage | undefined> {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(frame) || typeof frame[0] !== "string" || !AUTH_GATED_MESSAGES.has(frame[0])) {
+      return undefined
+    }
+    const authenticated = await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const auth = yield* AuthService
+        return yield* auth.isAuthenticated(connectionId)
+      })
+    )
+    if (authenticated) return undefined
+
+    const reason = "auth-required: authenticate with NIP-42 before sending REQ, EVENT or COUNT"
+    if (frame[0] === "EVENT") {
+      const id = (frame[1] as { id?: unknown } | undefined)?.id
+      return ["OK", typeof id === "string" ? id : "", false, reason] as unknown as RelayMessage
+    }
+    const subscriptionId = typeof frame[1] === "string" ? frame[1] : ""
+    return ["CLOSED", subscriptionId, reason] as unknown as RelayMessage
   }
 
   /**
