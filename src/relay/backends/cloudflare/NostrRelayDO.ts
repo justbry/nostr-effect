@@ -13,7 +13,7 @@
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
-import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { createDoNip29Host, partitionRestoredSubscriptions, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
 import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -201,6 +201,19 @@ export class NostrRelayDO implements DurableObject {
       if (!live.has(row.conn_id)) this.forgetConnection(row.conn_id)
     }
     if (live.size === 0) return
+    const authByConnection = new Map(authRows.map((r) => [r.conn_id, r.pubkey]))
+    const { keep, denied } = partitionRestoredSubscriptions(
+      subRows.filter((r) => live.has(r.conn_id)),
+      authByConnection
+    )
+    for (const row of denied) {
+      this.sql.exec("DELETE FROM ws_subs WHERE conn_id = ? AND sub_id = ?", row.conn_id, row.sub_id)
+      try {
+        this.getWebSocketByConnectionId(row.conn_id)?.send(JSON.stringify(["CLOSED", row.sub_id, row.reason]))
+      } catch {
+        // The socket is already gone; the row is dropped either way.
+      }
+    }
     await this.getRuntime().runPromise(
       Effect.gen(function* () {
         const connections = yield* ConnectionManager
@@ -209,7 +222,7 @@ export class NostrRelayDO implements DurableObject {
           yield* connections.connect({ id })
           const auth = authRows.find((r) => r.conn_id === id)
           if (auth) yield* connections.setAuthPubkey(id, auth.pubkey as never)
-          for (const sub of subRows.filter((r) => r.conn_id === id)) {
+          for (const sub of keep.filter((r) => r.conn_id === id)) {
             yield* subscriptions.subscribe(id, sub.sub_id as never, JSON.parse(sub.filters))
           }
         }

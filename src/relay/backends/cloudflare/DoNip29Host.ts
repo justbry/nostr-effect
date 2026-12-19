@@ -136,6 +136,41 @@ export const pGatedFilterDenied = (
   return undefined
 }
 
+/** A stored subscription row (`ws_subs`), as read back after a hibernation wake. */
+export interface StoredSubscription {
+  readonly conn_id: string
+  readonly sub_id: string
+  readonly filters: string
+}
+
+/**
+ * Re-apply the p-gate to subscriptions restored after a wake: one saved before
+ * a gate was tightened (or with unreadable filters) must not keep receiving
+ * events it could not open today. `denied` rows are dropped and the client told.
+ */
+export const partitionRestoredSubscriptions = (
+  rows: readonly StoredSubscription[],
+  authByConnection: ReadonlyMap<string, string>
+): { readonly keep: readonly StoredSubscription[]; readonly denied: readonly (StoredSubscription & { readonly reason: string })[] } => {
+  const keep: StoredSubscription[] = []
+  const denied: (StoredSubscription & { readonly reason: string })[] = []
+  for (const row of rows) {
+    let filters: unknown
+    try {
+      filters = JSON.parse(row.filters)
+    } catch {
+      denied.push({ ...row, reason: "error: stored subscription could not be restored" })
+      continue
+    }
+    const reason = Array.isArray(filters)
+      ? pGatedFilterDenied(filters, authByConnection.get(row.conn_id))
+      : "error: stored subscription could not be restored"
+    if (reason === undefined) keep.push(row)
+    else denied.push({ ...row, reason })
+  }
+  return { keep, denied }
+}
+
 /** A thread: its channel (`h` tag) and root event id. */
 export interface ThreadRef {
   readonly channel: string
