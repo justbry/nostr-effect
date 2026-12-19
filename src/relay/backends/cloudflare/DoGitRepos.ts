@@ -31,6 +31,35 @@ export class GitConflictError extends Error {
 /** A bad argument: answered 400, and a caller bug rather than a denial. */
 export class GitArgError extends Error {}
 
+export interface BackfillEntry {
+  readonly owner: string
+  readonly repo: string
+  readonly channel: string
+}
+
+export interface BackfillSkip {
+  readonly owner: string
+  readonly repo: string
+  readonly eventId: string
+  readonly reason:
+    | "invalid_pubkey"
+    | "no_d_tag"
+    | "no_channel_tag"
+    | "broken_channel_tag"
+    | "no_role"
+    | "channel_rebind"
+    | "name_taken"
+    | "name_contested"
+  readonly message: string
+}
+
+/** What the one-off binding backfill did: rows written, rows already there, announcements left unbound with the reason. */
+export interface BackfillResult {
+  readonly bound: readonly BackfillEntry[]
+  readonly alreadyBound: readonly BackfillEntry[]
+  readonly skipped: readonly BackfillSkip[]
+}
+
 export interface GitRepoRow {
   readonly owner: string
   readonly repo: string
@@ -57,6 +86,8 @@ export interface RefAlert {
 export interface GitRepos {
   get(owner: string, repo: string): GitRepoRow | undefined
   list(): readonly GitRepoRow[]
+  /** What {@link GitRepos.create} would do, writing nothing. Throws {@link GitConflictError} for a rebind or a taken name. */
+  check(owner: string, repo: string, channel: string): "created" | "exists"
   /** Writes the binding row and the name; idempotent for the same channel and owner. Throws {@link GitConflictError}. */
   create(owner: string, repo: string, channel: string, nowSec?: number): "created" | "exists"
   recordPublished(owner: string, repo: string, eventId: string, refs: Readonly<Record<string, string>>, nowSec?: number): void
@@ -69,6 +100,7 @@ export interface GitRepos {
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const ZERO_OID = /^0+$/
 const HEX64 = /^[0-9a-f]{64}$/
+const HEX40 = /^[0-9a-fA-F]{40}$/
 
 /** Most updates one `appendRefLog` call may carry. */
 export const MAX_LOG_UPDATES = 500
@@ -124,6 +156,21 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
       )
       .toArray()[0]?.new
 
+  const check = (owner: string, repo: string, channel: string): "created" | "exists" => {
+    const existing = get(owner, repo)
+    if (existing !== undefined) {
+      if (existing.channel !== channel) {
+        throw new GitConflictError("channel_rebind", "repo is bound to another channel; a rebind is refused")
+      }
+      return "exists"
+    }
+    const name = sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE d = ?", repo).toArray()[0]
+    if (name !== undefined && name.owner !== owner) {
+      throw new GitConflictError("name_taken", "repo name is already taken by another owner")
+    }
+    return "created"
+  }
+
   return {
     get,
     list: () =>
@@ -131,18 +178,10 @@ export const createGitRepos = (sql: SqlStorage): GitRepos => {
         .exec<RepoRow>("SELECT owner, d, channel, created FROM git_repos ORDER BY created ASC, owner ASC, d ASC")
         .toArray()
         .map(toRow),
+    check,
     create: (owner, repo, channel, nowSec = unixNow()) => {
-      const existing = get(owner, repo)
-      if (existing !== undefined) {
-        if (existing.channel !== channel) {
-          throw new GitConflictError("channel_rebind", "repo is bound to another channel; a rebind is refused")
-        }
-        return "exists"
-      }
+      if (check(owner, repo, channel) === "exists") return "exists"
       const name = sql.exec<{ owner: string }>("SELECT owner FROM git_repo_names WHERE d = ?", repo).toArray()[0]
-      if (name !== undefined && name.owner !== owner) {
-        throw new GitConflictError("name_taken", "repo name is already taken by another owner")
-      }
       if (name === undefined) {
         sql.exec("INSERT INTO git_repo_names (d, owner, created) VALUES (?, ?, ?)", repo, owner, nowSec)
       }
@@ -229,7 +268,7 @@ export const publishableRefs = (refs: Readonly<Record<string, string>>): Record<
   return out
 }
 
-/** Validates a `refs` argument; throws on anything but a plain object of strings. */
+/** Validates a `refs` argument; throws on anything but a plain object of 40-hex object ids (lowercased). */
 export const parseRefsArg = (refs: unknown): Record<string, string> => {
   if (typeof refs !== "object" || refs === null || Array.isArray(refs)) throw new GitArgError("refs must be an object of ref name to object id")
   const entries = Object.entries(refs as Record<string, unknown>)
@@ -237,7 +276,8 @@ export const parseRefsArg = (refs: unknown): Record<string, string> => {
   const out: Record<string, string> = {}
   for (const [name, oid] of entries) {
     if (typeof oid !== "string") throw new GitArgError(`ref ${name}: object id must be a string`)
-    out[name] = oid
+    if (!HEX40.test(oid)) throw new GitArgError(`ref ${name}: object id must be 40 hex characters`)
+    out[name] = oid.toLowerCase()
   }
   return out
 }

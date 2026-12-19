@@ -15,7 +15,7 @@
 import type { Admission, AttestationInput, Env } from "./NostrRelayDO.js"
 import type { RepoAccess } from "./DoGitAccess.js"
 import { isHexPubkey } from "./DoMembership.js"
-import { isActor, parseHeadArg, parseRefsArg, parseUpdatesArg, type RefUpdate } from "./DoGitRepos.js"
+import { isActor, type BackfillResult, parseHeadArg, parseRefsArg, parseUpdatesArg, type RefUpdate } from "./DoGitRepos.js"
 import { parseAllowedHosts, tenantKey } from "./Tenant.js"
 
 /** Path the Durable Object answers admission questions on. Never routable from outside. */
@@ -29,7 +29,9 @@ export const REPO_CREATED_PATH = "/__internal/git/repo-created"
 export const PUBLISH_REF_STATE_PATH = "/__internal/git/publish-ref-state"
 export const APPEND_REF_LOG_PATH = "/__internal/git/append-ref-log"
 export const LIST_BOUND_REPOS_PATH = "/__internal/git/list-bound-repos"
+export const BACKFILL_BINDINGS_PATH = "/__internal/git/backfill-bindings"
 export const GIT_CALL_PATHS: ReadonlySet<string> = new Set([
+  BACKFILL_BINDINGS_PATH,
   REPO_CREATED_PATH,
   PUBLISH_REF_STATE_PATH,
   APPEND_REF_LOG_PATH,
@@ -271,4 +273,18 @@ export const requestListBoundRepos = async (
   if (typeof args !== "object" || args === null) throw new Error("listBoundRepos: arguments required")
   const answer = (await callTenant(env, args.tenant, LIST_BOUND_REPOS_PATH, {}, "listBoundRepos")) as { repos: BoundRepo[] }
   return answer.repos
+}
+
+/**
+ * One-off: bind every kind 30617 the tenant's relay already holds, with the
+ * ingest's checks. Resolves what was bound, what already was, and what was
+ * skipped with the reason. Idempotent. Not on the create-only entrypoint and not
+ * reachable from the public Worker.
+ */
+export const requestBackfillBindings = async (
+  env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,
+  args: { readonly tenant: string }
+): Promise<BackfillResult> => {
+  if (typeof args !== "object" || args === null) throw new Error("backfillBindings: arguments required")
+  return (await callTenant(env, args.tenant, BACKFILL_BINDINGS_PATH, {}, "backfillBindings")) as BackfillResult
 }

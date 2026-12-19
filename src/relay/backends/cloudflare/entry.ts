@@ -10,9 +10,11 @@
 import { WorkerEntrypoint } from "cloudflare:workers"
 import type { Admission, Env } from "./NostrRelayDO.js"
 import type { RepoAccess } from "./DoGitAccess.js"
+import type { BackfillResult } from "./DoGitRepos.js"
 import {
   requestAdmission,
   requestAppendRefLog,
+  requestBackfillBindings,
   requestListBoundRepos,
   requestPublishRefState,
   requestRepoAccess,
@@ -65,6 +67,16 @@ export class RelayAuthority extends WorkerEntrypoint<Env> {
    */
   appendRefLog(args: AppendRefLogArgs): Promise<void> {
     return requestAppendRefLog(this.env, args)
+  }
+
+  /**
+   * One-off: write the binding row of every kind 30617 the relay already holds,
+   * with the ingest's checks (author role, name registry, rebind refusal).
+   * Resolves `{ bound, alreadyBound, skipped }`; a skipped announcement is listed
+   * with its reason and never bound. Idempotent.
+   */
+  backfillBindings(args: { readonly tenant: string }): Promise<BackfillResult> {
+    return requestBackfillBindings(this.env, args)
   }
 
   /** Every bound repo of the tenant with what was last published and last logged. */

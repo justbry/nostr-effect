@@ -44,6 +44,7 @@ import {
 import {
   ADMISSION_PATH,
   APPEND_REF_LOG_PATH,
+  BACKFILL_BINDINGS_PATH,
   GIT_CALL_PATHS,
   INTERNAL_HEADER,
   LIST_BOUND_REPOS_PATH,
@@ -51,11 +52,15 @@ import {
   REPO_ACCESS_PATH,
   REPO_CREATED_PATH,
 } from "./RelayAuthority.js"
-import { authorizeGitRead, KIND_REPO_STATE, resolveRepoBinding, type RepoAccess } from "./DoGitAccess.js"
+import { authorizeGitRead, KIND_REPO_ANNOUNCEMENT, KIND_REPO_STATE, resolveRepoBinding, type RepoAccess } from "./DoGitAccess.js"
 import {
   createGitRepos,
   GitArgError,
   GitConflictError,
+  type BackfillEntry,
+  type BackfillResult,
+  type BackfillSkip,
+  type GitConflict,
   isActor,
   parseHeadArg,
   parseRefsArg,
@@ -539,6 +544,148 @@ export class NostrRelayDO implements DurableObject {
     return e as { kind: number; pubkey: string; created_at: number; tags: string[][] }
   }
 
+  /**
+   * Why a git binding for `(owner, repo)` on `channel` must be refused, or
+   * undefined when it may be written. The one rule behind `repoCreated`, the
+   * 30617 ingest and the backfill: the author holds owner, admin or bot in the
+   * channel, the repo is not bound to another channel, no other owner holds the name.
+   */
+  private bindingRefusal(
+    owner: string,
+    repo: string,
+    channel: string
+  ): { code: "not_authorized" | GitConflict; message: string } | undefined {
+    const role = this.nip29.gitFacts.roleIn(channel, owner)
+    if (role !== "owner" && role !== "admin" && role !== "bot") {
+      return { code: "not_authorized", message: "the announcement author holds no owner, admin or bot role in the channel" }
+    }
+    try {
+      this.gitRepos.check(owner, repo, channel)
+    } catch (error) {
+      if (error instanceof GitConflictError) return { code: error.code, message: error.message }
+      throw error
+    }
+    return undefined
+  }
+
+  private asAnnouncement(event: unknown): { owner: string; repo: string; tags: readonly (readonly string[])[] } | undefined {
+    if (typeof event !== "object" || event === null) return undefined
+    const e = event as { kind?: unknown; pubkey?: unknown; tags?: unknown }
+    if (e.kind !== KIND_REPO_ANNOUNCEMENT || typeof e.pubkey !== "string" || !Array.isArray(e.tags)) return undefined
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return undefined
+    const tags = e.tags as readonly (readonly string[])[]
+    const repo = tags.find((t) => t[0] === "d")?.[1]
+    if (repo === undefined || repo === "") return undefined
+    return { owner: e.pubkey.toLowerCase(), repo, tags }
+  }
+
+  /**
+   * Refusal for a kind 30617 that names a channel (first `buzz-channel` tag): a
+   * broken tag, an author without a role there, a rebind of a bound repo to
+   * another channel, or a name another owner holds. Checked before the event is
+   * stored, so a refused announcement never replaces the original. A 30617 with
+   * no `buzz-channel` tag is plain NIP-34 and is not bound.
+   */
+  private announcementRefusal(event: unknown): string | undefined {
+    const a = this.asAnnouncement(event)
+    if (a === undefined) return undefined
+    const binding = resolveRepoBinding(a.tags)
+    if (binding.type === "not_bound") return undefined
+    if (binding.type === "broken") return "invalid: the first buzz-channel tag must carry a channel UUID"
+    const refusal = this.bindingRefusal(a.owner, a.repo, binding.channelId)
+    return refusal === undefined ? undefined : `blocked: ${refusal.code}: ${refusal.message}`
+  }
+
+  /**
+   * After a 30617 was accepted and stored: write its binding row from the live
+   * announcement, as `repoCreated` does. The pre-check already passed, so a
+   * refusal here (a race, or an older event that did not become the live one)
+   * writes nothing and is logged.
+   */
+  private bindAnnouncement(event: unknown): void {
+    const a = this.asAnnouncement(event)
+    if (a === undefined) return
+    const channel = this.liveChannel(a.owner, a.repo)
+    if (channel === undefined) return
+    try {
+      const refusal = this.bindingRefusal(a.owner, a.repo, channel)
+      if (refusal !== undefined) {
+        console.error(`git: 30617 for ${a.owner}/${a.repo} left unbound: ${refusal.code}`)
+        return
+      }
+      this.gitRepos.create(a.owner, a.repo, channel)
+    } catch (error) {
+      console.error(`git: binding ${a.owner}/${a.repo} failed: ${(error as Error).message}`)
+    }
+  }
+
+  /**
+   * One-off: bind every kind 30617 the relay already holds, owner taken from the
+   * event's pubkey, with the same checks as the ingest. Oldest first. A repo
+   * name wanted by more than one unbound owner is bound for none of them
+   * (`name_contested`): the order of `created_at` is the author's to choose, so
+   * it never decides who gets a name. Idempotent: a bound repo is counted, not rewritten.
+   */
+  private backfillBindings(): BackfillResult {
+    const bound: BackfillEntry[] = []
+    const alreadyBound: BackfillEntry[] = []
+    const skipped: BackfillSkip[] = []
+    const candidates = new Map<string, Set<string>>()
+    const rows = this.nip29.announcements()
+    const pending: { owner: string; repo: string; channel: string; eventId: string }[] = []
+    for (const a of rows) {
+      const owner = a.pubkey.toLowerCase()
+      const skip = (reason: BackfillSkip["reason"], message: string): void => {
+        skipped.push({ owner, repo: a.d, eventId: a.id, reason, message })
+      }
+      if (!/^[0-9a-f]{64}$/.test(owner)) {
+        skip("invalid_pubkey", "the announcement pubkey is not 64 hex")
+        continue
+      }
+      if (a.d === "") {
+        skip("no_d_tag", "the announcement has no d tag")
+        continue
+      }
+      const binding = resolveRepoBinding(a.tags)
+      if (binding.type === "not_bound") {
+        skip("no_channel_tag", "the announcement has no buzz-channel tag")
+        continue
+      }
+      if (binding.type === "broken") {
+        skip("broken_channel_tag", "the first buzz-channel tag does not carry a channel UUID")
+        continue
+      }
+      if (this.gitRepos.get(owner, a.d) === undefined) {
+        const owners = candidates.get(a.d) ?? new Set<string>()
+        owners.add(owner)
+        candidates.set(a.d, owners)
+      }
+      pending.push({ owner, repo: a.d, channel: binding.channelId, eventId: a.id })
+    }
+    for (const p of pending) {
+      const skip = (reason: BackfillSkip["reason"], message: string): void => {
+        skipped.push({ owner: p.owner, repo: p.repo, eventId: p.eventId, reason, message })
+      }
+      const row = this.gitRepos.get(p.owner, p.repo)
+      if (row !== undefined && row.channel === p.channel) {
+        alreadyBound.push({ owner: p.owner, repo: p.repo, channel: p.channel })
+        continue
+      }
+      if ((candidates.get(p.repo)?.size ?? 0) > 1 && row === undefined) {
+        skip("name_contested", "more than one owner announced this name and none is bound yet")
+        continue
+      }
+      const refusal = this.bindingRefusal(p.owner, p.repo, p.channel)
+      if (refusal !== undefined) {
+        skip(refusal.code === "not_authorized" ? "no_role" : refusal.code, refusal.message)
+        continue
+      }
+      this.gitRepos.create(p.owner, p.repo, p.channel)
+      bound.push({ owner: p.owner, repo: p.repo, channel: p.channel })
+    }
+    return { bound, alreadyBound, skipped }
+  }
+
   /** Refusal for a 9030/9031 event under enforcement; undefined when allowed or enforcement is off. */
   private membershipRefusal(event: unknown): string | undefined {
     if (!this.membership.enforced) return undefined
@@ -990,6 +1137,7 @@ export class NostrRelayDO implements DurableObject {
         }))
         return this.jsonResponse({ repos })
       }
+      if (path === BACKFILL_BINDINGS_PATH) return this.jsonResponse(this.backfillBindings())
       const owner = body["owner"]
       const repo = body["repo"]
       if (typeof owner !== "string" || !/^[0-9a-f]{64}$/.test(owner) || typeof repo !== "string" || repo === "") {
@@ -998,10 +1146,9 @@ export class NostrRelayDO implements DurableObject {
       if (path === REPO_CREATED_PATH) {
         const channel = this.liveChannel(owner, repo)
         if (channel === undefined) return this.jsonResponse({ error: "no live bound announcement" }, 409)
-        const authorRole = this.nip29.gitFacts.roleIn(channel, owner)
-        if (authorRole !== "owner" && authorRole !== "admin" && authorRole !== "bot") {
-          return this.jsonResponse({ error: "not_authorized", message: "the announcement author holds no owner, admin or bot role in the channel" }, 403)
-        }
+        const refusal = this.bindingRefusal(owner, repo, channel)
+        if (refusal?.code === "not_authorized") return this.jsonResponse({ error: refusal.code, message: refusal.message }, 403)
+        if (refusal !== undefined) return this.jsonResponse({ error: refusal.code, message: refusal.message }, 409)
         return this.jsonResponse({ ok: true, result: this.gitRepos.create(owner, repo, channel) })
       }
       if (path === PUBLISH_REF_STATE_PATH) {
@@ -1114,7 +1261,7 @@ export class NostrRelayDO implements DurableObject {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(400, "body must be a signed event object")
     }
-    const refusal = this.membershipRefusal(body) ?? this.banRefusal(body)
+    const refusal = this.membershipRefusal(body) ?? this.banRefusal(body) ?? this.announcementRefusal(body)
     if (refusal !== undefined) {
       const id = (body as { id?: unknown }).id
       return this.jsonResponse(
@@ -1133,6 +1280,7 @@ export class NostrRelayDO implements DurableObject {
     if (ok[2] && !ok[3].startsWith("duplicate:")) {
       this.applyMembershipEvent(body)
       this.applyBanEvent(body)
+      this.bindAnnouncement(body)
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
@@ -1296,6 +1444,7 @@ export class NostrRelayDO implements DurableObject {
         if (event !== undefined) {
           this.applyMembershipEvent(event)
           this.applyBanEvent(event)
+          this.bindAnnouncement(event)
           this.nip29.runWorkflows(event)
         }
       }
@@ -1341,7 +1490,7 @@ export class NostrRelayDO implements DurableObject {
       }
     }
     if (frame[0] === "EVENT") {
-      const reason = this.membershipRefusal(event) ?? this.banRefusal(event)
+      const reason = this.membershipRefusal(event) ?? this.banRefusal(event) ?? this.announcementRefusal(event)
       if (reason !== undefined) return ["OK", id, false, reason] as unknown as RelayMessage
     }
     return undefined

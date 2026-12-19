@@ -10,6 +10,7 @@ import {
   GIT_CALL_PATHS,
   isInternalPath,
   requestAppendRefLog,
+  requestBackfillBindings,
   requestListBoundRepos,
   requestPublishRefState,
   requestRepoAccess,
@@ -120,6 +121,26 @@ const announce = async (s: S, who: Uint8Array, channel: string, repo = "course",
   expect(res.accepted).toBe(true)
 }
 
+const plant = (s: S, who: Uint8Array, tags: string[][]): void => {
+  const event = finalizeEvent({ kind: 30617, created_at: clock++, tags, content: "" }, who)
+  const d = tags.find((t) => t[0] === "d")?.[1] ?? ""
+  s.main.sql.exec("DELETE FROM events WHERE pubkey = ? AND kind = 30617 AND d_tag = ?", event.pubkey, d)
+  s.main.sql.exec(
+    "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    event.id,
+    event.pubkey,
+    event.created_at,
+    event.kind,
+    JSON.stringify(event.tags),
+    event.content,
+    event.sig,
+    d
+  )
+}
+
+const plantAnnounce = (s: S, who: Uint8Array, channel: string, repo = "course", extra: string[][] = []): void =>
+  plant(s, who, [["d", repo], ["name", repo], ["buzz-channel", channel], ...extra])
+
 const channel = async (s: S, visibility = "open"): Promise<string> => {
   const ch = crypto.randomUUID()
   expect((await s.send(relayOwner, 9007, [["h", ch], ["name", "course"], ["visibility", visibility]])).accepted).toBe(true)
@@ -189,12 +210,12 @@ describe("repoCreated (create-only entrypoint)", () => {
   test("a repo with no live bound 30617 (missing, unbound, broken, deleted) throws and writes nothing", async () => {
     const s = setup()
     await expect(s.created()).rejects.toThrow("409")
-    await announce(s, author, "not-a-uuid", "bent")
+    plantAnnounce(s, author, "not-a-uuid", "bent")
     await s.send(author, 30617, [["d", "loose"]])
     await expect(s.created({ repo: "bent" })).rejects.toThrow("409")
     await expect(s.created({ repo: "loose" })).rejects.toThrow("409")
     const ch = await channel(s)
-    await announce(s, author, ch)
+    plantAnnounce(s, author, ch)
     expect((await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])).accepted).toBe(true)
     await expect(s.created()).rejects.toThrow("409")
     expect(rows(s, "git_repos")).toHaveLength(0)
@@ -207,7 +228,7 @@ describe("repoCreated (create-only entrypoint)", () => {
     await announce(s, author, ch)
     await s.created()
     expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
-    await announce(s, rival, ch)
+    plantAnnounce(s, rival, ch)
     await expect(s.created({ owner: pk(rival) })).rejects.toThrow("name_taken")
     expect(rows(s, "git_repos")).toHaveLength(1)
     expect(rows(s, "git_repo_names")).toMatchObject([{ d: "course", owner: pk(author) }])
@@ -222,7 +243,7 @@ describe("repoCreated (create-only entrypoint)", () => {
     await announce(s, author, ch)
     await s.created()
     const other = await channel(s)
-    await announce(s, author, other)
+    plantAnnounce(s, author, other)
     await expect(s.created()).rejects.toThrow("channel_rebind")
     expect(rows(s, "git_repos")).toMatchObject([{ channel: ch }])
   })
@@ -246,7 +267,7 @@ describe("repoCreated requires a channel role for the announcement author", () =
   test("a relay member who is not in the channel is denied and writes no binding row and no name row", async () => {
     const s = setup()
     const ch = await channel(s)
-    await announce(s, outsider, ch)
+    plantAnnounce(s, outsider, ch)
     await expect(s.created({ owner: pk(outsider) })).rejects.toThrow("403")
     writesNothing(s)
   })
@@ -254,10 +275,10 @@ describe("repoCreated requires a channel role for the announcement author", () =
   test("a plain member and a guest are denied", async () => {
     const s = setup()
     const ch = await channel(s)
-    await announce(s, member, ch)
+    plantAnnounce(s, member, ch)
     await expect(s.created({ owner: pk(member) })).rejects.toThrow("403")
     await joined(s, ch, rival, "guest")
-    await announce(s, rival, ch, "other")
+    plantAnnounce(s, rival, ch, "other")
     await expect(s.created({ owner: pk(rival), repo: "other" })).rejects.toThrow("403")
     writesNothing(s)
   })
@@ -279,7 +300,7 @@ describe("repoCreated requires a channel role for the announcement author", () =
   test("a squatter cannot take a name the real owner then claims", async () => {
     const s = setup()
     const ch = await channel(s)
-    await announce(s, outsider, ch, "wiki-ana")
+    plantAnnounce(s, outsider, ch, "wiki-ana")
     await expect(s.created({ owner: pk(outsider), repo: "wiki-ana" })).rejects.toThrow("403")
     await announce(s, author, ch, "wiki-ana")
     await s.created({ repo: "wiki-ana" })
@@ -292,9 +313,9 @@ describe("repoCreated requires a channel role for the announcement author", () =
     const ch = await channel(s)
     const elsewhere = await channel(s)
     expect((await s.send(relayOwner, 9001, [["h", elsewhere], ["p", pk(author)]])).accepted).toBe(true)
-    await announce(s, author, elsewhere)
+    plantAnnounce(s, author, elsewhere)
     await expect(s.created()).rejects.toThrow("403")
-    expect((await s.send(author, 30617, [["d", "two"], ["buzz-channel", "not-a-uuid"], ["buzz-channel", ch]])).accepted).toBe(true)
+    plant(s, author, [["d", "two"], ["buzz-channel", "not-a-uuid"], ["buzz-channel", ch]])
     await expect(s.created({ repo: "two" })).rejects.toThrow("409")
     writesNothing(s)
   })
@@ -303,7 +324,7 @@ describe("repoCreated requires a channel role for the announcement author", () =
 describe("repoAccess checks the binding row", () => {
   test("a repo with no binding row is null even when its 30617 is fine (fail closed)", async () => {
     const s = setup()
-    await announce(s, author, await channel(s))
+    plantAnnounce(s, author, await channel(s))
     expect(await s.access(admin)).toBeNull()
     await s.created()
     expect(await s.access(admin)).toMatchObject({ role: "admin" })
@@ -315,7 +336,7 @@ describe("repoAccess checks the binding row", () => {
     await announce(s, author, ch)
     await s.created()
     const other = await channel(s)
-    await announce(s, author, other)
+    plantAnnounce(s, author, other)
     expect(await s.access(admin)).toBeNull()
     expect(await s.access(relayOwner)).toBeNull()
     expect(rows(s, "git_repos")).toMatchObject([{ channel: ch }])
@@ -415,14 +436,14 @@ describe("publishRefState", () => {
   test("a repo with no binding row throws; null and nothing signed for a deleted or rebound 30617", async () => {
     const s = setup()
     const ch = await channel(s)
-    await announce(s, author, ch)
+    plantAnnounce(s, author, ch)
     await expect(s.publish()).rejects.toThrow("409") // announced, never created
     await s.created()
     await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])
     expect(await s.publish()).toBeNull()
     const s2 = await setupBound()
     const other = await channel(s2.s)
-    await announce(s2.s, author, other)
+    plantAnnounce(s2.s, author, other)
     expect(await s2.s.publish()).toBeNull()
     expect(await s.query({ kinds: [30618] })).toEqual([])
     expect(await s2.s.query({ kinds: [30618] })).toEqual([])
@@ -576,7 +597,7 @@ describe("listBoundRepos", () => {
     await s.created()
     await s.created({ repo: "moved" })
     await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])
-    await announce(s, author, await channel(s), "moved")
+    plantAnnounce(s, author, await channel(s), "moved")
     expect(await s.list()).toMatchObject([
       { repo: "course", live: false },
       { repo: "moved", live: false },
@@ -585,6 +606,326 @@ describe("listBoundRepos", () => {
 
   test("a tenant with no bound repos lists none", async () => {
     expect(await setup().list()).toEqual([])
+  })
+})
+
+describe("a 30617 binds the repo when the Durable Object accepts it", () => {
+  const joined = async (s: S, ch: string, who: Uint8Array, role?: string) =>
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(who)], ...(role === undefined ? [] : [["role", role]])])).accepted).toBe(true)
+  const live = async (s: S, who: Uint8Array, repo = "course") => {
+    const found = await s.query({ kinds: [30617], authors: [pk(who)], "#d": [repo] })
+    return found.map((e) => e.tags.find((t) => t[0] === "buzz-channel")?.[1])
+  }
+
+  test("an owner, an admin and a bot who announce are bound with no repoCreated call, and read at once", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const botKey = sk(9)
+    await joined(s, ch, botKey, "bot")
+    await announce(s, relayOwner, ch, "by-owner")
+    await announce(s, admin, ch, "by-admin")
+    await announce(s, botKey, ch, "by-bot")
+    expect(rows(s, "git_repos").map((r) => [r["owner"], r["d"], r["channel"]]).sort()).toEqual(
+      [
+        [pk(relayOwner), "by-owner", ch],
+        [pk(admin), "by-admin", ch],
+        [pk(botKey), "by-bot", ch],
+      ].sort()
+    )
+    expect(rows(s, "git_repo_names").map((r) => r["d"]).sort()).toEqual(["by-admin", "by-bot", "by-owner"])
+    expect(await s.access(member, { owner: pk(admin), repo: "by-admin" })).toMatchObject({ channelId: ch, role: "member" })
+    expect(await s.access(outsider, { owner: pk(admin), repo: "by-admin" })).toBeNull()
+  })
+
+  test("announcing the bound channel again is accepted and writes nothing new", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch)
+    const before = rows(s, "git_repos")
+    await announce(s, author, ch, "course", [["description", "second"]])
+    expect(rows(s, "git_repos")).toEqual(before)
+  })
+
+  test("a 30617 with no buzz-channel tag is plain NIP-34: accepted, never bound", async () => {
+    const s = setup()
+    expect((await s.send(outsider, 30617, [["d", "loose"]])).accepted).toBe(true)
+    expect(rows(s, "git_repos")).toEqual([])
+    expect(rows(s, "git_repo_names")).toEqual([])
+  })
+
+  test("no role in the channel (outsider, plain member, guest) is refused with a reason and writes nothing", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await joined(s, ch, rival, "guest")
+    for (const who of [outsider, member, rival]) {
+      const res = await s.send(who, 30617, [["d", "course"], ["buzz-channel", ch]])
+      expect(res.accepted).toBe(false)
+      expect(res.message).toContain("not_authorized")
+      expect(await s.query({ kinds: [30617], authors: [pk(who)] })).toEqual([])
+    }
+    expect(rows(s, "git_repos")).toEqual([])
+    expect(rows(s, "git_repo_names")).toEqual([])
+  })
+
+  test("the role is read in the channel the first valid tag names: a role in a later tag's channel is no role", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const elsewhere = await channel(s)
+    expect((await s.send(relayOwner, 9001, [["h", elsewhere], ["p", pk(author)]])).accepted).toBe(true)
+    const res = await s.send(author, 30617, [["d", "course"], ["buzz-channel", elsewhere], ["buzz-channel", ch]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("not_authorized")
+    expect(rows(s, "git_repos")).toEqual([])
+  })
+
+  test("a broken first buzz-channel tag is refused, even when a later tag is valid", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    for (const tags of [
+      [["d", "bent"], ["buzz-channel", "not-a-uuid"]],
+      [["d", "bent"], ["buzz-channel", "not-a-uuid"], ["buzz-channel", ch]],
+      [["d", "bent"], ["buzz-channel"]],
+    ]) {
+      const res = await s.send(author, 30617, tags)
+      expect(res.accepted).toBe(false)
+      expect(res.message).toContain("buzz-channel")
+    }
+    expect(await s.query({ kinds: [30617] })).toEqual([])
+    expect(rows(s, "git_repos")).toEqual([])
+  })
+
+  test("a rebind is refused and the stored original stays, still readable, with its row", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch)
+    const other = await channel(s)
+    const res = await s.send(author, 30617, [["d", "course"], ["buzz-channel", other], ["description", "moved"]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("channel_rebind")
+    expect(await live(s, author)).toEqual([ch])
+    expect(rows(s, "git_repos")).toMatchObject([{ channel: ch }])
+    expect(await s.access(admin)).toMatchObject({ channelId: ch })
+    expect(await s.access(relayOwner, { owner: pk(author) })).toMatchObject({ channelId: ch })
+  })
+
+  test("a name another owner holds is refused and the first owner keeps the name and the stored 30617", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch)
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
+    const res = await s.send(rival, 30617, [["d", "course"], ["buzz-channel", ch]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("name_taken")
+    expect(await s.query({ kinds: [30617], authors: [pk(rival)] })).toEqual([])
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "course", owner: pk(author) }])
+    expect(rows(s, "git_repos")).toHaveLength(1)
+    expect(await s.access(admin, { owner: pk(rival) })).toBeNull()
+  })
+
+  test("a deleted announcement keeps its row, so the name is still held and a rebind still refused", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch)
+    expect((await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])).accepted).toBe(true)
+    const other = await channel(s)
+    const res = await s.send(author, 30617, [["d", "course"], ["buzz-channel", other]])
+    expect(res.accepted).toBe(false)
+    expect(res.message).toContain("channel_rebind")
+    expect(rows(s, "git_repos")).toMatchObject([{ channel: ch }])
+  })
+
+  test("a refused role does not bind a later legitimate announcer's name away", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    expect((await s.send(outsider, 30617, [["d", "wiki-ana"], ["buzz-channel", ch]])).accepted).toBe(false)
+    await announce(s, author, ch, "wiki-ana")
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "wiki-ana", owner: pk(author) }])
+  })
+})
+
+describe("the WebSocket path binds and refuses like the HTTP bridge", () => {
+  type Frame = unknown[]
+  const connect = async (s: S, key: Uint8Array) => {
+    await s.query({ kinds: [0], limit: 1 })
+    const ws = { tags: [`conn_${pk(key).slice(0, 8)}`], sent: [] as Frame[], send: (m: string) => ws.sent.push(JSON.parse(m) as Frame), close: vi.fn() }
+    await s.main.relay.webSocketMessage(ws as never, JSON.stringify(["REQ", "probe", { kinds: [0], limit: 1 }]))
+    const challenge = ws.sent.find((f) => f[0] === "AUTH")?.[1] as string
+    const auth = finalizeEvent({ kind: 22242, created_at: Math.floor(Date.now() / 1000), tags: [["relay", `ws://${HOST}`], ["challenge", challenge]], content: "" }, key)
+    await s.main.relay.webSocketMessage(ws as never, JSON.stringify(["AUTH", auth]))
+    return ws
+  }
+  const publish30617 = async (s: S, ws: Awaited<ReturnType<typeof connect>>, key: Uint8Array, tags: string[][]) => {
+    const event = finalizeEvent({ kind: 30617, created_at: clock++, tags, content: "" }, key)
+    ws.sent.length = 0
+    await s.main.relay.webSocketMessage(ws as never, JSON.stringify(["EVENT", event]))
+    return ws.sent.find((f) => f[0] === "OK" && f[1] === event.id) as [string, string, boolean, string] | undefined
+  }
+
+  test("an admin's 30617 is bound; a rebind, a taken name, a broken tag and a no-role author are refused over the socket", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const other = await channel(s)
+    expect((await s.send(relayOwner, 9000, [["h", other], ["p", pk(author)], ["role", "admin"]])).accepted).toBe(true)
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
+    const ws = await connect(s, author)
+    expect((await publish30617(s, ws, author, [["d", "course"], ["buzz-channel", ch]]))?.[2]).toBe(true)
+    expect(rows(s, "git_repos")).toMatchObject([{ owner: pk(author), d: "course", channel: ch }])
+    const rebind = await publish30617(s, ws, author, [["d", "course"], ["buzz-channel", other]])
+    expect(rebind?.[2]).toBe(false)
+    expect(rebind?.[3]).toContain("channel_rebind")
+    const broken = await publish30617(s, ws, author, [["d", "bent"], ["buzz-channel", "nope"]])
+    expect(broken?.[2]).toBe(false)
+    const wsRival = await connect(s, rival)
+    const taken = await publish30617(s, wsRival, rival, [["d", "course"], ["buzz-channel", ch]])
+    expect(taken?.[2]).toBe(false)
+    expect(taken?.[3]).toContain("name_taken")
+    const wsOutsider = await connect(s, outsider)
+    const noRole = await publish30617(s, wsOutsider, outsider, [["d", "mine"], ["buzz-channel", ch]])
+    expect(noRole?.[2]).toBe(false)
+    expect(noRole?.[3]).toContain("not_authorized")
+    expect(rows(s, "git_repos")).toMatchObject([{ channel: ch }])
+    expect(rows(s, "git_repos")).toHaveLength(1)
+    expect((await s.query({ kinds: [30617] })).map((e) => e.pubkey)).toEqual([pk(author)])
+  })
+})
+
+describe("backfillBindings (one-off, for 30617s the relay held before ingest bound them)", () => {
+  const joined = async (s: S, ch: string, who: Uint8Array, role?: string) =>
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(who)], ...(role === undefined ? [] : [["role", role]])])).accepted).toBe(true)
+  const backfill = (s: S, ...tenant: unknown[]) => requestBackfillBindings(s.env, { tenant: tenant.length === 0 ? HOST : tenant[0] } as never)
+
+  const seeded = async () => {
+    const s = setup()
+    const ch = await channel(s)
+    const other = await channel(s)
+    const botKey = sk(9)
+    await joined(s, ch, botKey, "bot")
+    await joined(s, ch, rival, "guest")
+    plantAnnounce(s, author, ch, "good-admin")
+    plantAnnounce(s, relayOwner, ch, "good-owner")
+    plantAnnounce(s, botKey, ch, "good-bot")
+    plantAnnounce(s, outsider, ch, "no-role")
+    plantAnnounce(s, rival, ch, "guest-role")
+    plant(s, author, [["d", "bent"], ["buzz-channel", "not-a-uuid"], ["buzz-channel", ch]])
+    plant(s, author, [["d", "loose"]])
+    plantAnnounce(s, admin, ch, "shared")
+    plantAnnounce(s, author, ch, "moved")
+    return { s, ch, other, botKey }
+  }
+
+  test("binds the repos whose author holds a role, with the owner from the event pubkey", async () => {
+    const { s, ch, botKey } = await seeded()
+    const result = await backfill(s)
+    const boundRows = rows(s, "git_repos")
+    expect(boundRows.map((r) => [r["owner"], r["d"], r["channel"]]).sort()).toEqual(
+      [
+        [pk(author), "good-admin", ch],
+        [pk(relayOwner), "good-owner", ch],
+        [pk(botKey), "good-bot", ch],
+        [pk(admin), "shared", ch],
+        [pk(author), "moved", ch],
+      ].sort()
+    )
+    expect(result.bound.map((b) => b.repo).sort()).toEqual(["good-admin", "good-bot", "good-owner", "moved", "shared"])
+    expect(rows(s, "git_repo_names").map((r) => [r["d"], r["owner"]]).sort()).toEqual(
+      [["good-admin", pk(author)], ["good-owner", pk(relayOwner)], ["good-bot", pk(botKey)], ["shared", pk(admin)], ["moved", pk(author)]].sort()
+    )
+    expect(await s.access(member, { owner: pk(author), repo: "good-admin" })).toMatchObject({ channelId: ch })
+  })
+
+  test("skips and lists, with the reason, no role, a broken tag, no tag; none of them is bound", async () => {
+    const { s } = await seeded()
+    const result = await backfill(s)
+    const reasons = Object.fromEntries(result.skipped.map((k) => [k.repo, k.reason]))
+    expect(reasons).toEqual({
+      "no-role": "no_role",
+      "guest-role": "no_role",
+      bent: "broken_channel_tag",
+      loose: "no_channel_tag",
+    })
+    for (const k of result.skipped) {
+      expect(k.eventId).toMatch(/^[0-9a-f]{64}$/)
+      expect(k.message).not.toBe("")
+      expect(rows(s, "git_repos").some((r) => r["owner"] === k.owner && r["d"] === k.repo)).toBe(false)
+    }
+    expect(await s.access(admin, { owner: pk(outsider), repo: "no-role" })).toBeNull()
+  })
+
+  test("a name held by another owner and a repo bound to another channel are skipped, never rebound", async () => {
+    const { s, ch, other } = await seeded()
+    await backfill(s)
+    plantAnnounce(s, rival, ch, "shared")
+    expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(rival)], ["role", "admin"]])).accepted).toBe(true)
+    plantAnnounce(s, author, other, "moved")
+    const result = await backfill(s)
+    expect(result.skipped).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ owner: pk(rival), repo: "shared", reason: "name_taken" }),
+        expect.objectContaining({ owner: pk(author), repo: "moved", reason: "channel_rebind" }),
+      ])
+    )
+    expect(rows(s, "git_repo_names").find((r) => r["d"] === "shared")).toMatchObject({ owner: pk(admin) })
+    expect(rows(s, "git_repos").find((r) => r["d"] === "moved")).toMatchObject({ channel: ch })
+  })
+
+  test("two owners who both announced an unbound name: neither is bound, both are listed", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    plantAnnounce(s, author, ch, "dup")
+    plantAnnounce(s, admin, ch, "dup")
+    plantAnnounce(s, relayOwner, ch, "solo")
+    const result = await backfill(s)
+    expect(result.skipped.map((k) => [k.owner, k.repo, k.reason]).sort()).toEqual(
+      [[pk(author), "dup", "name_contested"], [pk(admin), "dup", "name_contested"]].sort()
+    )
+    expect(rows(s, "git_repos")).toMatchObject([{ d: "solo" }])
+    expect(rows(s, "git_repo_names").map((r) => r["d"])).toEqual(["solo"])
+  })
+
+  test("a contested name loses to an owner who already holds it", async () => {
+    const s = setup()
+    const ch = await channel(s)
+    await announce(s, author, ch, "dup")
+    plantAnnounce(s, admin, ch, "dup")
+    plantAnnounce(s, relayOwner, ch, "dup")
+    const result = await backfill(s)
+    expect(result.skipped.map((k) => k.reason)).toEqual(["name_contested", "name_contested"])
+    expect(rows(s, "git_repo_names")).toMatchObject([{ d: "dup", owner: pk(author) }])
+  })
+
+  test("running it twice changes nothing: the second run writes no row and lists the same skips", async () => {
+    const { s } = await seeded()
+    const first = await backfill(s)
+    const reposAfterFirst = rows(s, "git_repos")
+    const namesAfterFirst = rows(s, "git_repo_names")
+    const second = await backfill(s)
+    expect(rows(s, "git_repos")).toEqual(reposAfterFirst)
+    expect(rows(s, "git_repo_names")).toEqual(namesAfterFirst)
+    expect(second.bound).toEqual([])
+    expect(second.alreadyBound.map((b) => b.repo).sort()).toEqual(first.bound.map((b) => b.repo).sort())
+    expect(second.skipped).toEqual(first.skipped)
+  })
+
+  test("a relay with no 30617 backfills nothing; a missing tenant throws", async () => {
+    const s = setup()
+    expect(await backfill(s)).toEqual({ bound: [], alreadyBound: [], skipped: [] })
+    const { s: seed } = await seeded()
+    expect((await backfill(seed)).bound.length).toBeGreaterThan(0)
+    await expect(backfill(s, undefined)).rejects.toThrow("tenant required")
+  })
+
+  test("it is on the RelayAuthority entrypoint and its path is internal, never on the create-only entrypoint", async () => {
+    const source = readFileSync(join(import.meta.dirname, "entry.ts"), "utf8")
+    const creation = source.slice(source.indexOf("export class RepoCreation"))
+    const authority = source.slice(source.indexOf("export class RelayAuthority"), source.indexOf("export class RepoCreation"))
+    expect(authority).toContain("backfillBindings(")
+    expect(creation).not.toContain("backfill")
+    expect(GIT_CALL_PATHS.has("/__internal/git/backfill-bindings")).toBe(true)
+    const s = setup()
+    const res = await s.main.relay.fetch(
+      new Request(`http://${HOST}/__internal/git/backfill-bindings`, { method: "POST", headers: { "x-pubkey": pk(relayOwner) }, body: "{}" })
+    )
+    expect(res.status).not.toBe(200)
   })
 })
 
@@ -622,6 +963,15 @@ describe("argument parsers", () => {
     expect(parseHeadArg("ref: refs/heads/main")).toBe("refs/heads/main")
     expect(() => parseHeadArg("refs/tags/v1")).toThrow()
     expect(() => parseHeadArg(5)).toThrow()
+  })
+  test("parseRefsArg takes 40-hex object ids only, in either case, and lowercases them", () => {
+    expect(parseRefsArg({ "refs/heads/main": SHA_A })).toEqual({ "refs/heads/main": SHA_A })
+    expect(parseRefsArg({ "refs/heads/main": "ABCDEF0123".repeat(4) })).toEqual({ "refs/heads/main": "abcdef0123".repeat(4) })
+    expect(parseRefsArg({})).toEqual({})
+    for (const bad of ["a".repeat(64), "a".repeat(39), "a".repeat(41), "", "g".repeat(40), ` ${"a".repeat(39)}`, `${"a".repeat(40)}\n`, "0x" + "a".repeat(38)]) {
+      expect(() => parseRefsArg({ "refs/heads/main": bad })).toThrow("40 hex")
+    }
+    expect(() => parseRefsArg({ "refs/heads/ok": SHA_A, "refs/heads/bad": "a".repeat(64) })).toThrow("refs/heads/bad")
   })
   test("parseRefsArg and parseUpdatesArg reject non-objects and unequal oid lengths", () => {
     expect(() => parseRefsArg([])).toThrow()
