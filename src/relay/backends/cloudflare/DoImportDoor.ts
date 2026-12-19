@@ -2,14 +2,16 @@
  * The import door, Durable Object side. The Worker (DoImport.ts) has already
  * checked the token and the tenant; this file holds the routes.
  *
- *   GET  status        {phase, tenant, events, digest, members, bans, gitBindings, gitRepos, replaySkipped, channels, channelMembers}
+ *   GET  status        {phase, tenant, events, digest, members, bans, gitBindings, gitRepos, replaySkipped, channels, channelMembers,
+ *                      byKind, perChannel, closedWith?}
  *   POST reset         {confirm:"wipe-this-tenant"}; open phase only
  *   POST events        ndjson, at most 4 MiB and 2000 lines; raw INSERT OR IGNORE
  *   POST members       [{pubkey, role, added_at}]; upsert; owner rows refused
  *   POST bans          [{pubkey, expires_at, reason, actor, updated_at}]; upsert
  *   POST backfill-git  the existing backfillBindings
  *   POST close         {events, digest, members, bans, acceptReplaySkips?}; only when all four equal status,
- *                      and replaySkipped is 0 or acceptReplaySkips is true
+ *                      and replaySkipped is 0 or acceptReplaySkips is true. Compared on the rows as
+ *                      loaded; the object writes its own projections after the phase is closed.
  *   POST reopen        {confirm:"reopen-<tenant>"}; only when RELAY_IMPORT_REOPEN is the tenant
  *
  * Every call answers HTTP 200 JSON on success. Every write but `reopen` answers
@@ -27,6 +29,8 @@ import {
   MAX_CHUNK_BYTES,
   MAX_CHUNK_EVENTS,
   MAX_ROW_BYTES,
+  channelState,
+  kindCounts,
   tenantCounts,
   type TenantCounts,
   type WireEvent,
@@ -76,6 +80,9 @@ export const importAuthorized = (request: Request, token: string | undefined, ma
   return presented !== undefined && tokensEqual(presented, token)
 }
 
+/** `tenant_meta` key of the numbers a closed import was compared on. */
+const CLOSED_WITH_KEY = "import_closed_with"
+
 /** `tenant_meta` key of the phase. */
 export const IMPORT_PHASE_KEY = "import_phase"
 
@@ -122,7 +129,7 @@ export interface ImportDoorDeps {
    * so what the object replayed when it was constructed no longer matches them.
    * Called on `reset`, on `backfill-git` and on `close`.
    */
-  readonly rebuild: () => Promise<void>
+  readonly rebuild: (persistProjections: boolean) => Promise<void>
 }
 
 const LOADING_ROUTES: ReadonlySet<string> = new Set(["reset", "events", "members", "bans"])
@@ -212,6 +219,32 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     }
   }
 
+  /** The numbers an import is compared on. */
+  const compared = (s: ReturnType<typeof status>) => ({
+    tenant: s.tenant,
+    events: s.events,
+    digest: s.digest,
+    members: s.members,
+    bans: s.bans,
+    gitBindings: s.gitBindings,
+    gitRepos: s.gitRepos,
+    replaySkipped: s.replaySkipped,
+    channels: s.channels,
+    channelMembers: s.channelMembers,
+  })
+
+  /** Where the counts sit: events per kind, and members per channel (the manifest's `byKind` and `channelState.perChannel`). */
+  const breakdown = () => ({
+    byKind: kindCounts(sql),
+    perChannel: channelState(sql, deps.relayPubkey()).perChannel,
+  })
+
+  /** What the import closed with, kept after the object adds its own events. */
+  const closedWith = (): { closedWith?: unknown } => {
+    const row = sql.exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = ?", CLOSED_WITH_KEY).toArray()[0]
+    return row === undefined ? {} : { closedWith: JSON.parse(row.v) as unknown }
+  }
+
   const readJson = async (request: Request): Promise<unknown | Response> => {
     try {
       return JSON.parse(await request.text()) as unknown
@@ -234,7 +267,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     }
     // relay_meta is not in the list: it holds the relay's own signing key.
     deps.onWipe()
-    await deps.rebuild()
+    await deps.rebuild(false)
     return json({ ok: true, wiped })
   }
 
@@ -358,12 +391,12 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     }
     // The group state is replayed from the rows before they are compared and before
     // the tenant can be served: a projection it re-signs shows in the digest here.
-    await deps.rebuild()
+    await deps.rebuild(false)
     const got = status()
     const differences = (["events", "digest", "members", "bans"] as const)
       .filter((field) => want[field] !== got[field])
       .map((field) => ({ field, want: want[field], got: got[field] }))
-    if (differences.length > 0) return fail(409, "mismatch", { differences })
+    if (differences.length > 0) return fail(409, "mismatch", { differences, ...breakdown() })
     // Events the rebuild could not apply are state the tenant will not have: say so, and
     // close only when the operator, having read the log, accepts them.
     if (got.replaySkipped > 0 && body["acceptReplaySkips"] !== true) {
@@ -373,7 +406,22 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       })
     }
     setPhase(sql, "closed")
-    return json(status())
+    sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES (?, ?)", CLOSED_WITH_KEY, JSON.stringify(compared(got)))
+    // Only now does the object write the projections its replay implies (roles, a DM's
+    // channel, one a foreign export lacks): they are new state, not part of the rows compared.
+    let projectionError: string | undefined
+    try {
+      await deps.rebuild(true)
+    } catch (error) {
+      projectionError = (error as Error).message
+      console.error(`import: writing projections after close failed: ${projectionError}`)
+    }
+    return json({
+      ...compared(got),
+      phase: "closed",
+      afterProjections: compared(status()),
+      ...(projectionError === undefined ? {} : { projectionError }),
+    })
   }
 
   const reopen = async (request: Request): Promise<Response> => {
@@ -385,6 +433,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     if (body instanceof Response) return body
     if (!isRecord(body) || body["confirm"] !== `reopen-${tenant}`) return fail(400, `reopen needs {"confirm":"reopen-${tenant}"}`)
     setPhase(sql, "open")
+    sql.exec("DELETE FROM tenant_meta WHERE k = ?", CLOSED_WITH_KEY)
     deps.onWipe()
     return json(status())
   }
@@ -392,7 +441,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
   return {
     async handle(request, url) {
       const route = url.pathname.slice("/__import/".length)
-      if (request.method === "GET" && route === "status") return json(status())
+      if (request.method === "GET" && route === "status") return json({ ...status(), ...breakdown(), ...closedWith() })
       if (request.method !== "POST") return fail(404, "not found")
       if (route === "reopen") return reopen(request)
       const writes = new Map<string, (r: Request) => Promise<Response>>([
@@ -403,7 +452,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
         [
           "backfill-git",
           async () => {
-            await deps.rebuild()
+            await deps.rebuild(false)
             return json(deps.backfillGit())
           },
         ],

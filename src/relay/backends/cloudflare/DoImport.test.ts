@@ -148,6 +148,8 @@ describe("status", () => {
       replaySkipped: 0,
       channels: 0,
       channelMembers: 0,
+      byKind: {},
+      perChannel: {},
     })
   })
 
@@ -361,6 +363,8 @@ describe("close, and the phase after it", () => {
     expect(res.status).toBe(409)
     expect(await res.json()).toEqual({
       error: "mismatch",
+      byKind: { "1": 3 },
+      perChannel: {},
       differences: [
         { field: "events", want: 2, got: 3 },
         { field: "digest", want: "0".repeat(64), got: FIXTURE_DIGEST },
@@ -675,3 +679,134 @@ describe("close and events the group replay could not apply", () => {
     await ok(await post(clean, "close", { events: 3, digest: FIXTURE_DIGEST, members: 0, bans: 0 }))
   })
 })
+
+describe("close against an export that lacks what the relay writes at startup", () => {
+  const kindsOf = (made: MadeRelay): Record<string, number> => {
+    const out: Record<string, number> = {}
+    for (const r of made.sql.exec<{ kind: number; n: number }>("SELECT kind, COUNT(*) AS n FROM events GROUP BY kind").toArray()) out[String(r.kind)] = Number(r.n)
+    return out
+  }
+
+  /**
+   * An export shaped like Buzz's: channels with their creation, DM opens, and relay-signed
+   * 39000/39001/39002 for each channel but no 39003 (roles), no projections for one DM,
+   * and a channel whose projections survive without its creation events.
+   */
+  const buzzShapedExport = async () => {
+    const source = world()
+    const made = source.relayOf(HOST)
+    const base = Math.floor(Date.now() / 1000) - 500
+    let n = 0
+    const send = async (signer: Uint8Array, kind: number, tags: string[][], content = "") => {
+      const res = await made.relay.fetch(
+        new Request(`http://${HOST}/events`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pubkey": pk(signer) },
+          body: JSON.stringify(finalizeEvent({ kind, created_at: base + n++, tags, content }, signer)),
+        })
+      )
+      const body = (await res.json()) as { accepted?: boolean; message?: string }
+      expect(body.accepted, body.message).toBe(true)
+    }
+    const chans = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()]
+    for (const [i, ch] of chans.entries()) {
+      await send(relayOwner, 9007, [["h", ch], ["name", `c${i}`], ["visibility", i === 0 ? "private" : "open"]])
+      await send(relayOwner, 9000, [["h", ch], ["p", pk(member)]])
+      await send(member, 9, [["h", ch]], `hello ${i}`)
+    }
+    // two DMs, one opened twice
+    await send(relayOwner, 41010, [["p", pk(member)]])
+    await send(relayOwner, 41010, [["p", pk(member)]], "again")
+    await send(relayOwner, 41010, [["p", pk(author)]])
+
+    type Row = { id: string; pubkey: string; created_at: number; kind: number; tags: string; content: string; sig: string }
+    const rows = made.sql.exec<Row>("SELECT id, pubkey, created_at, kind, tags, content, sig FROM events").toArray()
+    const dmGroups = rows
+      .filter((r) => r.kind === 39000 && (JSON.parse(r.tags) as string[][]).some((t) => t[0] === "t" && t[1] === "dm"))
+      .map((r) => (JSON.parse(r.tags) as string[][]).find((t) => t[0] === "d")?.[1] as string)
+    const dOf = (r: Row) => (JSON.parse(r.tags) as string[][]).find((t) => t[0] === "d")?.[1]
+    const lastChannel = chans[2] as string
+    const kept = rows.filter((r) => {
+      if (r.kind === 39003) return false // Buzz does not project roles
+      if ([39000, 39001, 39002].includes(r.kind) && dOf(r) === dmGroups[0]) return false // one DM without projections
+      // the last channel keeps its projections and loses everything that created it
+      if (r.kind !== 39000 && r.kind !== 39001 && r.kind !== 39002 && (JSON.parse(r.tags) as string[][]).some((t) => t[0] === "h" && t[1] === lastChannel)) return false
+      return true
+    })
+    return { kept, dmGroups, lines: ndjson(kept.map((r) => ({ ...r, tags: JSON.parse(r.tags) }))), digest: buzzDigest(kept.map((r) => r.id)), count: kept.length, chans }
+  }
+
+  test("what the relay writes while it rebuilds does not break close, and is written after it", async () => {
+    const exported = await buzzShapedExport()
+    expect(exported.dmGroups.length).toBe(2)
+    const w = world()
+    const made = w.relayOf(HOST)
+    await ok(await post(w, "events", exported.lines))
+    const loaded = await status(w)
+    expect(loaded).toMatchObject({ events: exported.count, digest: exported.digest })
+
+    // the replay inspects the rows and writes nothing while the import is open
+    await ok(await post(w, "backfill-git", {}))
+    expect(await status(w)).toMatchObject({ events: exported.count, digest: exported.digest, replaySkipped: 0 })
+    expect(kindsOf(made)["39003"]).toBeUndefined()
+
+    // close compares the rows as loaded, then the object writes its derived events
+    const closed = await ok<Record<string, unknown>>(await post(w, "close", { events: exported.count, digest: exported.digest, members: 0, bans: 0 }))
+    expect(closed).toMatchObject({ phase: "closed", events: exported.count, digest: exported.digest })
+    const served = await status(w)
+    expect(served["events"] as number).toBeGreaterThan(exported.count)
+    expect(served).toMatchObject({ closedWith: { events: exported.count, digest: exported.digest } })
+    expect(kindsOf(made)["39003"]).toBeGreaterThan(0)
+  })
+
+  test("status breaks the numbers down by kind and by channel", async () => {
+    const exported = await buzzShapedExport()
+    const w = world()
+    await ok(await post(w, "events", exported.lines))
+    const s = await status(w)
+    const byKind = s["byKind"] as Record<string, number>
+    expect(byKind["39000"]).toBeGreaterThan(0)
+    expect(Object.values(byKind).reduce((a, b) => a + b, 0)).toBe(exported.count)
+    const perChannel = s["perChannel"] as Record<string, number>
+    expect(Object.keys(perChannel).length).toBe(s["channels"])
+    expect(Object.values(perChannel).reduce((a, b) => a + b, 0)).toBe(s["channelMembers"])
+  })
+
+  test("a mismatch names where the counts differ", async () => {
+    const exported = await buzzShapedExport()
+    const w = world()
+    await ok(await post(w, "events", exported.lines))
+    const res = await post(w, "close", { events: exported.count + 1, digest: exported.digest, members: 0, bans: 0 })
+    expect(res.status).toBe(409)
+    const body = (await res.json()) as { differences: unknown[]; byKind: Record<string, number>; perChannel: Record<string, number> }
+    expect(body.differences).toHaveLength(1)
+    expect(Object.values(body.byKind).reduce((a, b) => a + b, 0)).toBe(exported.count)
+    expect(Object.keys(body.perChannel).length).toBeGreaterThan(0)
+  })
+
+  test("an object that restarts while the import is open writes nothing; one that restarts after close does", async () => {
+    const exported = await buzzShapedExport()
+    const w = world()
+    const made = w.relayOf(HOST)
+    await ok(await post(w, "events", exported.lines))
+    const reborn = makeRelay({ RELAY_OWNER_PUBKEY: pk(relayOwner), RELAY_IMPORT_TOKEN: TOKEN }, made.sql)
+    expect(kindsOf(reborn)["39003"]).toBeUndefined()
+    expect(Number(made.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM events").toArray()[0]?.n)).toBe(exported.count)
+
+    // closed without the object's own write (as if it had failed), the next start writes them
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'closed')")
+    const afterClose = makeRelay({ RELAY_OWNER_PUBKEY: pk(relayOwner), RELAY_IMPORT_TOKEN: TOKEN }, made.sql)
+    expect(kindsOf(afterClose)["39003"]).toBeGreaterThan(0)
+  })
+
+  test("reopen forgets what the last close compared", async () => {
+    const exported = await buzzShapedExport()
+    const w = world({}, { RELAY_IMPORT_REOPEN: HOST })
+    await ok(await post(w, "events", exported.lines))
+    await ok(await post(w, "close", { events: exported.count, digest: exported.digest, members: 0, bans: 0 }))
+    expect(await status(w)).toHaveProperty("closedWith")
+    await ok(await post(w, "reopen", { confirm: `reopen-${HOST}` }))
+    expect(await status(w)).not.toHaveProperty("closedWith")
+  })
+})
+

@@ -768,10 +768,20 @@ const withDmTags = (
  * Build the host. Synchronous: the Durable Object SQLite store is synchronous,
  * so replay finishes before the constructor returns.
  */
+export interface DoNip29HostOptions {
+  /**
+   * Write the relay-signed 39000-39003 projections the replayed state implies (default
+   * true). The import door builds the host without it while an import is open: the rows
+   * are compared as loaded, and the object writes its own events only once they are closed.
+   */
+  readonly persistProjections?: boolean
+}
+
 export const createDoNip29Host = (
   sql: SqlStorage,
   eventStore: EventStore,
-  configuredKey?: string
+  configuredKey?: string,
+  options: DoNip29HostOptions = {}
 ): DoNip29Host => {
   const secretKey = loadOrCreateRelayKey(sql, configuredKey)
   const relayPubkey = getPublicKey(secretKey)
@@ -1013,7 +1023,7 @@ export const createDoNip29Host = (
       skipped(`relay: replay skipped group ${groupId}: no stored group creation, so no projections`)
       continue
     }
-    persistGroupProjections(groupId)
+    if (options.persistProjections !== false) persistGroupProjections(groupId)
   }
 
   // Thread summaries (kind:39005) are computed from stored events and pushed
