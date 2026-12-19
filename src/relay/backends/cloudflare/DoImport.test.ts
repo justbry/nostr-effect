@@ -146,6 +146,7 @@ describe("status", () => {
       gitBindings: 0,
       gitRepos: 0,
       replaySkipped: 0,
+      replaySeeded: 0,
       channels: 0,
       channelMembers: 0,
       byKind: {},
@@ -747,7 +748,8 @@ describe("close against an export that lacks what the relay writes at startup", 
 
     // the replay inspects the rows and writes nothing while the import is open
     await ok(await post(w, "backfill-git", {}))
-    expect(await status(w)).toMatchObject({ events: exported.count, digest: exported.digest, replaySkipped: 0 })
+    // the channel whose projections survive without its creation is seeded from them
+    expect(await status(w)).toMatchObject({ events: exported.count, digest: exported.digest, replaySkipped: 0, replaySeeded: 1 })
     expect(kindsOf(made)["39003"]).toBeUndefined()
 
     // close compares the rows as loaded, then the object writes its derived events

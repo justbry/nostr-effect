@@ -87,6 +87,32 @@ const rowToEvent = (row: EventRow): NostrEvent =>
     sig: row.sig,
   }) as NostrEvent
 
+/** One page of the `d` values of the stored events of `kind` by `pubkey`, ascending, after `after`. */
+export const dValuesOf = (sql: SqlStorage, kind: number, pubkey: string, after: string, limit: number): string[] =>
+  sql
+    .exec<{ d: string }>(
+      "SELECT DISTINCT d_tag AS d FROM events WHERE kind = ? AND pubkey = ? AND d_tag IS NOT NULL AND d_tag > ? ORDER BY d_tag LIMIT ?",
+      kind,
+      pubkey,
+      after,
+      limit
+    )
+    .toArray()
+    .map((r) => r.d)
+
+/** The newest stored event of `kind` by `pubkey` for `d`, or undefined. */
+export const newestByD = (sql: SqlStorage, kind: number, pubkey: string, d: string): NostrEvent | undefined => {
+  const row = sql
+    .exec<EventRow>(
+      "SELECT * FROM events WHERE kind = ? AND pubkey = ? AND d_tag = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      kind,
+      pubkey,
+      d
+    )
+    .toArray()[0]
+  return row === undefined ? undefined : rowToEvent(row)
+}
+
 interface ReplayRow extends EventRow {
   rid: number
 }
