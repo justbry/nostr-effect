@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite"
 import { describe, expect, test, vi } from "vite-plus/test"
 import { Effect } from "effect"
 import type { NostrEvent } from "../../../core/Schema.js"
+import { hexToBytes } from "@noble/hashes/utils"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { createDoNip29Host } from "./DoNip29Host.js"
 import { initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
@@ -33,9 +34,15 @@ const world = () => {
   const put = (signer: Uint8Array, kind: number, created_at: number, tags: string[][], content = ""): NostrEvent => {
     const event = finalizeEvent({ kind, created_at, tags, content }, signer) as unknown as NostrEvent
     Effect.runSync(store.storeEvent(event))
+    fillDTag(event)
     return event
   }
-  return { sql, store, put, host: () => createDoNip29Host(sql, store, relayKey) }
+  /** What the import door (and the store's parameterized write) do: `d_tag` of a 30000-39999 row. */
+  const fillDTag = (event: NostrEvent): void => {
+    if (event.kind < 30000 || event.kind >= 40000) return
+    sql.exec("UPDATE events SET d_tag = ? WHERE id = ?", event.tags.find((t) => t[0] === "d")?.[1] ?? "", event.id)
+  }
+  return { sql, store, put, fillDTag, host: () => createDoNip29Host(sql, store, relayKey) }
 }
 
 describe("group state replayed at startup", () => {
@@ -182,6 +189,150 @@ describe("events of one second replay in arrival order, creations first", () => 
     } finally {
       warn.mockRestore()
     }
+  })
+})
+
+describe("groups that exist only as relay-signed projections (Buzz channels with no creation event)", () => {
+  const relaySk = hexToBytes(relayKey)
+  const relayPk = getPublicKey(relaySk)
+  const admin = new Uint8Array(32).fill(7)
+  const late = new Uint8Array(32).fill(8)
+  const old = new Uint8Array(32).fill(9)
+  const pkOf = getPublicKey
+
+  const setup = () => {
+    const w = world()
+    /** A projection signed by `signer` (the relay key unless a test says otherwise). */
+    const project = (kind: number, groupId: string, at: number, tags: string[][] = [], signer = relaySk): NostrEvent =>
+      w.put(signer, kind, at, [["d", groupId], ...tags])
+    const note = (signer: Uint8Array, groupId: string, at: number, content = "hello"): NostrEvent => w.put(signer, 9, at, [["h", groupId]], content)
+    const ids = {
+      explicit: crypto.randomUUID(),
+      missingTags: crypto.randomUUID(),
+      open: crypto.randomUUID(),
+      noMembers: crypto.randomUUID(),
+      laterEvents: crypto.randomUUID(),
+    }
+    const T = BASE + 100
+    // 1. explicit private + closed, an admin and a member
+    project(39000, ids.explicit, T, [["name", "explicit"], ["private"], ["closed"]])
+    project(39001, ids.explicit, T, [["p", pkOf(admin), "", "admin"]])
+    project(39002, ids.explicit, T, [["p", pkOf(admin)], ["p", pkOf(member)]])
+    // 2. neither private/public nor open/closed: private and closed
+    project(39000, ids.missingTags, T, [["name", "no flags"]])
+    project(39002, ids.missingTags, T, [["p", pkOf(member)]])
+    // 3. public and open
+    project(39000, ids.open, T, [["name", "open"], ["public"], ["open"]])
+    project(39002, ids.open, T, [["p", pkOf(member)]])
+    // 4. a 39000 and nothing else: no members
+    project(39000, ids.noMembers, T, [["name", "empty"], ["private"], ["closed"]])
+    // 5. events after the projections apply on top; one before them is covered by them
+    project(39000, ids.laterEvents, T, [["name", "later"], ["private"], ["closed"]])
+    project(39002, ids.laterEvents, T, [["p", pkOf(member)]])
+    w.put(creator, 9000, T - 50, [["h", ids.laterEvents], ["p", pkOf(old)]]) // before: the projection is silent on `old`, so `old` is not a member
+    w.put(creator, 9000, T + 10, [["h", ids.laterEvents], ["p", pkOf(late)]])
+    w.put(creator, 9001, T + 20, [["h", ids.laterEvents], ["p", pkOf(member)]])
+    const notes = Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, note(admin, id, T + 30, k)])) as Record<keyof typeof ids, NostrEvent>
+    return { w, ids, notes, project, note, T }
+  }
+
+  test("the five groups are seeded from their projections, fail closed, and take later events on top", () => {
+    const { w, notes } = setup()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    try {
+      const host = w.host()
+      expect(host.replaySeeded).toBe(5)
+      expect(host.replaySkipped).toBe(0)
+      expect(warn).not.toHaveBeenCalled()
+      const reads = (n: NostrEvent, who: Uint8Array | undefined) => host.canRead(n, who === undefined ? undefined : pkOf(who))
+
+      expect(reads(notes.explicit, member)).toBe(true)
+      expect(reads(notes.explicit, admin)).toBe(true)
+      expect(reads(notes.explicit, outsider)).toBe(false)
+      expect(reads(notes.missingTags, member)).toBe(true)
+      expect(reads(notes.missingTags, outsider)).toBe(false) // no tag at all: private
+      expect(reads(notes.open, outsider)).toBe(true) // `public` is there
+      expect(reads(notes.noMembers, member)).toBe(false) // no 39002: no members
+      expect(reads(notes.noMembers, outsider)).toBe(false)
+      for (const n of Object.values(notes)) expect(host.canRead(n, host.relayPubkey)).toBe(true)
+
+      // the group with events on top: late was added, member removed, old (covered) never was one
+      expect(reads(notes.laterEvents, late)).toBe(true)
+      expect(reads(notes.laterEvents, member)).toBe(false)
+      expect(reads(notes.laterEvents, old)).toBe(false)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  test("the engine holds the admin role from 39001, and the relay is no member", () => {
+    const { w, ids } = setup()
+    w.host()
+    const [admins] = Effect.runSync(w.store.queryEvents([{ kinds: [39001], authors: [relayPk], "#d": [ids.explicit], limit: 1 } as never]))
+    const rows = (admins?.tags ?? []).filter((t) => t[0] === "p")
+    expect(rows.map((t) => t[1])).toEqual([pkOf(admin)])
+    expect(rows[0]).toContain("admin")
+    const [members] = Effect.runSync(w.store.queryEvents([{ kinds: [39002], authors: [relayPk], "#d": [ids.explicit], limit: 1 } as never]))
+    expect((members?.tags ?? []).filter((t) => t[0] === "p").map((t) => t[1]).sort()).toEqual([pkOf(admin), pkOf(member)].sort())
+  })
+
+  test("a projection that does not verify, or does not parse, leaves the group unseeded and counted", () => {
+    const { w, project } = setup()
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
+    const tamper = (event: NostrEvent): NostrEvent => {
+      const bad = { ...event, tags: [...event.tags, ["name", "forged"]] } as NostrEvent
+      return bad
+    }
+    const forged = crypto.randomUUID()
+    const forgedMembers = crypto.randomUUID()
+    const badPubkey = crypto.randomUUID()
+    try {
+      // 39000 with a changed tag but the old id and signature
+      const meta = project(39000, forged, BASE + 100, [["private"]])
+      Effect.runSync(w.store.deleteEvent(meta.id as never))
+      Effect.runSync(w.store.storeEvent(tamper(meta)))
+      w.fillDTag(meta)
+      const forgedNote = w.put(admin, 9, BASE + 130, [["h", forged]], "x")
+      // a good 39000 and a tampered 39002
+      project(39000, forgedMembers, BASE + 100, [["private"]])
+      const mem = project(39002, forgedMembers, BASE + 100, [["p", pkOf(member)]])
+      Effect.runSync(w.store.deleteEvent(mem.id as never))
+      Effect.runSync(w.store.storeEvent(tamper(mem)))
+      w.fillDTag(mem)
+      // a good 39000 and a 39002 naming something that is not a pubkey
+      project(39000, badPubkey, BASE + 100, [["private"]])
+      project(39002, badPubkey, BASE + 100, [["p", "not-a-key"]])
+      const before = vi.mocked(warn).mock.calls.length
+      const host = w.host()
+      // the five Buzz groups of setup() are seeded; these three are not, each reported once
+      expect(host.replaySeeded).toBe(5)
+      expect(host.replaySkipped).toBe(3)
+      expect(warn.mock.calls.length - before).toBe(3)
+      expect(host.canRead(forgedNote, pkOf(member))).toBe(false)
+      expect(host.canRead(forgedNote, pkOf(admin))).toBe(false)
+      expect(host.canRead(forgedNote, host.relayPubkey)).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  test("only the relay key's projections count, and a group with a stored creation is not seeded", () => {
+    const w = world()
+    const foreign = crypto.randomUUID()
+    const created = crypto.randomUUID()
+    // a 39000 signed by someone else is nobody's word for a group
+    w.put(outsider, 39000, BASE + 100, [["d", foreign], ["public"], ["open"]])
+    const foreignNote = w.put(outsider, 9, BASE + 110, [["h", foreign]], "x")
+    // a group with its creation: its stale projections (naming an outsider) are not used
+    w.put(creator, 9007, BASE, [["h", created], ["name", "real"], ["visibility", "private"]])
+    w.put(relaySk, 39000, BASE + 100, [["d", created], ["public"], ["open"]])
+    w.put(relaySk, 39002, BASE + 100, [["d", created], ["p", pkOf(outsider)]])
+    const createdNote = w.put(creator, 9, BASE + 110, [["h", created]], "x")
+    const host = w.host()
+    expect(host.replaySeeded).toBe(0)
+    expect(host.canRead(foreignNote, pkOf(outsider))).toBe(false)
+    expect(host.canRead(createdNote, pkOf(outsider))).toBe(false)
+    expect(host.canRead(createdNote, pkOf(creator))).toBe(true)
   })
 })
 

@@ -119,6 +119,8 @@ export interface ImportDoorDeps {
   readonly reopenTenant: string | undefined
   /** What the last rebuild of group state could not apply (events refused, groups never created). */
   readonly replaySkipped: () => number
+  /** Groups the last rebuild seeded from their relay-signed projections (no creation event is stored). */
+  readonly replaySeeded: () => number
   /** The existing `backfillBindings`, run on group state rebuilt from the rows just imported. */
   readonly backfillGit: () => BackfillResult
   /** Called after `reset`, so state derived from the events (a running backup) is dropped. */
@@ -202,7 +204,7 @@ export interface ImportDoor {
 export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
   const { sql } = deps
 
-  const status = (): TenantCounts & { phase: ImportPhase; tenant: string; replaySkipped: number } => {
+  const status = (): TenantCounts & { phase: ImportPhase; tenant: string; replaySkipped: number; replaySeeded: number } => {
     const counts = tenantCounts(sql, deps.relayPubkey())
     return {
       phase: getPhase(sql),
@@ -214,6 +216,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       gitBindings: counts.gitBindings,
       gitRepos: counts.gitRepos,
       replaySkipped: deps.replaySkipped(),
+      replaySeeded: deps.replaySeeded(),
       channels: counts.channels,
       channelMembers: counts.channelMembers,
     }
@@ -229,6 +232,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     gitBindings: s.gitBindings,
     gitRepos: s.gitRepos,
     replaySkipped: s.replaySkipped,
+    replaySeeded: s.replaySeeded,
     channels: s.channels,
     channelMembers: s.channelMembers,
   })
