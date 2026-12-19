@@ -9,7 +9,7 @@
  *
  * Optional env, read at deploy/dev time: RELAY_URLS, AUTH_REQUIRED,
  * DEV_PUBKEY_HEADER (dev only), RELAY_NAME, RELAY_DESCRIPTION, RELAY_PUBKEY,
- * RELAY_CONTACT, MEDIA_MAX_BYTES, RELAY_PRIVATE_KEY (bound as a secret, never logged).
+ * RELAY_CONTACT, MEDIA_MAX_BYTES, REQUIRE_RELAY_MEMBERSHIP, RELAY_OWNER_PUBKEY, RELAY_PRIVATE_KEY (bound as a secret, never logged).
  */
 import * as Alchemy from "alchemy"
 import * as Cloudflare from "@alchemy.run/cloudflare"
@@ -68,7 +68,7 @@ export default Alchemy.Stack(
         RELAY_NAME: process.env.RELAY_NAME ?? "nostr-effect relay",
         RELAY_DESCRIPTION: process.env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
         ...relayKey,
-        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES"]),
+        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES", "REQUIRE_RELAY_MEMBERSHIP", "RELAY_OWNER_PUBKEY"]),
       },
     })
     return { url: relay.url }
