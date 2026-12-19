@@ -298,7 +298,10 @@ describe("9005 delete-event", () => {
     for (const who of ["member", "outsider"] as const) {
       const r = h.submit(who, 9005, [["h", ch], ["e", note.id]])
       expect(r.accepted).toBe(false)
-      expect(r.reason).toContain("event author or channel owner/admin")
+      // A member can read the note, so the older sentence is safe; an outsider gets
+      // the non-revealing denial Buzz's e2e_author_only_deletion requires.
+      if (who === "member") expect(r.reason).toContain("event author or channel owner/admin")
+      else expect(r.reason).toBe("invalid: deletion target not found or not deletable by you")
     }
     expect(exists(h, note.id)).toBe(true)
   })

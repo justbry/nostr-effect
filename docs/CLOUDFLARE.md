@@ -433,6 +433,8 @@ hex only, owner must differ from agent, bad conditions or two tags mean no crede
   never added to `relay_members`. Removing the owner closes the agent's sockets, and a wake keeps a virtual member only
   while the owner it attested is still a member and the flag is on.
 
+**Bans and invites.** A banned key (or one whose attested owner is banned) can neither mint (`POST /api/invites`) nor claim (`POST /api/invites/claim`) an invite: both answer 403 `blocked: you are banned from this community`. Claims otherwise work for non-members, so the ban check there is by key and stored or presented owner, not by membership.
+
 **Calling the gate from the git gateway.** `entry.ts` (the Worker module Alchemy bundles) exports a named
 `RelayAuthority` WorkerEntrypoint with `admission({ tenant, pubkey, authTag?, authCreatedAt? })`. Bind it from the
 gateway Worker as a service binding with `entrypoint: "RelayAuthority"`; it has no HTTP route. `tenant` is the request

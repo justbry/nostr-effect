@@ -346,6 +346,25 @@ describe("banning with membership on", () => {
   })
 })
 
+describe("banning and invites", () => {
+  test("a banned key can neither claim nor mint an invite; unban lets the claim through", async () => {
+    const { relay } = makeRelay({ REQUIRE_RELAY_MEMBERSHIP: "true" })
+    const minted = await callNip98(relay, "/api/invites", ownerSk, {})
+    expect(minted.status).toBe(200)
+    const { code } = (await minted.json()) as { code: string }
+    await ban(relay, ownerSk, outsiderSk)
+    const refused = await callNip98(relay, "/api/invites/claim", outsiderSk, { code })
+    expect(refused.status).toBe(403)
+    expect(await refused.json()).toEqual(BANNED_BODY)
+    await unban(relay, ownerSk, outsiderSk)
+    const joined = await callNip98(relay, "/api/invites/claim", outsiderSk, { code })
+    expect(joined.status).toBe(200)
+    expect(await joined.json()).toMatchObject({ status: "joined" })
+    await ban(relay, ownerSk, outsiderSk)
+    expect((await callNip98(relay, "/api/invites", outsiderSk, {})).status).toBe(403)
+  })
+})
+
 describe("banning over WebSocket", () => {
   test("AUTH from a banned key is refused with the ban message", async () => {
     const { relay, sockets } = makeRelay()
