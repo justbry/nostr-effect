@@ -48,6 +48,19 @@ import { matchesFilter } from "../../core/FilterMatcher.js"
 import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
 import {
+  DM_HIDE_KIND,
+  DM_VISIBILITY_KIND,
+  dmChannelIdOf,
+  dmHideInvalid,
+  dmOpenInvalid,
+  makeDmHiddenStore,
+  namesDmWithDTag,
+  nextSnapshotTime,
+  snapshotReadableBy,
+  visibilitySnapshotTemplate,
+} from "./DoDirectMessages.js"
+import { threadAncestryInvalid } from "./DoThreadAncestry.js"
+import {
   AUTHOR_ONLY_KINDS,
   checkDeletion,
   checkEdit,
@@ -66,7 +79,6 @@ const AGENT_PROFILE_KIND = 10100
 
 /** Buzz DM open: a private two-or-more party channel named by the event's `d` tag. */
 export const DM_OPEN_KIND = 41010
-const MAX_DM_PARTICIPANTS = 50
 
 /** NIP-42 AUTH is a protocol message, never a stored event. */
 const AUTH_KIND = 22242
@@ -82,7 +94,7 @@ const THREAD_WINDOW_BOUNDS_KIND = 39007
 /** Kinds only the relay's own key may publish (membership, notification and overlay state). */
 const RELAY_SIGNED_ONLY_KINDS = new Set<number>([
   8000, 8001, 8002, 8003, 13534, 13535, 44100, 44101,
-  THREAD_SUMMARY_KIND, WINDOW_BOUNDS_KIND, THREAD_WINDOW_BOUNDS_KIND,
+  THREAD_SUMMARY_KIND, WINDOW_BOUNDS_KIND, THREAD_WINDOW_BOUNDS_KIND, DM_VISIBILITY_KIND,
 ])
 
 /** Chat kinds that must name a group with an `h` tag. */
@@ -114,7 +126,7 @@ export const MEMBER_REMOVED_KIND = 44101
 /** NIP-59 gift wrap: NIP-17 private DMs ride in it, readable only by the p-tagged recipient. */
 export const GIFT_WRAP_KIND = 1059
 /** Kinds whose readers must name themselves in `#p` (Buzz P_GATED_KINDS subset served here). */
-const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND, GIFT_WRAP_KIND])
+const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND, GIFT_WRAP_KIND, DM_VISIBILITY_KIND])
 
 interface ReqFilter {
   readonly kinds?: readonly number[]
@@ -125,7 +137,8 @@ interface ReqFilter {
 /**
  * Buzz rule: a filter that can match a p-gated kind (explicit kind, or no
  * `kinds` at all) must carry a non-empty `#p` whose every value is the
- * authenticated pubkey. A non-empty `ids` list exempts the filter. Returns a
+ * authenticated pubkey. A non-empty `ids` list exempts the filter, except one
+ * that names kind:30622. Returns a
  * CLOSED reason, or undefined when allowed.
  */
 export const pGatedFilterDenied = (
@@ -137,7 +150,10 @@ export const pGatedFilterDenied = (
     const canMatch =
       !Array.isArray(filter.kinds) || filter.kinds.some((k) => P_GATED_KINDS.has(k))
     if (!canMatch) continue
-    if (Array.isArray(filter.ids) && filter.ids.length > 0) continue
+    // A relay-signed snapshot's id is not author-bound, so naming its kind
+    // loses the `ids` exemption (a kindless `ids` lookup is gated per result).
+    const namesSnapshot = Array.isArray(filter.kinds) && filter.kinds.includes(DM_VISIBILITY_KIND)
+    if (!namesSnapshot && Array.isArray(filter.ids) && filter.ids.length > 0) continue
     const p = filter["#p"]
     const ok =
       authedPubkey !== undefined &&
@@ -260,6 +276,8 @@ export interface DoNip29Host {
    * first attestation for an agent wins; later ones are ignored.
    */
   readonly recordOwnerAttestation: (authEvent: NostrEvent) => void
+  /** Whether a live (not deleted) group with this id exists. */
+  readonly hasGroup: (groupId: string) => boolean
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
   /**
@@ -342,15 +360,14 @@ const BUZZ_KINDS = new Set<number>([
   GROUP_LEAVE_REQUEST_KIND,
 ])
 /** Kinds authorized by this file's own rules instead of the engine's permission table. */
-const ENGINE_SKIPPED_KINDS = new Set<number>([...BUZZ_KINDS, GROUP_DELETE_EVENT_KIND, DM_OPEN_KIND])
-const HEX_64 = /^[0-9a-f]{64}$/
+const ENGINE_SKIPPED_KINDS = new Set<number>([...BUZZ_KINDS, GROUP_DELETE_EVENT_KIND, DM_OPEN_KIND, DM_HIDE_KIND])
 
 const tagValue = (event: { readonly tags: readonly (readonly string[])[] }, name: string): string | undefined =>
   event.tags.find((t) => t[0] === name && t[1])?.[1]
 
-/** The group an event acts on: a DM names itself with `d`, everything else with `h`. */
+/** The group an event acts on: a DM open names (or derives) its DM, everything else uses `h`. */
 const groupIdOf = (event: NostrEvent): string | undefined =>
-  event.kind === DM_OPEN_KIND ? tagValue(event, "d") : getHTag(event)
+  event.kind === DM_OPEN_KIND ? dmChannelIdOf(event) : getHTag(event)
 
 const isElevated = (role: string | undefined): boolean => (RANK[role ?? ""] ?? 0) >= 2
 
@@ -520,29 +537,31 @@ const deleteRules = (
   return undefined
 }
 
-/** kind:41010 DM open: `d` names the DM, each `p` is a participant. */
+/**
+ * kind:41010 DM open. Buzz derives the DM from its participants, so opening an
+ * existing DM is accepted (it re-opens it); only the `d`-named form refuses a reuse.
+ */
 const dmOpenRules = (
   engine: GroupPolicyEngine,
   event: NostrEvent,
   channelAddPolicy: (pubkey: string) => string | undefined
 ): Verdict | undefined => {
-  const id = tagValue(event, "d")
-  if (id === undefined) return { reject: "invalid: DM open requires a d tag" }
-  const participants = getPTags(event)
-  if (participants.length === 0) return { reject: "invalid: kind requires a p tag" }
-  if (participants.length > MAX_DM_PARTICIPANTS || participants.some((p) => !HEX_64.test(p))) {
-    return { reject: "invalid: DM participants must be at most 50 hex pubkeys" }
-  }
+  const invalid = dmOpenInvalid(event)
+  if (invalid !== undefined) return { reject: invalid }
+  const id = dmChannelIdOf(event)
+  const existing = engine.getGroup(id)
+  const exists = existing !== undefined && !existing.deleted
   // Opening a DM adds everyone named, so a target's `channel_add_policy` limits it like a 9000.
-  for (const target of participants) {
-    if (target === event.pubkey) continue
-    const policy = channelAddPolicy(target)
-    if (policy === "nobody" || policy === "owner_only") {
-      return { reject: `policy:${policy}: target does not accept being added by others` }
+  if (!exists) {
+    for (const target of getPTags(event)) {
+      if (target === event.pubkey) continue
+      const policy = channelAddPolicy(target)
+      if (policy === "nobody" || policy === "owner_only") {
+        return { reject: `policy:${policy}: target does not accept being added by others` }
+      }
     }
   }
-  const existing = engine.getGroup(id)
-  if (existing && !existing.deleted) return { reject: "duplicate: DM already exists" }
+  if (exists && namesDmWithDTag(event)) return { reject: "duplicate: DM already exists" }
   return undefined
 }
 
@@ -596,9 +615,12 @@ const normalizeMetadataEvent = (engine: GroupPolicyEngine, event: NostrEvent): N
 /** Apply a stored Buzz-shaped group event to the engine. Returns an error message on failure. */
 const applyBuzzEvent = (engine: GroupPolicyEngine, event: NostrEvent): string | undefined => {
   const groupId = groupIdOf(event)
-  if (groupId === undefined) return event.kind === DM_OPEN_KIND ? "missing d tag" : "missing h tag"
+  if (groupId === undefined) return "missing h tag"
 
   if (event.kind === DM_OPEN_KIND) {
+    // Re-opening a DM that exists changes no membership.
+    const existing = engine.getGroup(groupId)
+    if (existing && !existing.deleted) return undefined
     const decision = engine.createGroup({
       id: groupId,
       creatorPubkey: event.pubkey,
@@ -691,7 +713,7 @@ const withDmTags = (
   const group = engine.getGroup(groupId)
   if (!group) return template
   const tags: string[][] = template.tags.map((t) => [...t])
-  tags.push(["t", "dm"])
+  tags.push(["hidden"], ["t", "dm"])
   for (const member of group.members.values()) tags.push(["p", member.pubkey])
   return { ...template, tags }
 }
@@ -731,6 +753,7 @@ export const createDoNip29Host = (
 
   // DM groups (kind:41010), so their metadata can carry the `t=dm` and `p` tags.
   const dmGroups = new Set<string>()
+  const dmHidden = makeDmHiddenStore(sql)
 
   const persistGroupProjections = (groupId: string): void => {
     const existing = run(
@@ -845,6 +868,29 @@ export const createDoNip29Host = (
   }
 
   const pending: NostrEvent[] = []
+
+  /**
+   * Re-sign the viewer's NIP-DV snapshot from their hidden set. Best effort
+   * like Buzz's: the command already succeeded, so a failure here is logged.
+   */
+  const publishDmSnapshot = (viewer: string): void => {
+    try {
+      const [prior] = run(
+        eventStore.queryEvents([
+          { authors: [relayPubkey], kinds: [DM_VISIBILITY_KIND], "#d": [viewer], limit: 1 } as never,
+        ])
+      )
+      const createdAt = nextSnapshotTime(Math.floor(Date.now() / 1000), prior?.created_at)
+      const event = finalizeEvent(
+        visibilitySnapshotTemplate(viewer, dmHidden.hiddenFor(viewer), createdAt),
+        secretKey
+      ) as unknown as NostrEvent
+      const result = run(eventStore.storeParameterizedReplaceableEvent(event, viewer))
+      if (result.stored) pending.push(event)
+    } catch (error) {
+      console.error("relay: DM visibility snapshot failed", error)
+    }
+  }
   const emitNotification = (
     kind: number,
     type: "member_added" | "member_removed",
@@ -1011,6 +1057,8 @@ export const createDoNip29Host = (
   const evaluate = (event: NostrEvent): Verdict | undefined => {
     const malformed = validateSharedGatedEnvelope(event)
     if (malformed !== undefined) return { reject: malformed }
+    const badThread = threadAncestryInvalid(event, (id) => lookupEvent(id))
+    if (badThread !== undefined) return { reject: badThread }
     if (BUZZ_KINDS.has(event.kind)) return buzzRules(bundle.engine, event, channelAddPolicy)
     if (event.kind === GROUP_DELETE_EVENT_KIND) {
       // The guard decides who may redact (author, channel admin, the author's
@@ -1027,6 +1075,14 @@ export const createDoNip29Host = (
       return deleteRules(bundle.engine, event, lookupEvent)
     }
     if (event.kind === DM_OPEN_KIND) return dmOpenRules(bundle.engine, event, channelAddPolicy)
+    if (event.kind === DM_HIDE_KIND) {
+      const invalid = dmHideInvalid(event, (channelId) => {
+        const group = bundle.engine.getGroup(channelId)
+        if (!group || group.deleted) return undefined
+        return { isMember: group.members.has(event.pubkey), isDm: dmGroups.has(channelId) }
+      })
+      return invalid === undefined ? undefined : { reject: invalid }
+    }
     if (event.kind === GROUP_JOIN_REQUEST_KIND) return joinRules(bundle.engine, event)
     return undefined
   }
@@ -1099,6 +1155,7 @@ export const createDoNip29Host = (
     // Author-only kinds, and deletions of them, never reach another reader.
     if (!isReadableBy(event, viewer)) return false
     if (isUnsharedForeign(event, viewer)) return false
+    if (!snapshotReadableBy(event, viewer)) return false
     const groupId = (PROJECTION_KINDS as readonly number[]).includes(event.kind)
       ? tagValue(event, "d")
       : groupIdOf(event)
@@ -1139,12 +1196,23 @@ export const createDoNip29Host = (
             }),
         })
       }
+      if (event.kind === DM_HIDE_KIND) {
+        const channelId = getHTag(event)
+        if (channelId === undefined) return Effect.void
+        dmHidden.hide(channelId, event.pubkey)
+        publishDmSnapshot(event.pubkey)
+        return Effect.void
+      }
       const groupId = groupIdOf(event)
       if (groupId === undefined || !REGENERATE_KINDS.has(event.kind)) return Effect.void
       const before = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
       const failure = applyBuzzEvent(bundle.engine, event)
       if (failure === undefined) {
-        if (event.kind === DM_OPEN_KIND) dmGroups.add(groupId)
+        if (event.kind === DM_OPEN_KIND) {
+          dmGroups.add(groupId)
+          // Re-opening a DM the sender hid brings it back, so the snapshot drops it.
+          if (dmHidden.unhide(groupId, event.pubkey)) publishDmSnapshot(event.pubkey)
+        }
         const after = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
         if (event.kind !== GROUP_CREATE_GROUP_KIND) {
           for (const pubkey of after) {
@@ -1188,6 +1256,10 @@ export const createDoNip29Host = (
   return {
     relayPubkey,
     module,
+    hasGroup: (groupId) => {
+      const group = bundle.engine.getGroup(groupId)
+      return group !== undefined && !group.deleted
+    },
     canRead,
     threadRootsTouched,
     emitThreadSummaries,

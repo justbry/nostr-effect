@@ -17,6 +17,7 @@ import type { EventStore } from "../../storage/EventStore.js"
 import { withSharedOverlay } from "./DoSharedProjections.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
+import { bridgeDmExisted, bridgeOkMessage } from "./DoDirectMessageWire.js"
 import {
   handleMediaRequest,
   UploadLimiter,
@@ -711,6 +712,7 @@ export class NostrRelayDO implements DurableObject {
     }
     const raw = JSON.stringify(["EVENT", body])
     const touched = this.threadsTouchedBy(body)
+    const dmExisted = bridgeDmExisted(body, this.nip29)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
     const ok = result.responses.find((r) => r[0] === "OK") as
       | readonly ["OK", string, boolean, string]
@@ -723,7 +725,7 @@ export class NostrRelayDO implements DurableObject {
     await this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Buzz answers 400 for refusals (a duplicate stays 200, accepted false).
-    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], ok[3])
+    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], bridgeOkMessage(body, ok[2], ok[3], dmExisted))
     return this.jsonResponse(
       // A 400 carries `error` like every other HTTP error from this relay.
       {

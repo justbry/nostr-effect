@@ -372,6 +372,8 @@ function buildWhereClause(filter: any): { where: string; params: unknown[] } {
     clauses.push(`pubkey IN (${filter.authors.map(() => '?').join(',')})`)
     params.push(...filter.authors)
   }
+  // `kinds: []` names no kind, so it matches nothing (Buzz).
+  if (Array.isArray(filter.kinds) && filter.kinds.length === 0) clauses.push('1 = 0')
   if (Array.isArray(filter.kinds) && filter.kinds.length > 0) {
     clauses.push(`kind IN (${filter.kinds.map(() => '?').join(',')})`)
     params.push(...filter.kinds)
