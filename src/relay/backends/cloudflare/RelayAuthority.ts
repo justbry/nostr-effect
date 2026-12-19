@@ -144,7 +144,8 @@ export const requestAdmission = async (
 /**
  * The git read gate: admission first, then the live 30617 and the caller's role
  * in its channel. `null` is a denial (missing, deleted, unbound or broken
- * announcement, non-member, unknown role, not admitted, banned); a throw is an
+ * announcement, no binding row, a 30617 naming another channel than the row,
+ * non-member, unknown role, not admitted, banned); a throw is an
  * error, never a denial.
  */
 export const requestRepoAccess = async (
@@ -201,8 +202,10 @@ export interface PublishRefStateArgs extends GitRepoArgs {
 
 /**
  * Sign and store the kind 30618 for `(owner, repo)` with the tenant's relay key.
- * Resolves the event id, or `null` when there is no binding row or no live 30617
- * naming the bound channel (nothing is signed for a deleted or rebound repo).
+ * Resolves the event id, or `null` when no live 30617 names the bound channel
+ * (nothing is signed for a deleted or rebound repo). A repo with no binding row
+ * throws (409), like `appendRefLog`. `actor`, when given, is trusted as the
+ * pusher and written to a `p` tag, so this call is on the named entrypoint only.
  */
 export const requestPublishRefState = async (
   env: Pick<Env, "NOSTR_RELAY" | "ALLOWED_HOSTS">,

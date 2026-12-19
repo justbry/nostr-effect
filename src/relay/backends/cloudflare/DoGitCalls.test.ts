@@ -209,7 +209,7 @@ describe("repoCreated (create-only entrypoint)", () => {
     expect(rows(s, "git_repos")).toHaveLength(1)
     expect(rows(s, "git_repo_names")).toMatchObject([{ d: "course", owner: pk(author) }])
     expect(await s.access(admin, { owner: pk(rival) })).toBeNull() // the loser's repo is unbound, so unreadable
-    expect(await s.publish({ owner: pk(rival) })).toBeNull() // and signs nothing under the taken d
+    await expect(s.publish({ owner: pk(rival) })).rejects.toThrow("409") // and signs nothing under the taken d
     expect(await s.access(admin)).toMatchObject({ role: "admin" }) // the first owner is untouched
   })
 
@@ -340,11 +340,11 @@ describe("publishRefState", () => {
     expect(await s.list()).toMatchObject([{ lastPublished: { "refs/heads/main": SHA_B } }])
   })
 
-  test("null and nothing signed for: no binding row, a deleted 30617, a rebound 30617", async () => {
+  test("a repo with no binding row throws; null and nothing signed for a deleted or rebound 30617", async () => {
     const s = setup()
     const ch = await channel(s)
     await announce(s, author, ch)
-    expect(await s.publish()).toBeNull() // announced, never created
+    await expect(s.publish()).rejects.toThrow("409") // announced, never created
     await s.created()
     await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])
     expect(await s.publish()).toBeNull()

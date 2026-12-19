@@ -1006,7 +1006,8 @@ export class NostrRelayDO implements DurableObject {
         const actor = body["actor"]
         if (actor !== undefined && !isActor(actor)) return this.jsonResponse({ error: "actor must be 64 lowercase hex" }, 400)
         const row = this.gitRepos.get(owner, repo)
-        if (row === undefined || this.liveChannel(owner, repo) !== row.channel) return this.jsonResponse({ id: null })
+        if (row === undefined) return this.jsonResponse({ error: "repo is not bound" }, 409)
+        if (this.liveChannel(owner, repo) !== row.channel) return this.jsonResponse({ id: null })
         const published = publishableRefs(refs)
         const tags: string[][] = [["d", repo], ...Object.entries(published).map(([name, oid]) => [name, oid])]
         if (head !== undefined) tags.push(["HEAD", `ref: ${head}`])
