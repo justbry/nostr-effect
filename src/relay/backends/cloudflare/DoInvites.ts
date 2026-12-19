@@ -20,6 +20,12 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils"
 export type RelayRole = "owner" | "admin" | "member"
 export const RELAY_ROLES: readonly RelayRole[] = ["owner", "admin", "member"]
 
+/** The tenant's relay members: the `Membership` of DoMembership.ts, which owns `relay_members`. */
+export interface MemberStore {
+  roleOf(pubkey: string): RelayRole | undefined
+  setRole(pubkey: string, role: RelayRole): void
+}
+
 export const MIN_INVITE_TTL_SECS = 60
 export const DEFAULT_INVITE_TTL_SECS = 72 * 60 * 60
 export const MAX_INVITE_TTL_SECS = 30 * 24 * 60 * 60
@@ -47,9 +53,6 @@ export class InviteError extends Error {
 
 export function initInviteSchema(sql: InviteSql): void {
   sql.exec(
-    "CREATE TABLE IF NOT EXISTS relay_members (pubkey TEXT PRIMARY KEY, role TEXT NOT NULL CHECK (role IN ('owner','admin','member')), added_by TEXT, created_at INTEGER NOT NULL)"
-  )
-  sql.exec(
     "CREATE TABLE IF NOT EXISTS relay_invites (token_hash TEXT PRIMARY KEY, minted_by TEXT NOT NULL, expires_at INTEGER NOT NULL, max_uses INTEGER, use_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)"
   )
 }
@@ -74,21 +77,6 @@ export function isCanonicalV2Code(code: string): boolean {
 export const hashCode = (tenant: string, code: string): string =>
   bytesToHex(sha256(utf8ToBytes(`${tenant}\0${code}`)))
 
-export function roleOf(sql: InviteSql, pubkey: string): RelayRole | undefined {
-  const rows = sql.exec<{ role: RelayRole }>("SELECT role FROM relay_members WHERE pubkey = ?", pubkey).toArray()
-  return rows[0]?.role
-}
-
-export function setRole(sql: InviteSql, pubkey: string, role: RelayRole, addedBy: string | null, now: number): void {
-  sql.exec(
-    "INSERT INTO relay_members (pubkey, role, added_by, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(pubkey) DO UPDATE SET role = excluded.role",
-    pubkey,
-    role,
-    addedBy,
-    now
-  )
-}
-
 export interface MintRequest {
   readonly ttl_secs?: unknown
   readonly max_uses?: unknown
@@ -104,12 +92,13 @@ export interface MintedInvite {
 /** Mint a code for `tenant`. Only a relay owner or admin may. */
 export function mintInvite(
   sql: InviteSql,
+  members: MemberStore,
   tenant: string,
   minter: string,
   request: MintRequest,
   now: number
 ): MintedInvite {
-  const role = roleOf(sql, minter)
+  const role = members.roleOf(minter)
   if (role !== "owner" && role !== "admin") {
     throw new InviteError(403, "only relay owners and admins can create invites")
   }
@@ -150,6 +139,7 @@ export const policyReceiptFor = (tenant: string, code: string, policyVersion: st
 /** Redeem `code` for `claimer`. Errors are Buzz's 403 `invite_*` codes. */
 export function claimInvite(
   sql: InviteSql,
+  members: MemberStore,
   tenant: string,
   claimer: string,
   code: string,
@@ -174,27 +164,28 @@ export function claimInvite(
   // Expiry first, as Buzz: an expired code authorises nothing, even for a member.
   if (row.expires_at <= now) throw new InviteError(403, "invite_expired")
   // An existing member (any role) is idempotent and consumes no use.
-  if (roleOf(sql, claimer) !== undefined) return { status: "already_member", role: "member" }
+  if (members.roleOf(claimer) !== undefined) return { status: "already_member", role: "member" }
   if (row.max_uses !== null && row.use_count >= row.max_uses) throw new InviteError(403, "invite_exhausted")
   sql.exec("UPDATE relay_invites SET use_count = use_count + 1 WHERE token_hash = ?", hash)
-  setRole(sql, claimer, "member", null, now)
+  members.setRole(claimer, "member")
   return { status: "joined", role: "member" }
 }
 
 /** Parse the optional `DEV_SEED` body. An empty body only binds the tenant. */
-export function seedMember(sql: InviteSql, body: unknown, now: number): { role: RelayRole | null } {
+export function seedMember(members: MemberStore, body: unknown): { role: RelayRole | null } {
   const { role, pubkey } = (typeof body === "object" && body !== null ? body : {}) as { role?: unknown; pubkey?: unknown }
   if (role === undefined && pubkey === undefined) return { role: null }
   if (typeof role !== "string" || !RELAY_ROLES.includes(role as RelayRole)) {
     throw new InviteError(400, "role must be owner, admin or member")
   }
   if (typeof pubkey !== "string" || !HEX64.test(pubkey)) throw new InviteError(400, "pubkey must be 64 hex chars")
-  setRole(sql, pubkey, role as RelayRole, null, now)
+  members.setRole(pubkey, role as RelayRole)
   return { role: role as RelayRole }
 }
 
 export interface InviteRoutesDeps {
   readonly sql: InviteSql
+  readonly members: MemberStore
   /** Host key of the tenant this Durable Object serves. */
   readonly tenant: () => string | undefined
   /** `DEV_SEED === "true"`. Read once from the environment. */
@@ -242,7 +233,7 @@ export async function handleInviteRoutes(
     }
 
     if (url.pathname === "/dev/seed") {
-      const seeded = seedMember(deps.sql, parse(), now)
+      const seeded = seedMember(deps.members, parse())
       return reply({ ok: true, host: tenant, role: seeded.role })
     }
 
@@ -251,12 +242,12 @@ export async function handleInviteRoutes(
     const pubkey = await deps.authenticate(request, url, bodyText)
 
     if (url.pathname === "/api/invites") {
-      const minted = mintInvite(deps.sql, tenant, pubkey, parse(), now)
+      const minted = mintInvite(deps.sql, deps.members, tenant, pubkey, parse(), now)
       return reply({ ...minted, url: `${url.origin}/invite/${minted.code}` })
     }
     const body = parse()
     if (typeof body.code !== "string") throw new InviteError(400, "invalid claim JSON: code required")
-    const claimed = claimInvite(deps.sql, tenant, pubkey, body.code, now, {
+    const claimed = claimInvite(deps.sql, deps.members, tenant, pubkey, body.code, now, {
       policyVersion: deps.policyVersion,
       policyReceipt: typeof body.policy_receipt === "string" ? body.policy_receipt : undefined,
     })

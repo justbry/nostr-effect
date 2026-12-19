@@ -368,3 +368,89 @@ describe("upload limits", () => {
     expect(() => limiter.acquire(pubkey, NOW)).not.toThrow()
   })
 })
+
+describe("relay membership gate", () => {
+  const memberKey = generateSecretKey()
+  const outsiderKey = generateSecretKey()
+  const members = new Set([getPublicKey(memberKey)])
+  const isMember = (pubkey: string): boolean => members.has(pubkey)
+  const signAs = (key: Uint8Array, tags: string[][]): Event =>
+    finalizeEvent({ kind: 24242, content: "Upload test", created_at: NOW, tags }, key)
+  const getTags = (sha: string): string[][] => [["t", "get"], ["x", sha], ["expiration", String(NOW + 55)], ["server", HOST]]
+
+  const send = (
+    bucket: MediaBucket,
+    method: string,
+    path: string,
+    auth: Event | undefined,
+    extra: { body?: Uint8Array; sha?: string; limiter?: UploadLimiter; gate?: boolean } = {}
+  ) => {
+    const headers: Record<string, string> = {}
+    if (auth) headers.authorization = header(auth)
+    if (extra.sha) headers["x-sha-256"] = extra.sha
+    return handleMediaRequest(
+      new Request(`http://${HOST}${path}`, { method, headers, ...(extra.body ? { body: extra.body } : {}) }),
+      new URL(`http://${HOST}${path}`),
+      bucket,
+      {
+        extraHeaders: { "access-control-allow-origin": "*" },
+        nowSec: NOW,
+        ...(extra.gate === false ? {} : { isMember }),
+        ...(extra.limiter ? { limiter: extra.limiter } : {}),
+      }
+    )
+  }
+
+  test("member uploads; non-member is 403 on both upload routes with CORS headers", async () => {
+    const bucket = fakeBucket()
+    const sha = await hex(JPEG)
+    const ok = await send(bucket, "PUT", "/upload", signAs(memberKey, uploadTags(sha)), { body: JPEG, sha })
+    expect(ok.status).toBe(200)
+    for (const path of ["/upload", "/media/upload"]) {
+      const res = await send(bucket, "PUT", path, signAs(outsiderKey, uploadTags(sha)), { body: JPEG, sha })
+      expect(res.status).toBe(403)
+      expect(await res.json()).toEqual({ error: "relay membership required" })
+      expect(res.headers.get("access-control-allow-origin")).toBe("*")
+    }
+  })
+
+  test("a non-member never takes a limiter slot", async () => {
+    const bucket = fakeBucket()
+    const limiter = new UploadLimiter()
+    const sha = await hex(JPEG)
+    for (let i = 0; i < UPLOAD_RATE_LIMIT + 5; i++) {
+      const res = await send(bucket, "PUT", "/upload", signAs(outsiderKey, uploadTags(sha)), { body: JPEG, sha, limiter })
+      expect(res.status).toBe(403)
+    }
+    expect(() => limiter.acquire(getPublicKey(outsiderKey), NOW)).not.toThrow()
+    const ok = await send(bucket, "PUT", "/upload", signAs(memberKey, uploadTags(sha)), { body: JPEG, sha, limiter })
+    expect(ok.status).toBe(200)
+  })
+
+  test("signed reads: member 200 (GET and HEAD), non-member 403", async () => {
+    const bucket = fakeBucket()
+    const sha = await hex(JPEG)
+    await send(bucket, "PUT", "/upload", signAs(memberKey, uploadTags(sha)), { body: JPEG, sha })
+    expect((await send(bucket, "GET", `/media/${sha}`, signAs(memberKey, getTags(sha)))).status).toBe(200)
+    const denied = await send(bucket, "GET", `/media/${sha}`, signAs(outsiderKey, getTags(sha)))
+    expect(denied.status).toBe(403)
+    expect(await denied.json()).toEqual({ error: "relay membership required" })
+    expect((await send(bucket, "HEAD", `/media/${sha}`, signAs(outsiderKey, getTags(sha)))).status).toBe(403)
+  })
+
+  test("missing or invalid tokens stay 401 for any key, before the membership check", async () => {
+    const bucket = fakeBucket()
+    const sha = await hex(JPEG)
+    expect((await send(bucket, "PUT", "/upload", undefined, { body: JPEG, sha })).status).toBe(401)
+    const expired = signAs(outsiderKey, uploadTags(sha).map((t) => (t[0] === "expiration" ? ["expiration", String(NOW - 1)] : t)))
+    expect((await send(bucket, "PUT", "/upload", expired, { body: JPEG, sha })).status).toBe(401)
+    expect((await send(bucket, "GET", `/media/${sha}`, undefined)).status).toBe(401)
+  })
+
+  test("without a hook nothing is gated", async () => {
+    const bucket = fakeBucket()
+    const sha = await hex(JPEG)
+    expect((await send(bucket, "PUT", "/upload", signAs(outsiderKey, uploadTags(sha)), { body: JPEG, sha, gate: false })).status).toBe(200)
+    expect((await send(bucket, "GET", `/media/${sha}`, signAs(outsiderKey, getTags(sha)), { gate: false })).status).toBe(200)
+  })
+})

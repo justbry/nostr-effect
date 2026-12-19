@@ -376,3 +376,18 @@ Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (defau
 Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored
 original, and the descriptor omits `thumb`); no relay-membership gate, rate limit or upload records;
 Permissive (pre-NIP-FI) auth rules only.
+
+## Relay allowlist (members only)
+
+Off by default. Set `REQUIRE_RELAY_MEMBERSHIP=true` and `RELAY_OWNER_PUBKEY=<64 hex>` to make a host members-only
+(without a valid owner key the Durable Object refuses to start). The owner is always a member. Each host keeps its
+own roster in the `relay_members` table.
+
+- **Managing members:** the owner or an admin signs kind 9030 (add, optional `["role", "member"|"admin"]`) or 9031
+  (remove). Admins add and remove plain members only; only the owner grants admin; the owner cannot be removed.
+- **Checked:** at NIP-42 AUTH (`restricted: not a relay member`), on `/events`, `/query` and `/count`
+  (403 `relay_membership_required`), on the Blossom routes (403 `relay membership required`), and again after a
+  hibernation wake. Removing a member closes their open sockets.
+- **Not checked:** NIP-11 `/info` and `/api/invites/claim`.
+- With the switch off, kinds 9030 and 9031 are ordinary events and nothing changes. This is not NIP-43: the relay
+  does not advertise 43 and publishes no relay-signed member list.

@@ -1068,9 +1068,20 @@ export const createDoNip29Host = (
       // Buzz channel and protected-kind checks for everyone but an owner acting
       // for their agent, who is not a channel member.
       const denied = checkDeletion(guardEnv, event)
-      // Buzz answers every unauthorized 9005 with this one sentence, whatever the
-      // target; it reveals nothing about the target, like the guard's denial.
-      if (denied === DELETION_DENIED) return { reject: DELETE_DENIED_REASON }
+      // Current Buzz answers an unauthorized 9005 with the guard's non-revealing
+      // denial. The older sentence (still what buzz-school's relay contract
+      // observes) is kept only for a member of the `h` channel naming a target
+      // stored in that same channel: they can read it, so nothing is revealed.
+      if (denied === DELETION_DENIED) {
+        const hId = getHTag(event)
+        const target = lookupEvent(event.tags.find((t) => t[0] === "e" && t[1])?.[1] ?? "")
+        const sees =
+          hId !== undefined &&
+          target !== undefined &&
+          getHTag(target) === hId &&
+          bundle.engine.getGroup(hId)?.members.has(event.pubkey) === true
+        return { reject: sees ? DELETE_DENIED_REASON : DELETION_DENIED }
+      }
       if (denied !== undefined) return { reject: denied }
       const target = lookupEvent(event.tags.find((t) => t[0] === "e" && t[1])?.[1] ?? "")
       if (target !== undefined && target.pubkey !== event.pubkey) {

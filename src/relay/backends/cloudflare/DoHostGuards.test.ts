@@ -86,8 +86,14 @@ describe("host wiring", () => {
     const { sign, decide, stored, has, channel } = setup()
     channel(key(1), "g")
     const msg = stored(sign(key(1), 9, [["h", "g"]], "hi"))
-    // Buzz answers an unauthorized 9005 with one sentence, whatever the target.
-    expect(reason(decide(sign(key(2), 9005, [["e", msg.id], ["h", "g"]])))).toBe(
+    // A stranger gets the non-revealing denial, as in Buzz's own tests.
+    const stranger = sign(key(2), 9005, [["e", msg.id], ["h", "g"]])
+    expect(reason(decide(stranger))).toBe(DELETION_DENIED)
+    // Nor can a stranger learn anything about a target in another channel or a missing one.
+    expect(reason(decide(sign(key(2), 9005, [["e", "a".repeat(64)], ["h", "g"]])))).toBe(DELETION_DENIED)
+    // A member of the channel can read the target, so the older Buzz sentence stays for them.
+    stored(sign(key(1), 9000, [["h", "g"], ["p", getPublicKey(key(3))]]))
+    expect(reason(decide(sign(key(3), 9005, [["e", msg.id], ["h", "g"]])))).toBe(
       "restricted: only the event author or channel owner/admin can delete an event"
     )
     const redaction = sign(key(1), 9005, [["e", msg.id], ["h", "g"]])
