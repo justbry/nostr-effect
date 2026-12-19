@@ -16,6 +16,7 @@ import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } f
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import {
   handleMediaRequest,
+  UploadLimiter,
   isMediaRoute,
   mediaBasesFromRelayUrls,
   createMediaImetaModule,
@@ -113,6 +114,7 @@ export class NostrRelayDO implements DurableObject {
   >
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
+  private readonly uploadLimiter = new UploadLimiter()
   private readonly nip29: DoNip29Host
   private readonly media: MediaBucket | undefined
   private readonly mediaMaxBytes: number
@@ -414,6 +416,7 @@ export class NostrRelayDO implements DurableObject {
       return handleMediaRequest(request, url, this.media, {
         maxBytes: this.mediaMaxBytes,
         extraHeaders: this.corsHeaders(),
+        limiter: this.uploadLimiter,
       })
     }
 
@@ -990,7 +993,7 @@ export class NostrRelayDO implements DurableObject {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-SHA-256, Range",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Retry-After",
     }
   }
 }
