@@ -8,13 +8,15 @@
  *   alchemy deploy   needs Cloudflare credentials
  *
  * Optional env, read at deploy/dev time: RELAY_URLS, AUTH_REQUIRED,
- * DEV_PUBKEY_HEADER (dev only), RELAY_NAME, RELAY_DESCRIPTION, RELAY_PUBKEY,
+ * DEV_PUBKEY_HEADER and DEV_SEED (dev stage only; any other stage throws),
+ * JOIN_POLICY_VERSION, RELAY_NAME, RELAY_DESCRIPTION, RELAY_PUBKEY,
  * RELAY_CONTACT, MEDIA_MAX_BYTES, RELAY_PRIVATE_KEY (bound as a secret, never logged).
  */
 import * as Alchemy from "alchemy"
 import * as Cloudflare from "@alchemy.run/cloudflare"
 import * as Effect from "effect/Effect"
 import * as Redacted from "effect/Redacted"
+import { devOnlyVars } from "./src/relay/backends/cloudflare/DevFlags.js"
 import type { NostrRelayDO } from "./src/relay/backends/cloudflare/NostrRelayDO.js"
 
 const optional = (names: readonly string[]): Record<string, string> => {
@@ -24,12 +26,6 @@ const optional = (names: readonly string[]): Record<string, string> => {
     if (value !== undefined && value !== "") out[name] = value
   }
   return out
-}
-
-// `DEV_PUBKEY_HEADER` accepts an unsigned `X-Pubkey` header as identity. It must
-// never reach a deployed Worker, so a deploy with it set fails instead.
-if (process.argv.includes("deploy") && process.env.DEV_PUBKEY_HEADER) {
-  throw new Error("DEV_PUBKEY_HEADER is dev-only: unset it before `alchemy deploy`")
 }
 
 // The relay's signing key. Without it the Durable Object generates its own, which
@@ -68,7 +64,9 @@ export default Alchemy.Stack(
         RELAY_NAME: process.env.RELAY_NAME ?? "nostr-effect relay",
         RELAY_DESCRIPTION: process.env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
         ...relayKey,
-        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES"]),
+        // DEV_PUBKEY_HEADER and DEV_SEED: bound on a dev stage only, refused elsewhere.
+        ...devOnlyVars(stage, process.env, process.argv),
+        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES", "JOIN_POLICY_VERSION"]),
       },
     })
     return { url: relay.url }
