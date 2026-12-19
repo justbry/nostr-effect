@@ -63,6 +63,7 @@ import { threadAncestryInvalid } from "./DoThreadAncestry.js"
 import {
   AUTHOR_ONLY_KINDS,
   checkDeletion,
+  DELETION_DENIED,
   checkEdit,
   isAuthorOnlyEvent,
   isReadableBy,
@@ -504,6 +505,9 @@ const PROTECTED_TARGET_KINDS = new Set<number>([
   GROUP_DELETE_EVENT_KIND,
 ])
 
+/** Buzz's single answer to an unauthorized 9005, whatever the target. */
+const DELETE_DENIED_REASON = "restricted: only the event author or channel owner/admin can delete an event"
+
 /**
  * kind:9005 delete-event. The event's author may delete it; so may a channel
  * owner or admin. Group state history (moderation events) is never deletable,
@@ -521,9 +525,7 @@ const deleteRules = (
   const ids = event.tags.filter((t) => t[0] === "e" && t[1] !== undefined).map((t) => t[1] as string)
   if (ids.length === 0) return { reject: "invalid: delete requires an e tag" }
   const elevated = isElevated(memberRole(group.members.get(event.pubkey)?.roles))
-  const denied = {
-    reject: "restricted: only the event author or channel owner/admin can delete an event",
-  }
+  const denied = { reject: DELETE_DENIED_REASON }
   for (const id of ids) {
     const target = lookup(id)
     if (!elevated && (target === undefined || target.pubkey !== event.pubkey)) return denied
@@ -1066,6 +1068,9 @@ export const createDoNip29Host = (
       // Buzz channel and protected-kind checks for everyone but an owner acting
       // for their agent, who is not a channel member.
       const denied = checkDeletion(guardEnv, event)
+      // Buzz answers every unauthorized 9005 with this one sentence, whatever the
+      // target; it reveals nothing about the target, like the guard's denial.
+      if (denied === DELETION_DENIED) return { reject: DELETE_DENIED_REASON }
       if (denied !== undefined) return { reject: denied }
       const target = lookupEvent(event.tags.find((t) => t[0] === "e" && t[1])?.[1] ?? "")
       if (target !== undefined && target.pubkey !== event.pubkey) {
