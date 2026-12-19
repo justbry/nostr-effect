@@ -56,5 +56,8 @@ export const bridgeAnswer = (kind: number, accepted: boolean, message: string): 
   if (message.startsWith("restricted: not authorized; elevated roles require owner or admin")) {
     return { message: "restricted: only owners/admins may grant elevated roles", status: 400 }
   }
+  if (message.startsWith("restricted: membership required to write")) {
+    return { message: "restricted: not a channel member", status: 400 }
+  }
   return { message, status: 400 }
 }

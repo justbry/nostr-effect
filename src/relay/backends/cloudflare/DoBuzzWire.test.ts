@@ -17,6 +17,11 @@ describe("timestampTooFar", () => {
 })
 
 describe("bridgeAnswer", () => {
+  test("write by non-member says not a channel member", () => {
+    expect(bridgeAnswer(9, false, "restricted: membership required to write").message).toBe(
+      "restricted: not a channel member"
+    )
+  })
   test("accepted stays 200", () => {
     expect(bridgeAnswer(9, true, "")).toEqual({ message: "", status: 200 })
   })
