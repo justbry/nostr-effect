@@ -429,6 +429,11 @@ const buzzRules = (
     }
     const current = memberRole(group.members.get(target)?.roles)
     const next: Role = asked ?? current ?? "member"
+    // Changing an active member's role is privileged on every visibility (Buzz
+    // channel_authz RoleChangeDenied): reject rather than accept and ignore.
+    if (current !== undefined && next !== current && !isElevated(actorRole)) {
+      return { reject: "restricted: only owners/admins may change an active member's role" }
+    }
     const changesElevated = isElevated(next) || (isElevated(current) && next !== current)
     if (changesElevated) {
       if (target === actor && actorRole === next) continue // idempotent self re-add
