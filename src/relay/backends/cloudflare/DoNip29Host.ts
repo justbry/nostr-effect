@@ -43,7 +43,7 @@ import {
   getPTags,
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
-import type { SqlStorage } from "./DoSqliteStore.js"
+import { eventsInReplayOrder, type ReplayCursor, type SqlStorage } from "./DoSqliteStore.js"
 import { matchesFilter } from "../../core/FilterMatcher.js"
 import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
@@ -108,6 +108,9 @@ const PROJECTION_KINDS = [
   GROUP_MEMBERS_KIND,
   GROUP_ROLES_KIND,
 ] as const
+
+/** Events read per page when group state is replayed on startup. */
+const REPLAY_PAGE_SIZE = 500
 
 /** Moderation kinds that change group state and are replayed on startup. */
 const REPLAY_KINDS = [
@@ -964,24 +967,38 @@ export const createDoNip29Host = (
     if (stored) pending.push(event)
   }
 
-  // Rebuild group state from durable history, oldest first. A stored event the
+  // Rebuild group state from durable history, oldest first, in pages so that no
+  // event is left out (a store query returns only the newest rows, which dropped
+  // group creations once there were enough moderation events). A stored event the
   // engine no longer accepts is skipped; it cannot be un-stored, and failing
   // here would leave the whole relay down.
-  const history = run(eventStore.queryEvents([{ kinds: [...REPLAY_KINDS] } as never]))
-  const ordered = [...history].sort(
-    (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)
-  )
   const replayed = new Set<string>()
-  for (const event of ordered) {
-    if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
-    trackArchive(event)
-    const groupId = groupIdOf(event)
-    if (groupId !== undefined) {
-      if (event.kind === DM_OPEN_KIND) dmGroups.add(groupId)
-      replayed.add(groupId)
+  let cursor: ReplayCursor | undefined
+  for (;;) {
+    const page = eventsInReplayOrder(sql, REPLAY_KINDS, cursor, REPLAY_PAGE_SIZE)
+    for (const event of page) {
+      if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
+      trackArchive(event)
+      const groupId = groupIdOf(event)
+      if (groupId !== undefined) {
+        if (event.kind === DM_OPEN_KIND) dmGroups.add(groupId)
+        replayed.add(groupId)
+      }
     }
+    const last = page[page.length - 1]
+    if (last === undefined || page.length < REPLAY_PAGE_SIZE) break
+    cursor = { created_at: last.created_at, id: last.id }
   }
-  for (const groupId of replayed) persistGroupProjections(groupId)
+  // A group a replayed event names but the engine does not hold (its creation is not
+  // stored, as after a partial import) has no state to project: it is skipped with a
+  // warning, and `canRead` keeps its messages from everyone but the relay itself.
+  for (const groupId of replayed) {
+    if (bundle.engine.getGroup(groupId) === undefined) {
+      console.warn(`relay: skipping NIP-29 projections for group ${groupId}: no stored group creation`)
+      continue
+    }
+    persistGroupProjections(groupId)
+  }
 
   // Thread summaries (kind:39005) are computed from stored events and pushed
   // live; like Buzz's they are never stored.

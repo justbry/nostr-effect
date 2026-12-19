@@ -87,6 +87,43 @@ const rowToEvent = (row: EventRow): NostrEvent =>
     sig: row.sig,
   }) as NostrEvent
 
+/** Where a {@link eventsInReplayOrder} page stopped: the next page starts after it. */
+export interface ReplayCursor {
+  readonly created_at: number
+  readonly id: string
+}
+
+/**
+ * One page of the stored events of `kinds`, oldest first by `(created_at, id)` and
+ * strictly after `after`. Unlike `queryEvents` (newest first, at most 1000 and 100 by
+ * default) walking the pages visits every row, which a state rebuild has to.
+ */
+export const eventsInReplayOrder = (
+  sql: SqlStorage,
+  kinds: readonly number[],
+  after: ReplayCursor | undefined,
+  limit: number
+): NostrEvent[] => {
+  if (kinds.length === 0) return []
+  const marks = kinds.map(() => "?").join(", ")
+  const rows =
+    after === undefined
+      ? sql
+          .exec<EventRow>(`SELECT * FROM events WHERE kind IN (${marks}) ORDER BY created_at, id LIMIT ?`, ...kinds, limit)
+          .toArray()
+      : sql
+          .exec<EventRow>(
+            `SELECT * FROM events WHERE kind IN (${marks}) AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT ?`,
+            ...kinds,
+            after.created_at,
+            after.created_at,
+            after.id,
+            limit
+          )
+          .toArray()
+  return rows.map(rowToEvent)
+}
+
 // =============================================================================
 // Store Implementation
 // =============================================================================
