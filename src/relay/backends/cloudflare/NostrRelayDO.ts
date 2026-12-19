@@ -14,6 +14,7 @@
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
@@ -479,29 +480,22 @@ export class NostrRelayDO implements DurableObject {
   private handleNip05(url: URL): Response {
     const name = (url.searchParams.get("name") ?? "").toLowerCase()
     const names: Record<string, string> = {}
-    if (/^[a-z0-9._-]{1,64}$/.test(name)) {
+    if (isValidNip05Name(name)) {
       const host = url.hostname.toLowerCase()
+      // Prefilter on the full handle so profiles claiming the same name on
+      // other domains cannot crowd the real one out of the LIMIT.
       const rows = this.sql
         .exec(
           `SELECT pubkey, content FROM events e
-           WHERE kind = 0 AND content LIKE ?
+           WHERE kind = 0 AND content LIKE ? ESCAPE '\\'
              AND created_at = (SELECT MAX(created_at) FROM events WHERE kind = 0 AND pubkey = e.pubkey)
+           ORDER BY created_at ASC, pubkey ASC
            LIMIT 50`,
-          `%${name}@%`
+          `%${escapeLike(`${name}@${host}`)}%`
         )
         .toArray() as Array<{ pubkey: string; content: string }>
-      for (const row of rows) {
-        let handle: unknown
-        try {
-          handle = (JSON.parse(row.content) as { nip05?: unknown }).nip05
-        } catch {
-          continue
-        }
-        if (typeof handle === "string" && handle.toLowerCase() === `${name}@${host}`) {
-          names[name] = row.pubkey
-          break
-        }
-      }
+      const claimant = rows.find((row) => claimsNip05(row.content, name, host))
+      if (claimant !== undefined) names[name] = claimant.pubkey
     }
     return this.jsonResponse({ names })
   }
