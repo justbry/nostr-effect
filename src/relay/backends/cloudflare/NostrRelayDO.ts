@@ -17,6 +17,7 @@ import type { EventStore } from "../../storage/EventStore.js"
 import { withSharedOverlay } from "./DoSharedProjections.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
+import { bridgeDmExisted, bridgeOkMessage } from "./DoDirectMessageWire.js"
 import {
   handleMediaRequest,
   UploadLimiter,
@@ -44,6 +45,7 @@ import type { RelayInfo } from "../../core/RelayInfo.js"
 import {
   MAX_TENANT_AUTHORITIES,
   allowedRelayUrls,
+  UNMAPPED_HEADER,
   authorityOf,
   tenantKeyFromUrl,
 } from "./Tenant.js"
@@ -127,6 +129,8 @@ class HttpError extends Error {
 export class NostrRelayDO implements DurableObject {
   private readonly sql: SqlStorage
   private relayInfo: RelayInfo | null = null
+  /** RELAY_PUBKEY: an operator-chosen key advertised on every host. */
+  private readonly operatorPubkey: string | undefined
   private readonly nipRegistryLayer: Layer.Layer<NipRegistry>
   private readonly layers: Layer.Layer<
     MessageHandler | SubscriptionManager | ConnectionManager | AuthService
@@ -171,6 +175,7 @@ export class NostrRelayDO implements DurableObject {
       authenticate: (request, url, bodyText) => this.authenticateHttp(request, url, bodyText),
       corsHeaders: () => this.corsHeaders(),
     }
+    this.operatorPubkey = env.RELAY_PUBKEY || undefined
     this.media = env.MEDIA as unknown as MediaBucket | undefined
     const maxBytes = Number.parseInt(env.MEDIA_MAX_BYTES ?? "", 10)
     this.mediaMaxBytes = maxBytes > 0 ? maxBytes : DEFAULT_MAX_UPLOAD_BYTES
@@ -203,9 +208,6 @@ export class NostrRelayDO implements DurableObject {
       description: env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
       version: env.RELAY_VERSION ?? "0.1.0",
     }
-    // The document is host-agnostic (no per-community field), so the per-host
-    // relay signing key is not advertised unless RELAY_PUBKEY is configured.
-    if (env.RELAY_PUBKEY) nip11Config.pubkey = env.RELAY_PUBKEY
     if (env.RELAY_CONTACT) nip11Config.contact = env.RELAY_CONTACT
     const customNip11 = createNip11Module(nip11Config)
 
@@ -384,7 +386,7 @@ export class NostrRelayDO implements DurableObject {
    * Get relay info from NipRegistry (cached). NIP-42 is advertised because the
    * AUTH challenge is always on.
    */
-  private getRelayInfo(): RelayInfo {
+  private getRelayInfo(mapped: boolean): RelayInfo {
     if (!this.relayInfo) {
       const info = Effect.runSync(
         Effect.gen(function* () {
@@ -395,7 +397,6 @@ export class NostrRelayDO implements DurableObject {
       const nips = new Set<number>([...(info.supported_nips ?? []), 42])
       this.relayInfo = {
         ...info,
-        ...(info.pubkey ? { self: info.pubkey } : {}),
         supported_nips: [...nips].sort((a, b) => a - b),
         // Every REQ, EVENT and COUNT needs an authenticated connection, and
         // writes to groups need membership.
@@ -408,7 +409,12 @@ export class NostrRelayDO implements DurableObject {
         },
       }
     }
-    return this.relayInfo
+    // `self` is the relay's own key (Buzz serves it per community). A tenant
+    // advertises its own key; the shared document for unmapped hosts carries
+    // only an operator-set RELAY_PUBKEY, so it cannot reveal a tenant's key.
+    const key = this.operatorPubkey ?? (mapped ? this.nip29.relayPubkey : undefined)
+    const { pubkey: _configured, ...rest } = this.relayInfo
+    return key === undefined ? rest : { ...rest, pubkey: key, self: key }
   }
 
   /**
@@ -464,6 +470,7 @@ export class NostrRelayDO implements DurableObject {
 
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
     // an unmapped host cannot create or reveal one.
+    const mapped = !request.headers.has(UNMAPPED_HEADER)
     const staticInfo =
       request.method === "GET" &&
       !request.headers.get("upgrade") &&
@@ -483,7 +490,7 @@ export class NostrRelayDO implements DurableObject {
 
     // NIP-11: relay info document
     if (request.method === "GET" && url.pathname === "/info") {
-      return new Response(JSON.stringify(this.getRelayInfo()), {
+      return new Response(JSON.stringify(this.getRelayInfo(mapped)), {
         headers: { "Content-Type": "application/json", ...this.corsHeaders() },
       })
     }
@@ -493,7 +500,7 @@ export class NostrRelayDO implements DurableObject {
       !request.headers.get("upgrade")
     ) {
       const accept = request.headers.get("accept") ?? ""
-      const relayInfo = this.getRelayInfo()
+      const relayInfo = this.getRelayInfo(mapped)
       if (accept.includes("application/nostr+json")) {
         return new Response(JSON.stringify(relayInfo), {
           headers: {
@@ -710,6 +717,7 @@ export class NostrRelayDO implements DurableObject {
     }
     const raw = JSON.stringify(["EVENT", body])
     const touched = this.threadsTouchedBy(body)
+    const dmExisted = bridgeDmExisted(body, this.nip29)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
     const ok = result.responses.find((r) => r[0] === "OK") as
       | readonly ["OK", string, boolean, string]
@@ -722,7 +730,7 @@ export class NostrRelayDO implements DurableObject {
     await this.broadcastEvents(result.broadcasts)
     await this.deliverNotifications()
     // Buzz answers 400 for refusals (a duplicate stays 200, accepted false).
-    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], ok[3])
+    const answer = bridgeAnswer((body as { kind?: number }).kind ?? -1, ok[2], bridgeOkMessage(body, ok[2], ok[3], dmExisted))
     return this.jsonResponse(
       // A 400 carries `error` like every other HTTP error from this relay.
       {

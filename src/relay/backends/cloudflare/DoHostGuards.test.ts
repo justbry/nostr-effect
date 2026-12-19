@@ -86,7 +86,10 @@ describe("host wiring", () => {
     const { sign, decide, stored, has, channel } = setup()
     channel(key(1), "g")
     const msg = stored(sign(key(1), 9, [["h", "g"]], "hi"))
-    expect(reason(decide(sign(key(2), 9005, [["e", msg.id], ["h", "g"]])))).toBe(DELETION_DENIED)
+    // Buzz answers an unauthorized 9005 with one sentence, whatever the target.
+    expect(reason(decide(sign(key(2), 9005, [["e", msg.id], ["h", "g"]])))).toBe(
+      "restricted: only the event author or channel owner/admin can delete an event"
+    )
     const redaction = sign(key(1), 9005, [["e", msg.id], ["h", "g"]])
     expect(decide(redaction)._tag).toBe("Accept")
     stored(redaction)
