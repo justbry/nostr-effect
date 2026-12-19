@@ -5,7 +5,7 @@
  * own NostrRelayDO (own SQLite store, relay signing key and NIP-29 groups).
  */
 import { NostrRelayDO, type Env } from "./NostrRelayDO.js"
-import { parseAllowedHosts, tenantKeyFromUrl } from "./Tenant.js"
+import { UNMAPPED_HEADER, parseAllowedHosts, tenantKeyFromUrl } from "./Tenant.js"
 
 // Re-export the Durable Object class for the Worker runtime
 export { NostrRelayDO }
@@ -24,6 +24,13 @@ export default {
    */
   async fetch(request: Request, env: Env): Promise<Response> {
     let tenant = tenantKeyFromUrl(request.url)
+    let forwarded = request
+    // Only the Worker may say a request is unmapped: drop any client-sent copy.
+    if (request.headers.has(UNMAPPED_HEADER)) {
+      const headers = new Headers(request.headers)
+      headers.delete(UNMAPPED_HEADER)
+      forwarded = new Request(request, { headers })
+    }
     const allowed = parseAllowedHosts(env.ALLOWED_HOSTS)
     if (allowed !== undefined && !allowed.has(tenant)) {
       const wantsNip11 =
@@ -32,8 +39,11 @@ export default {
         (request.headers.get("accept") ?? "").includes("application/nostr+json")
       if (!wantsNip11) return NOT_FOUND()
       tenant = UNMAPPED_TENANT
+      const headers = new Headers(request.headers)
+      headers.set(UNMAPPED_HEADER, "1")
+      forwarded = new Request(request, { headers })
     }
     const stub = env.NOSTR_RELAY.get(env.NOSTR_RELAY.idFromName(tenant))
-    return stub.fetch(request)
+    return stub.fetch(forwarded)
   },
 }

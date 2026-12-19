@@ -37,6 +37,13 @@ export function tenantKeyFromUrl(url: string): string {
   return tenantKey(new URL(url).hostname)
 }
 
+/**
+ * Header the Worker sets on requests it routes to the shared "unmapped" Durable
+ * Object (a host outside `ALLOWED_HOSTS`). It is stripped from every other
+ * request, so a client cannot send it to change what a tenant advertises.
+ */
+export const UNMAPPED_HEADER = "x-relay-unmapped"
+
 /** Parse the optional `ALLOWED_HOSTS` env value. Undefined means every host is a tenant. */
 export function parseAllowedHosts(value: string | undefined): ReadonlySet<string> | undefined {
   if (value === undefined) return undefined
