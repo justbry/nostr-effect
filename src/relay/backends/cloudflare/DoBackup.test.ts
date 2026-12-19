@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { makeRelay, makeWorld, type MadeRelay, type TestWorld } from "../../../testing/do-relay.js"
-import { BACKUP_HOUR_UTC, RETRY_DELAY_MS, SLICE_CHUNKS, SLICE_DELAY_MS, nextBackupTime } from "./DoBackup.js"
+import { BACKUP_HOUR_UTC, RETRY_DELAY_MS, SLICE_CHUNKS, SLICE_DELAY_MS, clearBackupRun, nextBackupTime } from "./DoBackup.js"
 import { MAX_CHUNK_EVENTS, type Manifest } from "./DoSnapshot.js"
 import worker from "./worker.js"
 
@@ -22,14 +22,22 @@ const makeBucket = () => {
   const objects = new Map<string, Uint8Array | string>()
   const order: string[] = []
   const failures: Array<(key: string) => boolean> = []
+  const hooks: { afterPut?: ((key: string) => Promise<void> | void) | undefined } = {}
   return {
     objects,
     order,
     failures,
+    hooks,
     put: async (key: string, value: Uint8Array | string) => {
       if (failures.some((f) => f(key))) throw new Error(`R2 put failed for ${key}`)
       objects.set(key, value)
       order.push(key)
+      // R2 answers after the write; the object that asked may have moved on meanwhile.
+      await hooks.afterPut?.(key)
+      return {}
+    },
+    delete: async (key: string) => {
+      objects.delete(key)
       return {}
     },
   }
@@ -274,6 +282,55 @@ describe("a run, in slices", () => {
     error.mockRestore()
   })
 
+  test("a reset while a slice waits on R2 leaves no mixed run: the next slice starts clean", async () => {
+    const bucket = makeBucket()
+    const made = backed(bucket)
+    await touch(made)
+    insertFake(made, 0, MAX_CHUNK_EVENTS + 5)
+    let wiped = false
+    const fresh: string[] = []
+    bucket.hooks.afterPut = (key) => {
+      if (wiped || !key.endsWith("events-0001.ndjson.gz")) return
+      wiped = true
+      // the import door's reset, in the middle of the slice's await
+      made.sql.exec("DELETE FROM events")
+      clearBackupRun(made.sql)
+      fresh.push(...insertFake(made, 1000, 3))
+    }
+    await made.relay.alarm()
+    // the overtaken slice wrote nothing more: no second chunk, no manifest, no ids kept
+    expect(bucket.order).toEqual([`${PREFIX}events-0001.ndjson.gz`])
+    expect(bucket.objects.has(`${PREFIX}manifest.json`)).toBe(false)
+    expect(made.sql.exec("SELECT 1 FROM backup_ids LIMIT 1").toArray()).toHaveLength(0)
+    expect(made.sql.exec("SELECT 1 FROM tenant_meta WHERE k = 'backup_run'").toArray()).toHaveLength(0)
+
+    bucket.hooks.afterPut = undefined
+    await made.relay.alarm()
+    const manifest = manifestOf(bucket)
+    expect(manifest.events).toBe(3)
+    expect(manifest.digest).toBe(sha([...fresh].sort().join("\n")))
+    expect(manifest.chunks.map((c) => c.events)).toEqual([3])
+    const chunk = await gunzip(bucket.objects.get(`${PREFIX}events-0001.ndjson.gz`) as Uint8Array)
+    expect(chunk.split("\n").filter(Boolean).map((l) => (JSON.parse(l) as { id: string }).id).sort()).toEqual([...fresh].sort())
+  })
+
+  test("a run starts by deleting the date's earlier manifest, so a manifest never sits beside another run's chunks", async () => {
+    const bucket = makeBucket()
+    const made = backed(bucket)
+    await touch(made)
+    insertFake(made, 0, 4)
+    await made.relay.alarm()
+    expect(bucket.objects.has(`${PREFIX}manifest.json`)).toBe(true)
+    // a reset wipes the run record; the next alarm of the same date starts again
+    clearBackupRun(made.sql)
+    insertFake(made, 10, 1)
+    bucket.failures.push((key) => key.endsWith("events-0001.ndjson.gz"))
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined)
+    await made.relay.alarm()
+    error.mockRestore()
+    expect(bucket.objects.has(`${PREFIX}manifest.json`)).toBe(false)
+  })
+
   test("reset forgets a run in progress", async () => {
     const bucket = makeBucket()
     const w: TestWorld = makeWorld({ ALLOWED_HOSTS: HOST, RELAY_IMPORT_TOKEN: TOKEN }, { BACKUP: bucket, RELAY_OWNER_PUBKEY: pk(relayOwner) })
@@ -310,6 +367,12 @@ describe("backup, then reset, then import through the door: an equal status", ()
   }
   let clock = Math.floor(NOON.getTime() / 1000) - 200
 
+  // A tenant with the import token bound serves nothing while its import is open, so the
+  // source data is written through the protocol with the phase set to closed, then reopened.
+  const serving = (made: MadeRelay) =>
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'closed')")
+  const importing = (made: MadeRelay) => made.sql.exec("DELETE FROM tenant_meta WHERE k = 'import_phase'")
+
   const door = async (w: TestWorld, route: string, body?: string): Promise<Response> =>
     worker.fetch(
       new Request(`https://${HOST}/__import/${route}?tenant=${HOST}`, {
@@ -327,6 +390,7 @@ describe("backup, then reset, then import through the door: an equal status", ()
     const made = w.relayOf(HOST)
 
     // a channel with members, a repo announcement bound to it, notes, a ban and relay members
+    serving(made)
     const channel = crypto.randomUUID()
     await send(made, relayOwner, 9007, [["h", channel], ["name", "course"], ["visibility", "open"]])
     await send(made, relayOwner, 9000, [["h", channel], ["p", pk(author)], ["role", "admin"]])
@@ -336,6 +400,7 @@ describe("backup, then reset, then import through the door: an equal status", ()
     await send(made, author, 0, [], '{"name":"author"}')
     made.sql.exec("INSERT INTO relay_members (pubkey, role, added_at) VALUES (?, ?, ?)", pk(member), "member", 11)
     made.sql.exec("INSERT INTO community_bans (pubkey, banned, expires_at, reason, actor, updated_at) VALUES (?, 1, NULL, ?, ?, ?)", pk(admin), "spam", pk(relayOwner), 12)
+    importing(made)
     // the ingest bound the repo when the 30617 arrived; the backfill finds it there
     expect(await (await door(w, "backfill-git", "{}")).json()).toMatchObject({ bound: [], alreadyBound: [expect.anything()], skipped: [] })
 
@@ -349,6 +414,15 @@ describe("backup, then reset, then import through the door: an equal status", ()
     await made.relay.alarm()
     const manifest = manifestOf(bucket)
     expect(manifest).toMatchObject({ events: before["events"], digest: before["digest"], members: { count: 1 }, bans: { count: 1 } })
+    // buzz-school manifest v1: every field push.ts reads is present, and the channel numbers equal status
+    expect(Object.keys(manifest).sort()).toEqual(
+      ["bans", "bytes", "byKind", "channelState", "chunks", "community", "digest", "duplicateReplaceables", "events", "exportedAt", "invalid", "maxRowBytes", "members", "notExported", "spot", "tenant", "version"].sort()
+    )
+    expect(manifest.channelState).toMatchObject({ channels: before["channels"], members: before["channelMembers"], archived: 0, hidden: 0 })
+    expect(manifest.channelState.perChannel[channel]).toBeGreaterThanOrEqual(3)
+    expect(manifest.channelState.attributes).toMatch(/^[0-9a-f]{64}$/)
+    expect(manifest.duplicateReplaceables).toBe(0)
+    expect(manifest.notExported["git_repo_names"]).toBe(before["gitBindings"])
 
     // reset
     expect((await door(w, "reset", JSON.stringify({ confirm: "wipe-this-tenant" }))).status).toBe(200)
@@ -380,6 +454,7 @@ describe("backup, then reset, then import through the door: an equal status", ()
   test("backfill-git reads group state from the imported rows, not from the object's stale memory", async () => {
     const source = makeWorld({ ALLOWED_HOSTS: HOST, RELAY_IMPORT_TOKEN: TOKEN }, { RELAY_OWNER_PUBKEY: pk(relayOwner) })
     const from = source.relayOf(HOST)
+    serving(from)
     const channel = crypto.randomUUID()
     await send(from, relayOwner, 9007, [["h", channel], ["name", "course"], ["visibility", "open"]])
     await send(from, relayOwner, 9000, [["h", channel], ["p", pk(author)], ["role", "admin"]])

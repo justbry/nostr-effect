@@ -46,11 +46,12 @@ describe("/git/* of a tenant host goes to the gateway", () => {
     expect(w.seen).toEqual([]) // the relay's object was not asked
   })
 
-  test("with ALLOWED_HOSTS unset every host is a tenant, so git forwards", async () => {
+  test("with ALLOWED_HOSTS unset no host is a known tenant, so git is not forwarded", async () => {
     const g = gateway()
     const w = makeWorld({ GIT: g.fetcher })
-    expect((await worker.fetch(get(`https://anything.test/git/${OWNER}/r.git/info/refs`), w.env)).status).toBe(200)
-    expect(g.received).toHaveLength(1)
+    const res = await worker.fetch(get(`https://anything.test/git/${OWNER}/r.git/info/refs`), w.env)
+    expect(g.received).toEqual([])
+    expect(res.status).not.toBe(200)
   })
 
   test("a host that is not a tenant is not forwarded: 404, no gateway call, no object", async () => {

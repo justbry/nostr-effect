@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
 import { describe, expect, test } from "vite-plus/test"
 import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
-import { makeRelay, makeWorld, type TestWorld } from "../../../testing/do-relay.js"
+import { makeRelay, makeWorld, type MadeRelay, type TestWorld } from "../../../testing/do-relay.js"
 import { INTERNAL_HEADER } from "./RelayAuthority.js"
 import { MAX_IMPORT_BODY_BYTES, MIN_IMPORT_TOKEN_LENGTH, tokensEqual } from "./DoImport.js"
+import { stubFor } from "./Namespace.js"
 import worker from "./worker.js"
 
 const sk = (n: number) => new Uint8Array(32).fill(n)
@@ -119,7 +120,8 @@ describe("the tenant", () => {
     const sent = w.seen.slice(before)[0]
     expect(sent?.request.headers.get(INTERNAL_HEADER)).toBe("import")
     expect(sent?.request.headers.get("x-relay-unmapped")).toBeNull()
-    expect(sent?.request.headers.get("authorization")).toBeNull()
+    // the object checks the token again, so the bearer travels with the marker
+    expect(sent?.request.headers.get("authorization")).toBe(`Bearer ${TOKEN}`)
     expect(sent?.request.url).toBe(`https://${HOST}/__import/status`)
   })
 
@@ -142,6 +144,7 @@ describe("status", () => {
       members: 0,
       bans: 0,
       gitBindings: 0,
+      gitRepos: 0,
       channels: 0,
       channelMembers: 0,
     })
@@ -238,6 +241,16 @@ describe("events", () => {
     const w = world()
     const article = finalizeEvent({ kind: 30023, created_at: 1_700_000_000, tags: [["d", "post-1"]], content: "x" }, sk(9))
     await post(w, "events", ndjson([article]))
+    // an open import serves nothing: the same query is refused until the door closes
+    const refused = await w.relayOf(HOST).relay.fetch(
+      new Request(`http://${HOST}/query`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pubkey": pk(relayOwner) },
+        body: JSON.stringify({ kinds: [30023], "#d": ["post-1"] }),
+      })
+    )
+    expect(refused.status).toBe(503)
+    await ok(await post(w, "close", { events: 1, digest: buzzDigest([article.id]), members: 0, bans: 0 }))
     const res = await w.relayOf(HOST).relay.fetch(
       new Request(`http://${HOST}/query`, {
         method: "POST",
@@ -414,8 +427,173 @@ describe("close, and the phase after it", () => {
     const w = await loaded()
     await post(w, "close", want)
     const made = w.relayOf(HOST)
-    const again = makeRelay({ RELAY_OWNER_PUBKEY: pk(relayOwner) }, made.sql)
-    const res = await again.relay.fetch(new Request(`https://${HOST}/__import/status`, { headers: { [INTERNAL_HEADER]: "import" } }))
+    const again = makeRelay({ RELAY_OWNER_PUBKEY: pk(relayOwner), RELAY_IMPORT_TOKEN: TOKEN }, made.sql)
+    const res = await again.relay.fetch(
+      new Request(`https://${HOST}/__import/status`, { headers: { [INTERNAL_HEADER]: "import", authorization: `Bearer ${TOKEN}` } })
+    )
     expect(await res.json()).toMatchObject({ phase: "closed" })
+  })
+})
+
+describe("the object does not trust the marker alone", () => {
+  /** The Worker's own call: the stub of the tenant, no door in front of it. */
+  const raw = (w: TestWorld, headers: Record<string, string>): Promise<Response> =>
+    stubFor(w.env, HOST).fetch(new Request(`https://${HOST}/__import/status`, { headers }))
+
+  test("no token bound at the object: the marker and a bearer still get 404", async () => {
+    const w = world({}, { RELAY_IMPORT_TOKEN: undefined })
+    expect((await raw(w, { [INTERNAL_HEADER]: "import", authorization: `Bearer ${TOKEN}` })).status).toBe(404)
+    expect((await raw(w, { [INTERNAL_HEADER]: "import" })).status).toBe(404)
+  })
+
+  test("a token under the minimum is not a token", async () => {
+    const short = "s".repeat(MIN_IMPORT_TOKEN_LENGTH - 1)
+    const w = world({}, { RELAY_IMPORT_TOKEN: short })
+    expect((await raw(w, { [INTERNAL_HEADER]: "import", authorization: `Bearer ${short}` })).status).toBe(404)
+  })
+
+  test("the marker without a bearer, or with the wrong one, gets 404", async () => {
+    const w = world()
+    expect((await raw(w, { [INTERNAL_HEADER]: "import" })).status).toBe(404)
+    expect((await raw(w, { [INTERNAL_HEADER]: "import", authorization: `Bearer ${"x".repeat(40)}` })).status).toBe(404)
+    expect((await raw(w, { [INTERNAL_HEADER]: "import", authorization: TOKEN })).status).toBe(404)
+  })
+
+  test("the right bearer without the import marker gets 404, and so does another marker's value", async () => {
+    const w = world()
+    expect((await raw(w, { authorization: `Bearer ${TOKEN}` })).status).toBe(404)
+    expect((await raw(w, { [INTERNAL_HEADER]: "admission", authorization: `Bearer ${TOKEN}` })).status).toBe(404)
+  })
+
+  test("the marker and the right bearer answer", async () => {
+    const w = world()
+    const res = await raw(w, { [INTERNAL_HEADER]: "import", authorization: `Bearer ${TOKEN}` })
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({ phase: "open", tenant: HOST })
+  })
+
+  test("a refused call binds no tenant and creates nothing", async () => {
+    const w = world({}, { RELAY_IMPORT_TOKEN: undefined })
+    await raw(w, { [INTERNAL_HEADER]: "import", authorization: `Bearer ${TOKEN}` })
+    expect(w.relayOf(HOST).sql.exec("SELECT 1 FROM tenant_meta WHERE k = 'tenant'").toArray()).toEqual([])
+  })
+})
+
+describe("an imported private channel", () => {
+  const outsider = sk(8)
+  const at = (n: number) => 1_700_000_000 + n
+  const query = (made: MadeRelay, signer: Uint8Array, channel: string) =>
+    made.relay.fetch(
+      new Request(`http://${HOST}/query`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pubkey": pk(signer) },
+        body: JSON.stringify({ kinds: [9], "#h": [channel] }),
+      })
+    )
+  const idsOf = async (res: Response): Promise<string[]> => {
+    const body = (await res.json()) as { events?: Array<{ id: string }> } | Array<{ id: string }>
+    return (Array.isArray(body) ? body : (body.events ?? [])).map((e) => e.id)
+  }
+
+  /**
+   * A private channel as a live relay holds it, exported: the group events, the
+   * relay-signed projection rows, and a message by a member. The source object
+   * serves while its import phase is closed, like any live relay.
+   */
+  const fixture = async () => {
+    const source = world()
+    const made = source.relayOf(HOST)
+    made.sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES ('import_phase', 'closed')")
+    const channel = crypto.randomUUID()
+    const base = Math.floor(Date.now() / 1000) - 100
+    const send = async (signer: Uint8Array, kind: number, tags: string[][], content: string, n: number) => {
+      const res = await made.relay.fetch(
+        new Request(`http://${HOST}/events`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pubkey": pk(signer) },
+          body: JSON.stringify(finalizeEvent({ kind, created_at: base + n, tags, content }, signer)),
+        })
+      )
+      const body = (await res.json()) as { accepted?: boolean; message?: string }
+      expect(body.accepted, body.message).toBe(true)
+    }
+    await send(relayOwner, 9007, [["h", channel], ["name", "secret"], ["visibility", "private"]], "", 1)
+    await send(relayOwner, 9000, [["h", channel], ["p", pk(member)]], "", 2)
+    await send(member, 9, [["h", channel]], "private words", 3)
+    const rows = made.sql
+      .exec<{ id: string; pubkey: string; created_at: number; kind: number; tags: string; content: string; sig: string }>(
+        "SELECT id, pubkey, created_at, kind, tags, content, sig FROM events"
+      )
+      .toArray()
+    const message = rows.find((r) => r.kind === 9)
+    if (message === undefined) throw new Error("no message")
+    return {
+      channel,
+      lines: ndjson(rows.map((r) => ({ ...r, tags: JSON.parse(r.tags) }))),
+      count: rows.length,
+      digest: buzzDigest(rows.map((r) => r.id)),
+      messageId: message.id,
+    }
+  }
+
+  test("nobody reads it while the import is open; after close only its members do", async () => {
+    const { channel, lines, count, digest, messageId } = await fixture()
+    const w = world()
+    await ok(await post(w, "events", lines))
+    const made = w.relayOf(HOST)
+
+    // open: the rows are there but the engine has not seen the group; nobody is served
+    expect((await query(made, outsider, channel)).status).toBe(503)
+    expect((await query(made, member, channel)).status).toBe(503)
+    expect(
+      (await made.relay.fetch(new Request(`http://${HOST}/count`, { method: "POST", headers: { "x-pubkey": pk(outsider) }, body: "{}" }))).status
+    ).toBe(503)
+
+    await ok(await post(w, "close", { events: count, digest, members: 0, bans: 0 }))
+
+    // closed: group state is rebuilt from the rows, so the outsider is out and the member is in
+    expect(await idsOf(await query(made, outsider, channel))).toEqual([])
+    expect(await idsOf(await query(made, member, channel))).toEqual([messageId])
+  })
+
+  test("a message of a group the engine does not know is not readable by a stranger", async () => {
+    const w = world()
+    const made = w.relayOf(HOST)
+    const channel = crypto.randomUUID()
+    const orphan = finalizeEvent({ kind: 9, created_at: at(5), tags: [["h", channel]], content: "no group event" }, member)
+    await ok(await post(w, "events", ndjson([orphan])))
+    await ok(await post(w, "close", { events: 1, digest: buzzDigest([orphan.id]), members: 0, bans: 0 }))
+    expect(await idsOf(await query(made, outsider, channel))).toEqual([])
+  })
+})
+
+describe("an open import serves only static NIP-11 and preflights", () => {
+  test("HTTP routes answer 503; NIP-11 and OPTIONS still answer", async () => {
+    const w = world()
+    const made = w.relayOf(HOST)
+    await ok(await post(w, "events", ndjson(fixtureEvents())))
+    const get = (path: string, init: RequestInit = {}) => made.relay.fetch(new Request(`https://${HOST}${path}`, init))
+    expect((await get("/.well-known/nostr.json?name=x")).status).toBe(503)
+    expect((await get("/events", { method: "POST", body: "{}" })).status).toBe(503)
+    expect((await get("/info")).status).toBe(200)
+    expect((await get("/", { headers: { accept: "application/nostr+json" } })).status).toBe(200)
+    expect((await get("/", { method: "OPTIONS" })).status).toBe(204)
+  })
+
+  test("a tenant whose import was never opened by a token is served: the gate needs the token bound", async () => {
+    const w = world({}, { RELAY_IMPORT_TOKEN: undefined })
+    const made = w.relayOf(HOST)
+    expect((await made.relay.fetch(new Request(`https://${HOST}/.well-known/nostr.json?name=x`))).status).not.toBe(503)
+  })
+})
+
+describe("status counts", () => {
+  test("gitBindings counts git_repo_names (what buzz-school compares); gitRepos counts git_repos", async () => {
+    const w = world()
+    const made = w.relayOf(HOST)
+    made.sql.exec("INSERT INTO git_repo_names (d, owner, created) VALUES (?, ?, ?)", "alpha", pk(author), 1)
+    made.sql.exec("INSERT INTO git_repo_names (d, owner, created) VALUES (?, ?, ?)", "beta", pk(author), 2)
+    made.sql.exec("INSERT INTO git_repos (owner, d, channel, created) VALUES (?, ?, ?, ?)", pk(author), "alpha", "c1", 1)
+    expect(await status(w)).toMatchObject({ gitBindings: 2, gitRepos: 1 })
   })
 })

@@ -28,6 +28,8 @@ import type { SqlStorage } from "./DoSqliteStore.js"
 import {
   MAX_CHUNK_BYTES,
   MAX_CHUNK_EVENTS,
+  channelState,
+  duplicateReplaceableCount,
   listBans,
   listMembers,
   lineOf,
@@ -49,10 +51,32 @@ export const SLICE_DELAY_MS = 1000
 export const RETRY_DELAY_MS = 5 * 60 * 1000
 
 const RUN_KEY = "backup_run"
+const GENERATION_KEY = "backup_gen"
+
+/** Thrown inside a slice when a reset (or a new run) happened while it awaited R2. */
+class StaleRun extends Error {}
+
+/** Counts the runs and resets so far. A slice that finds it changed has been overtaken. */
+const generationOf = (sql: SqlStorage): number => {
+  const row = sql.exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = ?", GENERATION_KEY).toArray()[0]
+  return row === undefined ? 0 : Number(row.v)
+}
+
+const bumpGeneration = (sql: SqlStorage): number => {
+  const next = generationOf(sql) + 1
+  sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES (?, ?)", GENERATION_KEY, String(next))
+  return next
+}
+
+/** After every await of a slice: the run it is writing is still the current one. */
+const stillCurrent = (sql: SqlStorage, generation: number): void => {
+  if (generationOf(sql) !== generation) throw new StaleRun("the backup run was reset while a slice was writing")
+}
 
 /** The part of an R2 bucket the backup uses. */
 export interface BackupBucket {
   put(key: string, value: Uint8Array | string, options?: { httpMetadata?: { contentType?: string } }): Promise<unknown>
+  delete(key: string): Promise<unknown>
 }
 
 /** Where a run stands; stored as JSON in `tenant_meta`. */
@@ -73,6 +97,8 @@ export interface BackupDeps {
   readonly bucket: BackupBucket
   /** The tenant this object serves. */
   readonly tenant: string
+  /** The relay's signing key, whose projection events the channel state is read from. */
+  readonly relayPubkey: string
   /** Milliseconds since the epoch. */
   readonly now: () => number
 }
@@ -99,11 +125,15 @@ const saveRun = (sql: SqlStorage, run: RunState): void => {
   sql.exec("INSERT OR REPLACE INTO tenant_meta (k, v) VALUES (?, ?)", RUN_KEY, JSON.stringify(run))
 }
 
-/** Forget a run in progress (the events it was walking were wiped). */
-export const clearBackupRun = (sql: SqlStorage): void => {
+/**
+ * Forget a run in progress (the events it was walking were wiped). A slice that is
+ * awaiting R2 at that moment notices the new generation and writes nothing more.
+ */
+export const clearBackupRun = (sql: SqlStorage): number => {
   ensureIdTable(sql)
   sql.exec("DELETE FROM tenant_meta WHERE k = ?", RUN_KEY)
   sql.exec("DELETE FROM backup_ids")
+  return bumpGeneration(sql)
 }
 
 const encoder = new TextEncoder()
@@ -151,7 +181,7 @@ const startRun = (sql: SqlStorage, nowMs: number): RunState => {
 }
 
 /** Writes the next chunk; false when there are no events past the cursor. */
-const writeChunk = async (deps: BackupDeps, run: RunState): Promise<boolean> => {
+const writeChunk = async (deps: BackupDeps, run: RunState, generation: number): Promise<boolean> => {
   const { sql } = deps
   const rows = sql
     .exec<EventRow>(
@@ -189,6 +219,7 @@ const writeChunk = async (deps: BackupDeps, run: RunState): Promise<boolean> => 
   await deps.bucket.put(`${backupPrefix(deps.tenant, run.date)}${file}`, await gzip(body), {
     httpMetadata: { contentType: "application/gzip" },
   })
+  stillCurrent(sql, generation)
 
   for (const id of ids) sql.exec("INSERT OR IGNORE INTO backup_ids (id) VALUES (?)", id)
   run.chunks.push({ file, events: lines.length, bytes: body.byteLength, sha256: bytesToHex(hash.digest()) })
@@ -221,7 +252,7 @@ const idsSummary = (sql: SqlStorage, total: number): { digest: string; spot: str
   return { digest: bytesToHex(hash.digest()), spot }
 }
 
-const finish = async (deps: BackupDeps, run: RunState): Promise<void> => {
+const finish = async (deps: BackupDeps, run: RunState, generation: number): Promise<void> => {
   const { sql, bucket } = deps
   const prefix = backupPrefix(deps.tenant, run.date)
   const members = listMembers(sql)
@@ -229,7 +260,9 @@ const finish = async (deps: BackupDeps, run: RunState): Promise<void> => {
   const membersBody = JSON.stringify(members)
   const bansBody = JSON.stringify(bans)
   await bucket.put(`${prefix}members.json`, membersBody, { httpMetadata: { contentType: "application/json" } })
+  stillCurrent(sql, generation)
   await bucket.put(`${prefix}bans.json`, bansBody, { httpMetadata: { contentType: "application/json" } })
+  stillCurrent(sql, generation)
   const { digest, spot } = idsSummary(sql, run.events)
   const manifest: Manifest = {
     version: 1,
@@ -246,12 +279,15 @@ const finish = async (deps: BackupDeps, run: RunState): Promise<void> => {
     members: { count: members.length, sha256: sha256Hex(membersBody) },
     bans: { count: bans.length, sha256: sha256Hex(bansBody) },
     spot,
+    channelState: channelState(sql, deps.relayPubkey),
+    duplicateReplaceables: duplicateReplaceableCount(sql),
     notExported: notExportedCounts(sql),
   }
   // Last: its presence says every file it names was written.
   await bucket.put(`${prefix}manifest.json`, `${JSON.stringify(manifest, null, 2)}\n`, {
     httpMetadata: { contentType: "application/json" },
   })
+  stillCurrent(sql, generation)
   run.done = true
   saveRun(sql, run)
   sql.exec("DELETE FROM backup_ids")
@@ -268,14 +304,27 @@ const finish = async (deps: BackupDeps, run: RunState): Promise<void> => {
 export const runBackupSlice = async (deps: BackupDeps): Promise<{ done: boolean; date: string }> => {
   ensureIdTable(deps.sql)
   const nowMs = deps.now()
+  const today = new Date(nowMs).toISOString().slice(0, 10)
   let run = loadRun(deps.sql)
-  if (run?.done === true && run.date === new Date(nowMs).toISOString().slice(0, 10)) return { done: true, date: run.date }
-  if (run === undefined || run.done) run = startRun(deps.sql, nowMs)
-  for (let i = 0; i < SLICE_CHUNKS; i += 1) {
-    if (!(await writeChunk(deps, run))) {
-      await finish(deps, run)
-      return { done: true, date: run.date }
+  if (run?.done === true && run.date === today) return { done: true, date: run.date }
+  try {
+    if (run === undefined || run.done) {
+      // The date's earlier manifest (a run a reset overtook, or yesterday's UTC date
+      // rerun) goes first: a manifest never sits beside chunks of another run.
+      await deps.bucket.delete(`${backupPrefix(deps.tenant, today)}manifest.json`)
+      run = startRun(deps.sql, nowMs)
     }
+    const generation = generationOf(deps.sql)
+    for (let i = 0; i < SLICE_CHUNKS; i += 1) {
+      if (!(await writeChunk(deps, run, generation))) {
+        await finish(deps, run, generation)
+        return { done: true, date: run.date }
+      }
+    }
+    return { done: false, date: run.date }
+  } catch (error) {
+    // Overtaken by a reset: nothing of this slice is kept; the next one starts a new run.
+    if (error instanceof StaleRun) return { done: false, date: run?.date ?? today }
+    throw error
   }
-  return { done: false, date: run.date }
 }

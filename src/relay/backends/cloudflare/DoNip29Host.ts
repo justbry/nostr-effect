@@ -1222,7 +1222,12 @@ export const createDoNip29Host = (
       : groupIdOf(event)
     if (groupId === undefined) return true
     const group = bundle.engine.getGroup(groupId)
-    if (!group || group.deleted || !group.isPrivate) return true
+    // A group the engine does not know is not public: the protocol cannot store an
+    // event for one (the engine refuses it), so such a row came in beside the
+    // protocol (the import door) and this engine has not replayed its group yet.
+    // Nothing can vouch that it is open, so only the relay itself may read it.
+    if (!group) return viewer === relayPubkey
+    if (group.deleted || !group.isPrivate) return true
     if (viewer === undefined) return false
     if (viewer === relayPubkey || group.members.has(viewer)) return true
     // A removed member still learns of their own removal.

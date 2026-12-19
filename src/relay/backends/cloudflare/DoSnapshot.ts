@@ -59,7 +59,23 @@ export interface ChunkInfo {
   sha256: string
 }
 
-/** buzz-school's manifest, version 1. */
+/**
+ * buzz-school's `ChannelState`. `channels` and `members` are the numbers the door's
+ * `status` reports as `channels` and `channelMembers`, so a manifest and a restored
+ * tenant compare. `attributes` is a digest of each channel's projected tags: it is
+ * computed the same way on every DO tenant, and is not comparable with the one
+ * buzz-school computes from Postgres columns.
+ */
+export interface ChannelState {
+  channels: number
+  archived: number
+  members: number
+  hidden: number
+  perChannel: Record<string, number>
+  attributes: string
+}
+
+/** buzz-school's manifest, version 1 (`relay-move/manifest.ts`). */
 export interface Manifest {
   version: 1
   tenant: string
@@ -75,6 +91,8 @@ export interface Manifest {
   members: { count: number; sha256: string }
   bans: { count: number; sha256: string }
   spot: string[]
+  channelState: ChannelState
+  duplicateReplaceables: number
   notExported: Record<string, number>
 }
 
@@ -96,7 +114,10 @@ export interface TenantCounts {
   digest: string
   members: number
   bans: number
+  /** Rows of `git_repo_names`: what buzz-school compares with the manifest's `notExported.git_repo_names`. */
   gitBindings: number
+  /** Rows of `git_repos`, one per bound `(owner, repo)`. Additive: the move does not read it. */
+  gitRepos: number
   channels: number
   channelMembers: number
 }
@@ -183,12 +204,119 @@ export const channelCounts = (sql: SqlStorage, relayPubkey: string): { channels:
   return { channels, channelMembers }
 }
 
+/**
+ * The manifest's `channelState`, from the relay's own stored projection and
+ * metadata events: relay-signed 39000 (one per channel, `d` = channel id) and
+ * 39002 (its members as `p` tags), and the newest kind 9002 per channel for the
+ * archived flag. `hidden` is the DM-hidden rows.
+ */
+export const channelState = (sql: SqlStorage, relayPubkey: string): ChannelState => {
+  const attrs: Array<[string, string]> = []
+  let after = ""
+  for (;;) {
+    const rows = sql
+      .exec<{ id: string; d_tag: string | null; tags: string }>(
+        "SELECT id, d_tag, tags FROM events WHERE kind = ? AND pubkey = ? AND id > ? ORDER BY id LIMIT 500",
+        GROUP_METADATA_KIND,
+        relayPubkey,
+        after
+      )
+      .toArray()
+    if (rows.length === 0) break
+    for (const row of rows) {
+      const tags = JSON.parse(row.tags) as string[][]
+      const d = row.d_tag ?? tags.find((t) => t[0] === "d")?.[1] ?? ""
+      attrs.push([d, JSON.stringify(tags.filter((t) => t[0] !== "d").map((t) => JSON.stringify(t)).sort())])
+    }
+    after = (rows[rows.length - 1] as { id: string }).id
+  }
+  attrs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+
+  const perChannel: Record<string, number> = {}
+  after = ""
+  for (;;) {
+    const rows = sql
+      .exec<{ id: string; d_tag: string | null; tags: string }>(
+        "SELECT id, d_tag, tags FROM events WHERE kind = ? AND pubkey = ? AND id > ? ORDER BY id LIMIT 500",
+        GROUP_MEMBERS_KIND,
+        relayPubkey,
+        after
+      )
+      .toArray()
+    if (rows.length === 0) break
+    for (const row of rows) {
+      const tags = JSON.parse(row.tags) as string[][]
+      const d = row.d_tag ?? tags.find((t) => t[0] === "d")?.[1] ?? ""
+      perChannel[d] = tags.filter((t) => t[0] === "p").length
+    }
+    after = (rows[rows.length - 1] as { id: string }).id
+  }
+  const sortedPerChannel = Object.fromEntries(Object.entries(perChannel).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+
+  // Archived: the last kind 9002 that names the flag, per channel.
+  const flags = new Map<string, boolean>()
+  let afterRow = { createdAt: -1, id: "" }
+  for (;;) {
+    const rows = sql
+      .exec<{ id: string; created_at: number; tags: string }>(
+        "SELECT id, created_at, tags FROM events WHERE kind = 9002 AND (created_at > ? OR (created_at = ? AND id > ?)) ORDER BY created_at, id LIMIT 500",
+        afterRow.createdAt,
+        afterRow.createdAt,
+        afterRow.id
+      )
+      .toArray()
+    if (rows.length === 0) break
+    for (const row of rows) {
+      const tags = JSON.parse(row.tags) as string[][]
+      const h = tags.find((t) => t[0] === "h")?.[1]
+      const flag = tags.find((t) => t[0] === "archived")?.[1]
+      if (h !== undefined && (flag === "true" || flag === "false")) flags.set(h, flag === "true")
+    }
+    const last = rows[rows.length - 1] as { id: string; created_at: number }
+    afterRow = { createdAt: Number(last.created_at), id: last.id }
+  }
+  const live = new Set(attrs.map(([d]) => d))
+  const counts = channelCounts(sql, relayPubkey)
+  return {
+    channels: counts.channels,
+    archived: [...flags].filter(([h, archived]) => archived && live.has(h)).length,
+    members: counts.channelMembers,
+    hidden: count(sql, "SELECT COUNT(*) AS n FROM dm_hidden"),
+    perChannel: sortedPerChannel,
+    attributes: sha256Hex(JSON.stringify(attrs)),
+  }
+}
+
+/**
+ * buzz-school's `duplicateReplaceables` over the ids a backup exported (the rows
+ * of `backup_ids` still in `events`): replaceable keys held by more than one
+ * event. The relay's own writes keep one; a raw import can leave more.
+ */
+export const duplicateReplaceableCount = (sql: SqlStorage): number =>
+  count(
+    sql,
+    `SELECT COUNT(*) AS n FROM (
+       SELECT 1 FROM events e JOIN backup_ids b ON b.id = e.id
+       WHERE e.kind = 0 OR e.kind = 3 OR (e.kind >= 10000 AND e.kind < 20000)
+       GROUP BY e.pubkey, e.kind HAVING COUNT(*) > 1
+     )`
+  ) +
+  count(
+    sql,
+    `SELECT COUNT(*) AS n FROM (
+       SELECT 1 FROM events e JOIN backup_ids b ON b.id = e.id
+       WHERE e.kind >= 30000 AND e.kind < 40000
+       GROUP BY e.pubkey, e.kind, COALESCE(e.d_tag, '') HAVING COUNT(*) > 1
+     )`
+  )
+
 /** Every number `status` reports besides phase and tenant. */
 export const tenantCounts = (sql: SqlStorage, relayPubkey: string): TenantCounts => ({
   ...eventDigest(sql),
   members: memberCount(sql),
   bans: banCount(sql),
-  gitBindings: count(sql, "SELECT COUNT(*) AS n FROM git_repos"),
+  gitBindings: count(sql, "SELECT COUNT(*) AS n FROM git_repo_names"),
+  gitRepos: count(sql, "SELECT COUNT(*) AS n FROM git_repos"),
   ...channelCounts(sql, relayPubkey),
 })
 

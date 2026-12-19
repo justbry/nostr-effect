@@ -48,8 +48,9 @@ export default {
     }
     const allowed = parseAllowedHosts(env.ALLOWED_HOSTS)
     // Git of a tenant host goes to the gateway with the original URL and Host; the
-    // internal and unmapped markers are already stripped from `forwarded`.
-    if (pathname.startsWith(GIT_PREFIX) && (allowed === undefined || allowed.has(tenant))) {
+    // internal and unmapped markers are already stripped from `forwarded`. Only a
+    // host ALLOWED_HOSTS names: with the list unset every host would be a tenant.
+    if (pathname.startsWith(GIT_PREFIX) && allowed !== undefined && allowed.has(tenant)) {
       return env.GIT === undefined ? new Response("git unavailable", { status: 503 }) : env.GIT.fetch(forwarded)
     }
     if (allowed !== undefined && !allowed.has(tenant)) {

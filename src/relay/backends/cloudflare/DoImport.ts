@@ -12,27 +12,24 @@
  * the bearer in constant time, takes the tenant from `?tenant=` (it must be in
  * `ALLOWED_HOSTS`), and forwards the call to that tenant's Durable Object with
  * the internal marker the Worker itself sets. A marker the client sent is never
- * forwarded: the forwarded request is built from the content type and the body
- * only. The Durable Object side is DoImportDoor.ts.
+ * forwarded: the forwarded request is built from the content type, the bearer and
+ * the body only. The object checks the same token again and does not take the
+ * marker on trust (`importAuthorized`). The Durable Object side is DoImportDoor.ts.
  */
-import { sha256 } from "@noble/hashes/sha256"
 import type { Env } from "./NostrRelayDO.js"
 import { stubFor } from "./Namespace.js"
 import { INTERNAL_HEADER } from "./RelayAuthority.js"
 import { hostnameOf, parseAllowedHosts, tenantKey } from "./Tenant.js"
+import { IMPORT_MARKER, MIN_IMPORT_TOKEN_LENGTH, bearerOf, tokensEqual } from "./DoImportDoor.js"
 import { MAX_CHUNK_BYTES } from "./DoSnapshot.js"
+
+export { IMPORT_MARKER, MIN_IMPORT_TOKEN_LENGTH, tokensEqual }
 
 /** Every door path starts with this. */
 export const IMPORT_PREFIX = "/__import/"
 
-/** The door stays shut for a token shorter than this. */
-export const MIN_IMPORT_TOKEN_LENGTH = 32
-
 /** Largest request body the door reads: one chunk. */
 export const MAX_IMPORT_BODY_BYTES = MAX_CHUNK_BYTES
-
-/** The value the Worker puts in the internal marker on a door call. */
-export const IMPORT_MARKER = "import"
 
 export const isImportPath = (pathname: string): boolean => pathname.startsWith(IMPORT_PREFIX)
 
@@ -40,27 +37,6 @@ const NOT_FOUND = (): Response => new Response("not found", { status: 404 })
 
 const json = (body: unknown, status: number): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
-
-/**
- * Whether `presented` equals `token`, in time that depends on neither value:
- * both are hashed to 32 bytes first, so the length of the token never shows,
- * and the digests are compared without an early exit.
- */
-export const tokensEqual = (presented: string, token: string): boolean => {
-  const encoder = new TextEncoder()
-  const a = sha256(encoder.encode(presented))
-  const b = sha256(encoder.encode(token))
-  let diff = 0
-  for (let i = 0; i < a.length; i += 1) diff |= (a[i] as number) ^ (b[i] as number)
-  return diff === 0
-}
-
-const bearerOf = (request: Request): string | undefined => {
-  const header = request.headers.get("authorization")
-  if (header === null) return undefined
-  const match = /^Bearer (.+)$/i.exec(header.trim())
-  return match?.[1]
-}
 
 /** Reads the body up to `limit` bytes; undefined when it is larger. */
 const readBounded = async (request: Request, limit: number): Promise<Uint8Array | undefined> => {
@@ -125,9 +101,10 @@ export const handleImportDoor = async (request: Request, env: Env): Promise<Resp
     if (body === undefined) return json({ error: "body too large" }, 413)
   }
 
-  // Built from nothing the client chose except the content type: a marker it
-  // sent is dropped, and the one on this request is the Worker's own.
-  const headers = new Headers({ [INTERNAL_HEADER]: IMPORT_MARKER })
+  // Built from nothing the client chose except the content type and the bearer: a
+  // marker it sent is dropped, and the one on this request is the Worker's own. The
+  // bearer goes on so that the object checks the token itself (see importAuthorized).
+  const headers = new Headers({ [INTERNAL_HEADER]: IMPORT_MARKER, authorization: `Bearer ${presented}` })
   const contentType = request.headers.get("content-type")
   if (contentType !== null) headers.set("content-type", contentType)
   const forwarded = new Request(`https://${tenant}${IMPORT_PREFIX}${route}`, {

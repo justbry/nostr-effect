@@ -64,7 +64,9 @@ export const makeWorld = (env: Record<string, unknown> = {}, relayEnv: Record<st
   const relayOf = (tenant: string): MadeRelay => {
     let made = relays.get(tenant)
     if (made === undefined) {
-      made = makeRelay(relayEnv)
+      // Same bindings as the Worker's, like a deployed script: the import token is both.
+      const token = env.RELAY_IMPORT_TOKEN === undefined ? {} : { RELAY_IMPORT_TOKEN: env.RELAY_IMPORT_TOKEN }
+      made = makeRelay({ ...token, ...relayEnv })
       relays.set(tenant, made)
     }
     return made

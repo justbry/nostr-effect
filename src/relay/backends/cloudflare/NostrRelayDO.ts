@@ -70,7 +70,7 @@ import {
   type GitRepos,
 } from "./DoGitRepos.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
-import { createImportDoor, type ImportDoor } from "./DoImportDoor.js"
+import { createImportDoor, getPhase, importAuthorized, MIN_IMPORT_TOKEN_LENGTH, type ImportDoor } from "./DoImportDoor.js"
 import { RETRY_DELAY_MS, SLICE_DELAY_MS, clearBackupRun, nextBackupTime, runBackupSlice, type BackupBucket } from "./DoBackup.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -216,15 +216,16 @@ export class NostrRelayDO implements DurableObject {
   private relayInfo: RelayInfo | null = null
   /** RELAY_PUBKEY: an operator-chosen key advertised on every host. */
   private readonly operatorPubkey: string | undefined
-  private readonly nipRegistryLayer: Layer.Layer<NipRegistry>
-  private readonly layers: Layer.Layer<
+  private nipRegistryLayer: Layer.Layer<NipRegistry>
+  private layers: Layer.Layer<
     MessageHandler | SubscriptionManager | ConnectionManager | AuthService
   >
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
   private readonly invites: InviteRoutesDeps
   private readonly uploadLimiter = new UploadLimiter()
-  private readonly nip29: DoNip29Host
+  /** Replaced by {@link rebuildGroupState} when events were written around the engine. */
+  private nip29: DoNip29Host
   private readonly media: MediaBucket | undefined
   private readonly mediaMaxBytes: number
   /** Configured RELAY_URLS; only those naming this DO's tenant are honoured. */
@@ -242,12 +243,14 @@ export class NostrRelayDO implements DurableObject {
   private readonly allowNipOa: boolean
   /** The import door's routes (`/__import/*`), reached only through the Worker's authenticated door. */
   private readonly importDoor: ImportDoor
-  /** RELAY_PRIVATE_KEY as configured, to rebuild group state from stored events (see {@link importBackfill}). */
-  private readonly relayKeyConfig: string | undefined
   /** R2 bucket of the nightly backup; without it there is no alarm. */
   private readonly backupBucket: BackupBucket | undefined
   /** Whether this instance has already made sure the daily backup alarm is set. */
   private alarmEnsured = false
+  /** RELAY_IMPORT_TOKEN when it is long enough to open the import door; the door answers 404 without it. */
+  private readonly importToken: string | undefined
+  /** The environment the pipeline is built from (again, by {@link rebuildGroupState}). */
+  private readonly env: Env
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -269,7 +272,6 @@ export class NostrRelayDO implements DurableObject {
     })
 
     this.bans = createBans(this.sql)
-    this.relayKeyConfig = env.RELAY_PRIVATE_KEY
     this.backupBucket = env.BACKUP as unknown as BackupBucket | undefined
     this.gitRepos = createGitRepos(this.sql)
     this.allowNipOa = env.ALLOW_NIP_OA_AUTH === "true"
@@ -305,10 +307,65 @@ export class NostrRelayDO implements DurableObject {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS ws_subs (conn_id TEXT NOT NULL, sub_id TEXT NOT NULL, filters TEXT NOT NULL, PRIMARY KEY (conn_id, sub_id))"
     )
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tenant_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    this.sql.exec("CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
+    const storedTenant = this.sql
+      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = 'tenant'")
+      .toArray()[0]?.v
+    if (storedTenant !== undefined) this.tenant = storedTenant
+    for (const row of this.sql
+      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k LIKE 'authority:%'")
+      .toArray()) {
+      this.authorities.add(row.v)
+    }
+    this.configuredRelayUrls = env.RELAY_URLS
+      ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
+      : DEFAULT_RELAY_URLS
+    this.refreshAuthRelayUrls()
+
     // Durable NIP-29 groups, signed by the relay's own key
     this.store = makeDoSqliteStore(this.sql)
+    this.env = env
+    this.importToken =
+      env.RELAY_IMPORT_TOKEN !== undefined && env.RELAY_IMPORT_TOKEN.length >= MIN_IMPORT_TOKEN_LENGTH
+        ? env.RELAY_IMPORT_TOKEN
+        : undefined
+    const pipeline = this.buildPipeline()
+    this.nip29 = pipeline.nip29
+    this.nipRegistryLayer = pipeline.nipRegistryLayer
+    this.layers = pipeline.layers
+
+    this.importDoor = createImportDoor({
+      sql: this.sql,
+      tenant: () => this.tenant as string,
+      relayPubkey: () => this.nip29.relayPubkey,
+      rebuild: () => this.rebuildGroupState(),
+      ownerPubkey: this.membership.ownerPubkey,
+      reopenTenant: env.RELAY_IMPORT_REOPEN === undefined ? undefined : tenantKey(env.RELAY_IMPORT_REOPEN),
+      backfillGit: () => this.importBackfill(),
+      onWipe: () => clearBackupRun(this.sql),
+    })
+
+    // Last, so the runtime it uses sees the finished layer stack.
+    state.blockConcurrencyWhile(() => this.restoreConnections())
+    // A known tenant with a backup bucket gets its daily alarm back after a restart.
+    if (this.backupBucket !== undefined && this.tenant !== undefined) {
+      state.blockConcurrencyWhile(() => this.ensureBackupAlarm())
+    }
+  }
+
+  /**
+   * The NIP-29 engine, the module registry and the Effect layer stack. The engine
+   * replays the stored events when it is made, so building it again is how group
+   * state is brought back in step with rows written around it (the import door).
+   */
+  private buildPipeline(): {
+    nip29: DoNip29Host
+    nipRegistryLayer: Layer.Layer<NipRegistry>
+    layers: Layer.Layer<MessageHandler | SubscriptionManager | ConnectionManager | AuthService>
+  } {
+    const env = this.env
     const nip29 = createDoNip29Host(this.sql, this.store, env.RELAY_PRIVATE_KEY)
-    this.nip29 = nip29
 
     // Create custom NIP-11 module with environment config
     const nip11Config: {
@@ -333,28 +390,13 @@ export class NostrRelayDO implements DurableObject {
     // Events that reference media must name blobs this relay stores. Only when R2
     // is bound: without it nothing can have been uploaded, so the check would
     // reject every imeta event.
-    this.configuredRelayUrls = env.RELAY_URLS
-      ? env.RELAY_URLS.split(",").map((u) => u.trim()).filter(Boolean)
-      : DEFAULT_RELAY_URLS
     if (this.media !== undefined) {
       modules.push(createMediaImetaModule(this.media, mediaBasesFromRelayUrls(this.configuredRelayUrls)))
     }
 
     // Keep NipRegistry layer reference for relay info lookup
-    this.nipRegistryLayer = NipRegistryLive(modules)
+    const nipRegistryLayer = NipRegistryLive(modules)
 
-    this.sql.exec("CREATE TABLE IF NOT EXISTS tenant_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-    this.sql.exec("CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
-    const storedTenant = this.sql
-      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = 'tenant'")
-      .toArray()[0]?.v
-    if (storedTenant !== undefined) this.tenant = storedTenant
-    for (const row of this.sql
-      .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k LIKE 'authority:%'")
-      .toArray()) {
-      this.authorities.add(row.v)
-    }
-    this.refreshAuthRelayUrls()
     const authRelayUrls = this.authRelayUrls
     const authLive = makeAuthServiceLayer({
       // Read per AUTH, so URLs learned from later requests apply immediately.
@@ -369,32 +411,54 @@ export class NostrRelayDO implements DurableObject {
     )
 
     // Build Effect layer stack with NIP module system
-    this.layers = MessageHandlerWithAuth.pipe(
+    const layers = MessageHandlerWithAuth.pipe(
       Layer.provideMerge(SubscriptionManagerLive),
       Layer.provide(PolicyPipelineFromRegistry),
-      Layer.provide(this.nipRegistryLayer),
+      Layer.provide(nipRegistryLayer),
       Layer.provide(DoSqliteStoreLive(this.sql)),
       Layer.provideMerge(Layer.merge(authLive, ConnectionManagerLive)),
       Layer.provide(EventServiceLive),
       Layer.provide(CryptoServiceLive)
     )
+    return { nip29, nipRegistryLayer, layers }
+  }
 
-    this.importDoor = createImportDoor({
-      sql: this.sql,
-      tenant: () => this.tenant as string,
-      relayPubkey: () => this.nip29.relayPubkey,
-      ownerPubkey: this.membership.ownerPubkey,
-      reopenTenant: env.RELAY_IMPORT_REOPEN === undefined ? undefined : tenantKey(env.RELAY_IMPORT_REOPEN),
-      backfillGit: () => this.importBackfill(),
-      onWipe: () => clearBackupRun(this.sql),
-    })
-
-    // Last, so the runtime it uses sees the finished layer stack.
-    state.blockConcurrencyWhile(() => this.restoreConnections())
-    // A known tenant with a backup bucket gets its daily alarm back after a restart.
-    if (this.backupBucket !== undefined && this.tenant !== undefined) {
-      state.blockConcurrencyWhile(() => this.ensureBackupAlarm())
+  /**
+   * Brings every in-memory view of the stored events back in step with the rows:
+   * the NIP-29 engine is replayed from SQL, the Effect runtime and its connection
+   * and subscription state are dropped, and the sockets go with them (a client
+   * reconnects and authenticates against the rebuilt state). The import door calls
+   * this after it wrote rows around the engine, on reset and on close.
+   */
+  private async rebuildGroupState(): Promise<void> {
+    const old = this.runtime
+    this.runtime = null
+    this.relayInfo = null
+    for (const ws of this.state.getWebSockets()) {
+      const id = this.state.getTags(ws)[0]
+      try {
+        ws.close(1012, "relay state rebuilt")
+      } catch {
+        // already closed
+      }
+      if (id !== undefined) this.forgetConnection(id)
     }
+    if (old !== null) {
+      try {
+        await old.dispose()
+      } catch (error) {
+        console.error(`import: disposing the previous runtime failed: ${(error as Error).message}`)
+      }
+    }
+    const pipeline = this.buildPipeline()
+    this.nip29 = pipeline.nip29
+    this.nipRegistryLayer = pipeline.nipRegistryLayer
+    this.layers = pipeline.layers
+  }
+
+  /** The import door is open: the stored events are not yet a settled whole, so nothing is served. */
+  private importActive(): boolean {
+    return this.importToken !== undefined && getPhase(this.sql) === "open"
   }
 
   /**
@@ -682,16 +746,13 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * The import door's `backfill-git`. The group state this object holds in memory
-   * was replayed when it was constructed, before the door loaded its events, so
-   * the backfill reads group state replayed now from the stored events instead.
+   * The import door's `backfill-git`. The door rebuilds the group state from the
+   * stored events just before calling it, so the backfill reads current state.
    * (Replaying also re-signs a group projection that differs from the stored
    * one; the door's `status` shows it, and `close` refuses on a changed digest.)
-   * The object's own group state is rebuilt the next time it restarts, which a
-   * deploy does; an import is not served over the protocol before that.
    */
   private importBackfill(): BackfillResult {
-    return this.backfillBindings(createDoNip29Host(this.sql, this.store, this.relayKeyConfig))
+    return this.backfillBindings()
   }
 
   /** Sets the daily backup alarm unless one is set. Once per instance; a no-op without BACKUP or a tenant. */
@@ -716,6 +777,7 @@ export class NostrRelayDO implements DurableObject {
         sql: this.sql,
         bucket: this.backupBucket,
         tenant: this.tenant,
+        relayPubkey: this.nip29.relayPubkey,
         now: () => Date.now(),
       })
       if (!done) next = Date.now() + SLICE_DELAY_MS
@@ -995,9 +1057,14 @@ export class NostrRelayDO implements DurableObject {
     if (request.method === "POST" && GIT_CALL_PATHS.has(url.pathname) && request.headers.has(INTERNAL_HEADER)) {
       return this.handleGitCall(request, url.pathname)
     }
-    // The import door: only the Worker's authenticated door sets the marker.
+    // The import door. The Worker's door checks the token and sets the marker, and
+    // forwards the bearer so this object checks both again: a request carrying only
+    // the marker (a mapped route, a bug upstream) is a 404 here.
     if (url.pathname.startsWith("/__import/")) {
-      if (!request.headers.has(INTERNAL_HEADER) || !this.bindTenantKey(tenantKeyFromUrl(request.url))) {
+      if (
+        !importAuthorized(request, this.importToken, request.headers.get(INTERNAL_HEADER) ?? "") ||
+        !this.bindTenantKey(tenantKeyFromUrl(request.url))
+      ) {
         return new Response("not found", { status: 404 })
       }
       await this.ensureBackupAlarm()
@@ -1012,6 +1079,15 @@ export class NostrRelayDO implements DurableObject {
       !request.headers.get("upgrade") &&
       (url.pathname === "/info" ||
         (url.pathname === "/" && (request.headers.get("accept") ?? "").includes("application/nostr+json")))
+    // While the import is open the stored events are a half-loaded copy: group
+    // state is not rebuilt until the door's close, so nothing but static NIP-11
+    // and CORS preflights is served (reads, subscriptions and writes alike).
+    if (!staticInfo && request.method !== "OPTIONS" && this.importActive()) {
+      return new Response(JSON.stringify({ error: "import in progress" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json", "Retry-After": "60", ...this.corsHeaders() },
+      })
+    }
     if (!staticInfo && request.method !== "OPTIONS" && !this.bindTenant(request)) {
       return new Response("not found", { status: 404 })
     }
@@ -1499,6 +1575,11 @@ export class NostrRelayDO implements DurableObject {
     const connectionId = this.getConnectionId(ws)
     if (!connectionId) {
       ws.close(1011, "Unknown connection")
+      return
+    }
+
+    if (this.importActive()) {
+      ws.close(1013, "import in progress")
       return
     }
 

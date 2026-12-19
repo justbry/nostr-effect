@@ -16,6 +16,7 @@
  * signs: rows go in as the export has them, with `d_tag` filled and replaceable
  * events left unreplaced (a replaceable event is stored raw, like every other).
  */
+import { sha256 } from "@noble/hashes/sha256"
 import { getEventHash, verifyEvent } from "../../../wrappers/pure.js"
 import { getDTagValue, isParameterizedReplaceableKind } from "../../../core/Schema.js"
 import type { BackfillResult } from "./DoGitRepos.js"
@@ -31,6 +32,48 @@ import {
 } from "./DoSnapshot.js"
 
 export type ImportPhase = "open" | "closed"
+
+/** The door stays shut for a token shorter than this. */
+export const MIN_IMPORT_TOKEN_LENGTH = 32
+
+/** The value the Worker puts in the internal marker on a door call. */
+export const IMPORT_MARKER = "import"
+
+/**
+ * Whether `presented` equals `token`, in time that depends on neither value:
+ * both are hashed to 32 bytes first, so the length of the token never shows,
+ * and the digests are compared without an early exit.
+ */
+export const tokensEqual = (presented: string, token: string): boolean => {
+  const encoder = new TextEncoder()
+  const a = sha256(encoder.encode(presented))
+  const b = sha256(encoder.encode(token))
+  let diff = 0
+  for (let i = 0; i < a.length; i += 1) diff |= (a[i] as number) ^ (b[i] as number)
+  return diff === 0
+}
+
+/** The token of an `Authorization: Bearer <token>` header, if it has that form. */
+export const bearerOf = (request: Request): string | undefined => {
+  const header = request.headers.get("authorization")
+  if (header === null) return undefined
+  return /^Bearer (.+)$/i.exec(header.trim())?.[1]
+}
+
+/**
+ * Whether a request to the object may use the door: a token of at least
+ * {@link MIN_IMPORT_TOKEN_LENGTH} characters is bound, the internal marker is
+ * the Worker door's, and the bearer is that token. The object checks the token
+ * itself and does not take the marker on trust: a Worker that forwards raw
+ * requests (`stubFor(env, name).fetch(request)`) never opens the door to a
+ * client that sends `x-relay-internal`.
+ */
+export const importAuthorized = (request: Request, token: string | undefined, marker: string): boolean => {
+  if (token === undefined || token.length < MIN_IMPORT_TOKEN_LENGTH) return false
+  if (marker !== IMPORT_MARKER) return false
+  const presented = bearerOf(request)
+  return presented !== undefined && tokensEqual(presented, token)
+}
 
 /** `tenant_meta` key of the phase. */
 export const IMPORT_PHASE_KEY = "import_phase"
@@ -68,8 +111,15 @@ export interface ImportDoorDeps {
   readonly reopenTenant: string | undefined
   /** The existing `backfillBindings`, run on group state rebuilt from the rows just imported. */
   readonly backfillGit: () => BackfillResult
-  /** Called after any write that changes events, so dependent state (a running backup) can reset. */
+  /** Called after `reset`, so state derived from the events (a running backup) is dropped. */
   readonly onWipe: () => void
+  /**
+   * Rebuild the object's in-memory group state (NIP-29 channels, their members and
+   * visibility) from the stored events. The door writes rows beside the protocol,
+   * so what the object replayed when it was constructed no longer matches them.
+   * Called on `reset`, on `backfill-git` and on `close`.
+   */
+  readonly rebuild: () => Promise<void>
 }
 
 export const getPhase = (sql: SqlStorage): ImportPhase => {
@@ -142,6 +192,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
       members: counts.members,
       bans: counts.bans,
       gitBindings: counts.gitBindings,
+      gitRepos: counts.gitRepos,
       channels: counts.channels,
       channelMembers: counts.channelMembers,
     }
@@ -169,6 +220,7 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     }
     // relay_meta is not in the list: it holds the relay's own signing key.
     deps.onWipe()
+    await deps.rebuild()
     return json({ ok: true, wiped })
   }
 
@@ -287,6 +339,9 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
     if (!isCount(want.events) || typeof want.digest !== "string" || !isCount(want.members) || !isCount(want.bans)) {
       return fail(400, "close needs {events, digest, members, bans}: three counts and the id digest")
     }
+    // The group state is replayed from the rows before they are compared and before
+    // the tenant can be served: a projection it re-signs shows in the digest here.
+    await deps.rebuild()
     const got = status()
     const differences = (["events", "digest", "members", "bans"] as const)
       .filter((field) => want[field] !== got[field])
@@ -319,7 +374,13 @@ export const createImportDoor = (deps: ImportDoorDeps): ImportDoor => {
         ["events", events],
         ["members", members],
         ["bans", bans],
-        ["backfill-git", async () => json(deps.backfillGit())],
+        [
+          "backfill-git",
+          async () => {
+            await deps.rebuild()
+            return json(deps.backfillGit())
+          },
+        ],
         ["close", close],
       ])
       const handler = writes.get(route)
