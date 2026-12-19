@@ -59,6 +59,41 @@ echo "== Buzz e2e, log: $E2E_LOG"
   RELAY_URL="ws://127.0.0.1:$PORT" perl -e 'alarm 280; exec @ARGV' \
     cargo test -p buzz-test-client --test e2e_relay -- --ignored --test-threads=4
 ) >"$E2E_LOG" 2>&1
-STATUS=$?
+E2E_STATUS=$?
 grep -E "^test .*(FAILED|failed)|^test result" "$E2E_LOG"
+
+# Tests the DO relay cannot pass. Each connects straight to a Buzz Postgres to
+# seed owners and hosts (`connect to e2e Postgres: PoolTimedOut`), so the
+# relay is never reached. Keep this list exact: verify:cf fails on any other
+# failure, and fails when a listed test starts passing (remove it then).
+KNOWN_FAILURES=(
+  test_invite_mint_and_claim_admits_new_pubkey
+  test_invite_mint_requires_owner_or_admin
+  test_invite_code_minted_for_one_host_fails_on_another
+)
+
+if ! grep -q "^test result" "$E2E_LOG"; then
+  echo "verify:cf FAILED: e2e run did not finish (build error or timeout); see $E2E_LOG" >&2
+  exit 1
+fi
+
+FAILED="$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$E2E_LOG" | sort)"
+KNOWN="$(printf '%s\n' "${KNOWN_FAILURES[@]}" | sort)"
+UNEXPECTED="$(comm -23 <(printf '%s\n' "$FAILED") <(printf '%s\n' "$KNOWN") | sed '/^$/d')"
+FIXED="$(comm -13 <(printf '%s\n' "$FAILED") <(printf '%s\n' "$KNOWN") | sed '/^$/d')"
+
+STATUS=0
+if [ -n "$UNEXPECTED" ]; then
+  echo "verify:cf FAILED: unexpected e2e failures:" >&2
+  printf '  %s\n' $UNEXPECTED >&2
+  STATUS=1
+fi
+if [ -n "$FIXED" ]; then
+  echo "verify:cf FAILED: listed in KNOWN_FAILURES but did not fail (passed, or missing); update the list:" >&2
+  printf '  %s\n' $FIXED >&2
+  STATUS=1
+fi
+if [ "$STATUS" -eq 0 ]; then
+  echo "verify:cf OK (e2e exit $E2E_STATUS; only the ${#KNOWN_FAILURES[@]} known Postgres-seeding failures)"
+fi
 exit $STATUS
