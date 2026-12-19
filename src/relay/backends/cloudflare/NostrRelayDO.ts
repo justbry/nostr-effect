@@ -26,6 +26,12 @@ import {
   DEFAULT_MAX_UPLOAD_BYTES,
   type MediaBucket,
 } from "./DoMedia.js"
+import {
+  createMembership,
+  evaluateAdminEvent,
+  type Membership,
+  type MembershipAction,
+} from "./DoMembership.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -75,6 +81,10 @@ export interface Env {
   MEDIA?: R2Bucket
   /** Largest media upload buffered, in bytes. Default 32 MiB. */
   MEDIA_MAX_BYTES?: string
+  /** "true" limits the relay to its members (RELAY_OWNER_PUBKEY plus those it adds). Default off. */
+  REQUIRE_RELAY_MEMBERSHIP?: string
+  /** 64-hex owner of the relay; required when REQUIRE_RELAY_MEMBERSHIP is "true". */
+  RELAY_OWNER_PUBKEY?: string
 }
 
 type Runtime = ManagedRuntime.ManagedRuntime<
@@ -88,6 +98,8 @@ const MAX_MESSAGE_BYTES = 512 * 1024
 const MAX_CONTENT_BYTES = 256 * 1024
 /** Client messages that require an authenticated connection (NIP-42). */
 const AUTH_GATED_MESSAGES = new Set(["REQ", "EVENT", "COUNT"])
+
+const REMOVED_REASON = "restricted: you were removed from this relay"
 
 /** Largest accepted HTTP request body. */
 const MAX_HTTP_BODY_BYTES = 1_048_576
@@ -144,6 +156,7 @@ export class NostrRelayDO implements DurableObject {
   /** Live NIP-42 `relay` URLs for this tenant. AuthService reads it on every AUTH. */
   private readonly authRelayUrls: string[] = []
   private readonly store: EventStore
+  private readonly membership: Membership
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -157,6 +170,12 @@ export class NostrRelayDO implements DurableObject {
 
     // Initialize schema on first construction
     initDoSchema(this.sql)
+
+    // Throws when enforcement is on without a valid owner: refuse to serve.
+    this.membership = createMembership(this.sql, {
+      ownerPubkey: env.RELAY_OWNER_PUBKEY,
+      enforced: env.REQUIRE_RELAY_MEMBERSHIP === "true",
+    })
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
     this.operatorPubkey = env.RELAY_PUBKEY || undefined
@@ -173,8 +192,6 @@ export class NostrRelayDO implements DurableObject {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS ws_subs (conn_id TEXT NOT NULL, sub_id TEXT NOT NULL, filters TEXT NOT NULL, PRIMARY KEY (conn_id, sub_id))"
     )
-    state.blockConcurrencyWhile(() => this.restoreConnections())
-
     // Durable NIP-29 groups, signed by the relay's own key
     this.store = makeDoSqliteStore(this.sql)
     const nip29 = createDoNip29Host(this.sql, this.store, env.RELAY_PRIVATE_KEY)
@@ -248,6 +265,9 @@ export class NostrRelayDO implements DurableObject {
       Layer.provide(EventServiceLive),
       Layer.provide(CryptoServiceLive)
     )
+
+    // Last, so the runtime it uses sees the finished layer stack.
+    state.blockConcurrencyWhile(() => this.restoreConnections())
   }
 
   /**
@@ -296,6 +316,16 @@ export class NostrRelayDO implements DurableObject {
     for (const row of [...authRows, ...subRows]) {
       if (!live.has(row.conn_id)) this.forgetConnection(row.conn_id)
     }
+    // Membership may have changed while the DO slept: drop non-members' sockets.
+    if (this.membership.enforced) {
+      for (const row of authRows) {
+        if (live.has(row.conn_id) && !this.membership.isMember(row.pubkey)) {
+          for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, REMOVED_REASON)
+          this.forgetConnection(row.conn_id)
+          live.delete(row.conn_id)
+        }
+      }
+    }
     if (live.size === 0) return
     await this.getRuntime().runPromise(
       Effect.gen(function* () {
@@ -311,6 +341,52 @@ export class NostrRelayDO implements DurableObject {
         }
       })
     )
+  }
+
+  /** Close every live socket of `pubkey` and delete its ws_auth / ws_subs rows. */
+  private dropMemberConnections(pubkey: string): void {
+    const rows = this.sql
+      .exec<{ conn_id: string }>("SELECT conn_id FROM ws_auth WHERE pubkey = ?", pubkey)
+      .toArray()
+    for (const row of rows) {
+      for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, REMOVED_REASON)
+      this.forgetConnection(row.conn_id)
+    }
+  }
+
+  /** Refusal for a 9030/9031 event under enforcement; undefined when allowed or enforcement is off. */
+  private membershipRefusal(event: unknown): string | undefined {
+    if (!this.membership.enforced) return undefined
+    const e = this.asAdminEvent(event)
+    if (e === undefined) return undefined
+    const verdict = evaluateAdminEvent(e, (pk) => this.membership.roleOf(pk))
+    return verdict.ok ? undefined : verdict.reason
+  }
+
+  /** Apply an accepted, stored 9030/9031 event to the roster. Idempotent. */
+  private applyMembershipEvent(event: unknown): void {
+    if (!this.membership.enforced) return
+    const e = this.asAdminEvent(event)
+    if (e === undefined) return
+    const verdict = evaluateAdminEvent(e, (pk) => this.membership.roleOf(pk))
+    if (!verdict.ok) return
+    const action: MembershipAction = verdict.action
+    if (action.type === "add") this.membership.add(action.pubkey, action.role)
+    else if (action.type === "remove") {
+      this.membership.remove(action.pubkey)
+      this.dropMemberConnections(action.pubkey)
+    }
+  }
+
+  private asAdminEvent(
+    event: unknown
+  ): { kind: number; pubkey: string; tags: string[][] } | undefined {
+    if (typeof event !== "object" || event === null) return undefined
+    const e = event as { kind?: unknown; pubkey?: unknown; tags?: unknown }
+    if (e.kind !== 9030 && e.kind !== 9031) return undefined
+    if (typeof e.pubkey !== "string" || !Array.isArray(e.tags)) return undefined
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return undefined
+    return e as { kind: number; pubkey: string; tags: string[][] }
   }
 
   private forgetConnection(connectionId: string): void {
@@ -505,6 +581,7 @@ export class NostrRelayDO implements DurableObject {
         maxBytes: this.mediaMaxBytes,
         extraHeaders: this.corsHeaders(),
         limiter: this.uploadLimiter,
+        isMember: (pubkey: string) => (this.membership.enforced ? this.membership.isMember(pubkey) : true),
       })
     }
 
@@ -657,11 +734,24 @@ export class NostrRelayDO implements DurableObject {
     }
   }
 
+  private membershipRequired(): Response {
+    return this.jsonResponse(
+      {
+        error: "relay_membership_required",
+        message: "You must be a relay member to access this relay",
+      },
+      403
+    )
+  }
+
   private async handleBridge(request: Request, url: URL): Promise<Response> {
     try {
       const bodyText = await request.text()
       if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
       const pubkey = await this.authenticateHttp(request, url, bodyText)
+      if (this.membership.enforced && !this.membership.isMember(pubkey)) {
+        return this.membershipRequired()
+      }
       let body: unknown
       try {
         body = JSON.parse(bodyText)
@@ -715,6 +805,14 @@ export class NostrRelayDO implements DurableObject {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(400, "body must be a signed event object")
     }
+    const refusal = this.membershipRefusal(body)
+    if (refusal !== undefined) {
+      const id = (body as { id?: unknown }).id
+      return this.jsonResponse(
+        { event_id: typeof id === "string" ? id : "", accepted: false, message: refusal, error: refusal },
+        400
+      )
+    }
     const raw = JSON.stringify(["EVENT", body])
     const touched = this.threadsTouchedBy(body)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
@@ -723,6 +821,7 @@ export class NostrRelayDO implements DurableObject {
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
     if (ok[2] && !ok[3].startsWith("duplicate:")) {
+      this.applyMembershipEvent(body)
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
@@ -836,6 +935,12 @@ export class NostrRelayDO implements DurableObject {
         return
       }
 
+      const memberDenied = this.membershipDenied(raw)
+      if (memberDenied !== undefined) {
+        ws.send(JSON.stringify(memberDenied))
+        return
+      }
+
       const refusal = await this.preflightReq(connectionId, raw)
       if (refusal !== undefined) {
         ws.send(JSON.stringify(refusal))
@@ -877,12 +982,41 @@ export class NostrRelayDO implements DurableObject {
       if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
         this.nip29.emitThreadSummaries(touched)
         const event = this.acceptedEvent(raw)
-        if (event !== undefined) this.nip29.runWorkflows(event)
+        if (event !== undefined) {
+          this.applyMembershipEvent(event)
+          this.nip29.runWorkflows(event)
+        }
       }
       await this.deliverNotifications()
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", `internal error: ${(error as Error).message}`]))
     }
+  }
+
+  /**
+   * Membership gate on a WebSocket frame: a NIP-42 AUTH from a non-member and a
+   * refused 9030/9031 both answer OK false before the handler sees them.
+   */
+  private membershipDenied(raw: string): RelayMessage | undefined {
+    if (!this.membership.enforced) return undefined
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(frame)) return undefined
+    const event = frame[1] as { id?: unknown; pubkey?: unknown } | null | undefined
+    const id = typeof event?.id === "string" ? event.id : ""
+    let reason: string | undefined
+    if (frame[0] === "AUTH") {
+      if (typeof event?.pubkey === "string" && !this.membership.isMember(event.pubkey)) {
+        reason = "restricted: not a relay member"
+      }
+    } else if (frame[0] === "EVENT") {
+      reason = this.membershipRefusal(event)
+    }
+    return reason === undefined ? undefined : (["OK", id, false, reason] as unknown as RelayMessage)
   }
 
   /**
