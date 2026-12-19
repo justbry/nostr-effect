@@ -117,8 +117,9 @@ const HOST = "school.test"
 let clock = Math.floor(Date.now() / 1000)
 
 const setup = (extra: Record<string, string> = {}) => {
+  const sql = makeSql()
   const state = {
-    storage: { sql: makeSql() },
+    storage: { sql },
     getTags: (ws: { tags: string[] }) => ws.tags,
     blockConcurrencyWhile: <T>(fn: () => Promise<T>) => fn(),
     getWebSockets: () => [] as never[],
@@ -146,7 +147,23 @@ const setup = (extra: Record<string, string> = {}) => {
     requestRepoAccess(env, { tenant: HOST, owner: pk(author), repo: "course", pubkey: pk(who), ...over })
   const created = (over: Partial<{ owner: string; repo: string }> = {}) =>
     requestRepoCreated(env, { tenant: HOST, owner: pk(author), repo: "course", ...over })
-  return { relay, send, access, created }
+  const plant = (who: Uint8Array, tags: string[][]): void => {
+    const event = finalizeEvent({ kind: 30617, created_at: clock++, tags, content: "" }, who)
+    const d = tags.find((t) => t[0] === "d")?.[1] ?? ""
+    sql.exec("DELETE FROM events WHERE pubkey = ? AND kind = 30617 AND d_tag = ?", event.pubkey, d)
+    sql.exec(
+      "INSERT INTO events (id, pubkey, created_at, kind, tags, content, sig, d_tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      event.id,
+      event.pubkey,
+      event.created_at,
+      event.kind,
+      JSON.stringify(event.tags),
+      event.content,
+      event.sig,
+      d
+    )
+  }
+  return { relay, send, access, created, plant }
 }
 
 const channelWithRepo = async (s: ReturnType<typeof setup>, announceTags: string[][] = [["buzz-protect", "refs/**", "push:admin"]]) => {
@@ -188,7 +205,7 @@ describe("repoAccess through the Durable Object", () => {
     expect(await s.access(admin, { repo: "other" })).toBeNull()
     expect(await s.access(admin, { owner: pk(outsider) })).toBeNull()
     await s.send(author, 30617, [["d", "loose"]])
-    await s.send(author, 30617, [["d", "bent"], ["buzz-channel", "not-a-uuid"]])
+    s.plant(author, [["d", "bent"], ["buzz-channel", "not-a-uuid"]])
     expect(await s.access(admin, { repo: "loose" })).toBeNull()
     expect(await s.access(admin, { repo: "bent" })).toBeNull()
   })
@@ -198,7 +215,7 @@ describe("repoAccess through the Durable Object", () => {
     await channelWithRepo(s)
     const other = crypto.randomUUID()
     await s.send(relayOwner, 9007, [["h", other], ["name", "other"], ["visibility", "open"]])
-    await s.send(author, 30617, [["d", "course"], ["buzz-channel", other]])
+    s.plant(author, [["d", "course"], ["buzz-channel", other]]) // as stored before ingest refused rebinds
     expect(await s.access(admin)).toBeNull() // admin is in the first channel only
     expect(await s.access(relayOwner)).toBeNull() // owner of the new channel: the row still says the first one
     const del = await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])

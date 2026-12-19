@@ -289,6 +289,12 @@ export interface DoNip29Host {
    * tags for `(owner, d)`, a pubkey's current role in a channel, whether it is archived.
    */
   readonly gitFacts: GitAccessFacts
+  /**
+   * Every kind:30617 the relay holds, oldest first (`created_at`, then id), with
+   * its first `d` tag. Read straight from the event table, so the backfill is
+   * not capped by a query limit.
+   */
+  readonly announcements: () => readonly StoredAnnouncement[]
   /** The owner an agent attested on a NIP-42 AUTH (first attestation wins), if any. */
   readonly ownerOf: (agent: string) => string | undefined
   /** Agents that attested `owner` as theirs. */
@@ -302,6 +308,14 @@ export interface DoNip29Host {
    * relay-signed 39000-39003 state) are readable by members only.
    */
   readonly canRead: (event: NostrEvent, viewer: string | undefined) => boolean
+}
+
+export interface StoredAnnouncement {
+  readonly id: string
+  readonly pubkey: string
+  readonly createdAt: number
+  readonly d: string
+  readonly tags: readonly (readonly string[])[]
 }
 
 const loadOrCreateRelayKey = (sql: SqlStorage, configured: string | undefined): Uint8Array => {
@@ -1329,6 +1343,23 @@ export const createDoNip29Host = (
       },
       isArchived: (channelId) => archived.has(channelId),
     },
+    announcements: () =>
+      sql
+        .exec<{ id: string; pubkey: string; created_at: number; tags: string }>(
+          "SELECT id, pubkey, created_at, tags FROM events WHERE kind = ? ORDER BY created_at ASC, id ASC",
+          KIND_REPO_ANNOUNCEMENT
+        )
+        .toArray()
+        .map((r) => {
+          const tags = JSON.parse(r.tags) as readonly (readonly string[])[]
+          return {
+            id: r.id,
+            pubkey: r.pubkey,
+            createdAt: Number(r.created_at),
+            d: tags.find((t) => t[0] === "d")?.[1] ?? "",
+            tags,
+          }
+        }),
     ownerOf: (agent) =>
       sql.exec<{ owner: string }>("SELECT owner FROM agent_owners WHERE agent = ?", agent).toArray()[0]?.owner,
     agentsOf: (owner) =>
