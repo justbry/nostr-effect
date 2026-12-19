@@ -108,6 +108,17 @@ export class NostrRelayDO implements DurableObject {
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
 
+    // Connection auth and subscriptions live in memory, which a hibernation
+    // wake discards; keep them in SQLite and rebuild them for the sockets
+    // that survived, before any request is handled.
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ws_auth (conn_id TEXT PRIMARY KEY, pubkey TEXT NOT NULL)"
+    )
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ws_subs (conn_id TEXT NOT NULL, sub_id TEXT NOT NULL, filters TEXT NOT NULL, PRIMARY KEY (conn_id, sub_id))"
+    )
+    state.blockConcurrencyWhile(() => this.restoreConnections())
+
     // Durable NIP-29 groups, signed by the relay's own key
     const nip29 = createDoNip29Host(this.sql, makeDoSqliteStore(this.sql), env.RELAY_PRIVATE_KEY)
     this.nip29 = nip29
@@ -152,6 +163,84 @@ export class NostrRelayDO implements DurableObject {
       Layer.provide(EventServiceLive),
       Layer.provide(CryptoServiceLive)
     )
+  }
+
+  /** Rebuild auth and subscriptions for the WebSockets that outlived hibernation. */
+  private async restoreConnections(): Promise<void> {
+    const live = new Set<string>()
+    for (const ws of this.state.getWebSockets()) {
+      const id = this.state.getTags(ws)[0]
+      if (id !== undefined) live.add(id)
+    }
+    const authRows = this.sql
+      .exec<{ conn_id: string; pubkey: string }>("SELECT conn_id, pubkey FROM ws_auth")
+      .toArray()
+    const subRows = this.sql
+      .exec<{ conn_id: string; sub_id: string; filters: string }>(
+        "SELECT conn_id, sub_id, filters FROM ws_subs"
+      )
+      .toArray()
+    for (const row of [...authRows, ...subRows]) {
+      if (!live.has(row.conn_id)) this.forgetConnection(row.conn_id)
+    }
+    if (live.size === 0) return
+    await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const subscriptions = yield* SubscriptionManager
+        for (const id of live) {
+          yield* connections.connect({ id })
+          const auth = authRows.find((r) => r.conn_id === id)
+          if (auth) yield* connections.setAuthPubkey(id, auth.pubkey as never)
+          for (const sub of subRows.filter((r) => r.conn_id === id)) {
+            yield* subscriptions.subscribe(id, sub.sub_id as never, JSON.parse(sub.filters))
+          }
+        }
+      })
+    )
+  }
+
+  private forgetConnection(connectionId: string): void {
+    this.sql.exec("DELETE FROM ws_auth WHERE conn_id = ?", connectionId)
+    this.sql.exec("DELETE FROM ws_subs WHERE conn_id = ?", connectionId)
+  }
+
+  /** Mirror a handled AUTH, REQ or CLOSE into SQLite so a wake can restore it. */
+  private async persistConnectionState(
+    connectionId: string,
+    raw: string,
+    responses: readonly RelayMessage[]
+  ): Promise<void> {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (!Array.isArray(parsed)) return
+    if (parsed[0] === "CLOSE" && typeof parsed[1] === "string") {
+      this.sql.exec("DELETE FROM ws_subs WHERE conn_id = ? AND sub_id = ?", connectionId, parsed[1])
+    } else if (parsed[0] === "REQ" && typeof parsed[1] === "string") {
+      const refused = responses.some((r) => r[0] === "CLOSED" && r[1] === parsed[1])
+      if (!refused) {
+        this.sql.exec(
+          "INSERT OR REPLACE INTO ws_subs (conn_id, sub_id, filters) VALUES (?, ?, ?)",
+          connectionId,
+          parsed[1],
+          JSON.stringify(parsed.slice(2))
+        )
+      }
+    } else if (parsed[0] === "AUTH") {
+      const pubkey = await this.getRuntime().runPromise(
+        Effect.gen(function* () {
+          const connections = yield* ConnectionManager
+          return (yield* connections.get(connectionId))?.authPubkey as string | undefined
+        })
+      )
+      if (pubkey !== undefined) {
+        this.sql.exec("INSERT OR REPLACE INTO ws_auth (conn_id, pubkey) VALUES (?, ?)", connectionId, pubkey)
+      }
+    }
   }
 
   /**
@@ -520,6 +609,8 @@ export class NostrRelayDO implements DurableObject {
         )
       )
 
+      await this.persistConnectionState(connectionId, raw, result.responses)
+
       // Send responses to this connection
       for (const response of result.responses) {
         ws.send(JSON.stringify(response))
@@ -546,6 +637,7 @@ export class NostrRelayDO implements DurableObject {
     if (!connectionId) return
 
     // Clean up subscriptions and connection state
+    this.forgetConnection(connectionId)
     try {
       const runtime = this.getRuntime()
       await runtime.runPromise(
