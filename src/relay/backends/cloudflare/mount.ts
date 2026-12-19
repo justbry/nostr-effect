@@ -6,6 +6,7 @@
  * GET requests to the NostrRelayDO Durable Object.
  */
 import type { Env as RelayEnv } from "./NostrRelayDO.js"
+import { stripInternal } from "./RelayAuthority.js"
 
 export interface MountOptions {
   /** Path to mount the relay (default: "/relay") */
@@ -36,13 +37,13 @@ export async function handleRelayRequest(
 
   if (upgrade === "websocket") {
     // Forward WebSocket upgrade directly
-    return stub.fetch(request)
+    return stub.fetch(stripInternal(request))
   }
 
   // For HTTP GET, forward to DO root ("/") to serve NIP‑11 relay info
   if (request.method === "GET") {
     const doUrl = new URL("http://do/")
-    return stub.fetch(new Request(doUrl, { method: "GET", headers: request.headers }))
+    return stub.fetch(new Request(doUrl, { method: "GET", headers: stripInternal(request).headers }))
   }
 
   return new Response("Expected WebSocket upgrade or GET for NIP-11", { status: 400 })

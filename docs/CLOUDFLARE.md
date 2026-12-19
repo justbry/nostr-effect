@@ -204,7 +204,7 @@ export default {
 ### Alchemy Configuration
 
 The Worker and its Durable Object are declared in `alchemy.run.ts` at the repo
-root (this replaces `wrangler.toml`). `main` is the plain worker module, so
+root (this replaces `wrangler.toml`). `main` is `entry.ts` (the plain worker module plus the `RelayAuthority` entrypoint), so
 `NostrRelayDO` stays an ordinary Durable Object class. Alchemy ships the
 SQLite-backed class through Cloudflare's `exports` map, so there is no
 `new_sqlite_classes` migration to maintain.
@@ -391,3 +391,81 @@ own roster in the `relay_members` table.
 - **Not checked:** NIP-11 `/info` and `/api/invites/claim`.
 - With the switch off, kinds 9030 and 9031 are ordinary events and nothing changes. This is not NIP-43: the relay
   does not advertise 43 and publishes no relay-signed member list.
+
+## Community bans and NIP-OA
+
+The ban gate is always on and independent of the allowlist: with no bans stored it changes nothing. It follows Buzz's
+community moderation (`moderation_commands.rs`, `moderation_authz.rs`).
+
+**Ban and unban.** Sign a kind 9040 (ban) or 9041 (unban) event with a `p` tag naming the target (64 hex) and send it
+as a normal `EVENT` over WebSocket or `POST /events`. A ban takes an optional `["expiration", "<unix seconds>"]`
+(absent means permanent) and an optional `["reason", "..."]`.
+
+- **Who may:** the owner (`RELAY_OWNER_PUBKEY`) or an admin from `relay_members`. An admin cannot ban the owner or a
+  fellow admin; only the owner can ban an admin. With no owner configured and no admins, nobody may ban. Unban is open
+  to any owner or admin. A banned key cannot issue commands, not even an unban. A command whose `created_at` is more
+  than 120 s from now is refused, so a captured one cannot be replayed later.
+- **State:** `community_bans` (the row stays after an unban, `banned = 0`) and `moderation_actions` (audit trail) in the
+  host's own Durable Object SQLite. Other code reads it through `NostrRelayDO.admission(pubkey, attestation?)`.
+- **Privacy:** Buzz never stores 9040/9041. Here they are stored but readable only by the key that signed them, so a
+  `reason` is not visible to members.
+- **Refused as a ban:** NIP-42 AUTH (`OK false`, `blocked: you are banned from this community`); every EVENT, REQ and
+  COUNT on an open socket (same text in `OK`/`CLOSED`); `POST /events`, `/query`, `/count` (403,
+  `{"error": "blocked: you are banned from this community"}`); the Blossom routes (403 `relay membership required`,
+  the same refusal a non-member gets, as in Buzz). A ban closes the target's open sockets at once and a hibernation
+  wake closes them too. With the allowlist on, a non-member is refused as a non-member before the ban is looked at,
+  as in Buzz.
+- **Not implemented:** timeouts (9042/9043), report resolution (9044), the notice DM and `/members/{pk}/ban` REST.
+  Not checked: NIP-11 `/info` and `/api/invites/claim`.
+
+**NIP-OA (owner attestation).** An agent key can present `["auth", <owner>, <conditions>, <sig>]`, the owner's
+BIP-340 signature over `SHA256("nostr:agent-auth:<agent>:<conditions>")`. It is read from the NIP-42 AUTH event's own
+tag (exactly one), or on HTTP from one `X-Auth-Tag` header holding the tag as a JSON array, else from the NIP-98
+event's single `auth` tag, and judged at the `created_at` of that signed event. `created_at<` and `created_at>`
+clauses are strict; `kind=` clauses are syntax-checked only (they limit what the agent publishes later). Lowercase
+hex only, owner must differ from agent, bad conditions or two tags mean no credential. The code is
+`verifyAuthTagForAuthEvent` and `attestedOwner` in `DoOwnerAttestation.ts`; the NIP-OA vector from the spec is a test.
+
+- **Ban cascade (always on):** an agent is banned when its own key, the owner it attests on this request, or the owner
+  it attested on an earlier AUTH (`agent_owners`, first one wins) is banned. Lifting the owner's ban frees the agent.
+- **Membership through the owner (off by default):** `ALLOW_NIP_OA_AUTH=true` lets a non-member agent in when the owner
+  it presents is a relay member, as Buzz's `BUZZ_ALLOW_NIP_OA_AUTH` does; production Buzz leaves it off. The agent is
+  never added to `relay_members`. Removing the owner closes the agent's sockets, and a wake keeps a virtual member only
+  while the owner it attested is still a member and the flag is on.
+
+**Bans and invites.** A banned key (or one whose attested owner is banned) can neither mint (`POST /api/invites`) nor claim (`POST /api/invites/claim`) an invite: both answer 403 `blocked: you are banned from this community`. Claims otherwise work for non-members, so the ban check there is by key and stored or presented owner, not by membership.
+
+**Calling the gate from the git gateway.** `entry.ts` (the Worker module Alchemy bundles) exports a named
+`RelayAuthority` WorkerEntrypoint with `admission({ tenant, pubkey, authTag?, authCreatedAt? })`. Bind it from the
+gateway Worker as a service binding with `entrypoint: "RelayAuthority"`; it has no HTTP route. `tenant` is the request
+host (normalised like the Worker does; with `ALLOWED_HOSTS` set, other hosts are refused), `authTag` the NIP-OA tag
+(array, or its JSON text) from the NIP-98 event and `authCreatedAt` that event's `created_at` (without it a tag is no
+credential). It resolves `{ok: true, via: "open"|"member"|"owner", owner?}` or
+`{ok: false, reason: "relay_membership_required"|"banned", message}`, and **rejects** on a bad argument, an unknown
+tenant or a failing Durable Object: a gateway must answer 503 then, never treat it as a refusal. The Durable Object is
+a plain class, so the entrypoint reaches it with an internal `fetch` to `/__internal/admission`; the public Worker
+answers 404 on `/__internal/*` and deletes the `x-relay-internal` marker from every request it forwards (also in
+`mount.ts`). The call does not bind a tenant or add a NIP-42 authority. 
+
+**`repoAccess`.** The same entrypoint has `repoAccess({ tenant, owner, repo, pubkey, authTag?, authCreatedAt? })`
+(`authCreatedAt` is an addition to the git-gateway design table: the tag is judged at the NIP-98 event's time). It ports
+Buzz `authorize_git_read`: admission first (relay membership, then ban, same as above), then the live kind 30617 for
+`(owner, d=repo)`, its **first** `buzz-channel` tag (must be a UUID; a bad first tag is broken even if a later one is
+valid; none is unbound), the caller's role in that NIP-29 channel, the archived flag and the parsed `buzz-protect` tags.
+It resolves `{ channelId, role, archived, protect, protectMalformed }` or `null`. `null` is one generic denial for a
+missing, deleted, unbound or broken announcement, a non-member, an unknown role, a banned key, a banned attested owner
+and a non-member of the relay; there is no owner bypass (the announcement author must hold a channel role). Bad
+arguments, an unknown tenant and a failing Durable Object **reject**, so the gateway answers 503, not 404. Archived
+channels still read; `archived` tells the gateway to refuse pushes. `protect` rules are
+`{ pattern, pushRole?, noForcePush, noDelete, requirePatch }` (`push:owner|admin|member`, strictest wins; unknown rules
+skipped; patterns must start with `refs/` and are kept raw, so `refs/**` glob matching is the gateway's job). Buzz
+denies a push on a malformed or over-50 `buzz-protect` set; here the read still succeeds and `protectMalformed: true`
+says the gateway must treat the repo as read-only. Not built here: the `git_repos` binding row (`repoCreated`),
+`publishRefState`, `appendRefLog`, `listBoundRepos`. The internal route is `/__internal/repo-access`, hidden like
+`/__internal/admission`.
+
+**Differences from Buzz:** nobody can ban the relay owner (the owner is configuration here, so a stored ban would block
+its own unban); 9040/9041 are stored (author-only) instead of executed and dropped; a past `expiration` is accepted and
+the ban is simply over, as in Buzz, but the live sockets are still closed; the NIP-98 event's own `auth` tag is also
+accepted on HTTP, not only the header; moderator authority is only the owner and `relay_members` admins, with the
+roster managed through 9030/9031 only while the allowlist is on.

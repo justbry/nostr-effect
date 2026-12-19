@@ -8,8 +8,12 @@
  * without a Durable Object.
  */
 
-/** Kinds whose events (and the NIP-09 deletions that name them) only their author may read. */
-export const AUTHOR_ONLY_KINDS: ReadonlySet<number> = new Set([30300, 30350, 30179])
+/**
+ * Kinds whose events (and the NIP-09 deletions that name them) only their author may read.
+ * 9040 and 9041 are the community ban and unban commands: Buzz never stores them
+ * and keeps the ban reason private, so here only the moderator who signed one reads it.
+ */
+export const AUTHOR_ONLY_KINDS: ReadonlySet<number> = new Set([30300, 30350, 30179, 9040, 9041])
 
 /** The one rejection a sender without authority over a deletion target gets. */
 export const DELETION_DENIED = "invalid: deletion target not found or not deletable by you"
@@ -197,22 +201,31 @@ const HEX128 = /^[0-9a-f]{128}$/
 const HEX64_LOWER = /^[0-9a-f]{64}$/
 const CANONICAL = /^(0|[1-9][0-9]*)$/
 
+/** Checks a BIP-340 signature over the UTF-8 SHA-256 of `messageUtf8` by `ownerHex`. */
+export type SchnorrVerify = (sigHex: string, messageUtf8: string, ownerHex: string) => boolean
+
 /**
- * NIP-OA: verify the `auth` tag on a NIP-42 AUTH event and return the owner
- * pubkey it attests, or undefined for no tag or an invalid one. The signature
- * covers `nostr:agent-auth:<agent>:<conditions>`; `created_at` clauses are
- * checked against the AUTH event, and `kind=` clauses (which constrain events
- * the agent later publishes, not the AUTH handshake) are only syntax-checked.
+ * NIP-OA: verify one `["auth", owner, conditions, sig]` tag for `agentPubkey`
+ * and return the owner pubkey, or undefined when the tag is invalid. This is
+ * Buzz's `verify_auth_tag_for_auth_event`: the tag must have four elements and
+ * lowercase hex for owner (64) and signature (128), the owner must differ from
+ * the agent, and every `conditions` clause must be canonical (`kind=<0-65535>`,
+ * `created_at<n`, `created_at>n`, n in 0-4294967295). `created_at` clauses are
+ * strict and are checked against `authCreatedAt`, the `created_at` of the
+ * signed NIP-42 or NIP-98 event that carried the tag. `kind=` clauses constrain
+ * events the agent later publishes, not admission, so they are only
+ * syntax-checked. The signature covers `nostr:agent-auth:<agent>:<conditions>`.
  */
-export const verifyOwnerAttestation = (
-  authEvent: { readonly pubkey: string; readonly created_at: number; readonly tags: readonly (readonly string[])[] },
-  verifySchnorr: (sigHex: string, messageUtf8: string, ownerHex: string) => boolean
+export const verifyAuthTagForAuthEvent = (
+  tag: readonly string[],
+  agentPubkey: string,
+  authCreatedAt: number,
+  verifySchnorr: SchnorrVerify
 ): string | undefined => {
-  const tags = authEvent.tags.filter((t) => t[0] === "auth")
-  const tag = tags[0]
-  if (tags.length !== 1 || tag === undefined || tag.length !== 4) return undefined
-  const [, owner, conditions, sig] = tag as [string, string, string, string]
-  if (!HEX64_LOWER.test(owner) || !HEX128.test(sig) || owner === authEvent.pubkey) return undefined
+  if (tag.length !== 4 || tag[0] !== "auth") return undefined
+  const [, owner, conditions, sig] = tag as readonly [string, string, string, string]
+  if (typeof owner !== "string" || typeof conditions !== "string" || typeof sig !== "string") return undefined
+  if (!HEX64_LOWER.test(owner) || !HEX128.test(sig) || owner === agentPubkey) return undefined
   if (conditions !== "") {
     for (const clause of conditions.split("&")) {
       const match = /^(kind=|created_at<|created_at>)(.*)$/.exec(clause)
@@ -220,10 +233,25 @@ export const verifyOwnerAttestation = (
       const value = Number(match[2])
       if (match[1] === "kind=" && value > 65535) return undefined
       if (value > 4294967295) return undefined
-      if (match[1] === "created_at<" && !(authEvent.created_at < value)) return undefined
-      if (match[1] === "created_at>" && !(authEvent.created_at > value)) return undefined
+      if (match[1] === "created_at<" && !(authCreatedAt < value)) return undefined
+      if (match[1] === "created_at>" && !(authCreatedAt > value)) return undefined
     }
   }
-  const ok = verifySchnorr(sig, `nostr:agent-auth:${authEvent.pubkey}:${conditions}`, owner)
+  const ok = verifySchnorr(sig, `nostr:agent-auth:${agentPubkey}:${conditions}`, owner)
   return ok ? owner : undefined
+}
+
+/**
+ * NIP-OA on a NIP-42 AUTH event: the owner its single `auth` tag attests, or
+ * undefined for no tag, more than one (ambiguous, so no credential) or an
+ * invalid one. See {@link verifyAuthTagForAuthEvent}.
+ */
+export const verifyOwnerAttestation = (
+  authEvent: { readonly pubkey: string; readonly created_at: number; readonly tags: readonly (readonly string[])[] },
+  verifySchnorr: SchnorrVerify
+): string | undefined => {
+  const tags = authEvent.tags.filter((t) => t[0] === "auth")
+  const tag = tags[0]
+  if (tags.length !== 1 || tag === undefined) return undefined
+  return verifyAuthTagForAuthEvent(tag, authEvent.pubkey, authEvent.created_at, verifySchnorr)
 }

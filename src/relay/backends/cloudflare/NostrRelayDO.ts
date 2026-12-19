@@ -33,6 +33,17 @@ import {
   type Membership,
   type MembershipAction,
 } from "./DoMembership.js"
+import {
+  BAN_MESSAGE,
+  createBans,
+  evaluateBanEvent,
+  KIND_BAN,
+  KIND_UNBAN,
+  type Bans,
+} from "./DoBans.js"
+import { ADMISSION_PATH, INTERNAL_HEADER, REPO_ACCESS_PATH } from "./RelayAuthority.js"
+import { authorizeGitRead, type RepoAccess } from "./DoGitAccess.js"
+import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
@@ -91,7 +102,26 @@ export interface Env {
   REQUIRE_RELAY_MEMBERSHIP?: string
   /** 64-hex owner of the relay; required when REQUIRE_RELAY_MEMBERSHIP is "true". */
   RELAY_OWNER_PUBKEY?: string
+  /**
+   * "true" admits a non-member agent whose NIP-OA owner is a member (Buzz's
+   * BUZZ_ALLOW_NIP_OA_AUTH). Default off. A ban on the owner binds the agent
+   * whatever this says.
+   */
+  ALLOW_NIP_OA_AUTH?: string
 }
+
+/** A NIP-OA credential as a request presents it: the tag and the `created_at` of the signed event it rode on. */
+export interface AttestationInput {
+  readonly tag: readonly string[] | string | null | undefined
+  readonly createdAt: number | undefined
+}
+
+/** Who may use the relay, as `admission` decides it. */
+export type Admission =
+  | { readonly ok: true; readonly via: "open" | "member" | "owner"; readonly owner?: string }
+  | { readonly ok: false; readonly reason: "relay_membership_required" | "banned"; readonly message: string }
+
+const MEMBERSHIP_REQUIRED_MESSAGE = "You must be a relay member to access this relay"
 
 type Runtime = ManagedRuntime.ManagedRuntime<
   MessageHandler | SubscriptionManager | ConnectionManager | AuthService,
@@ -164,6 +194,8 @@ export class NostrRelayDO implements DurableObject {
   private readonly authRelayUrls: string[] = []
   private readonly store: EventStore
   private readonly membership: Membership
+  private readonly bans: Bans
+  private readonly allowNipOa: boolean
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -184,6 +216,9 @@ export class NostrRelayDO implements DurableObject {
       enforced: env.REQUIRE_RELAY_MEMBERSHIP === "true",
     })
 
+    this.bans = createBans(this.sql)
+    this.allowNipOa = env.ALLOW_NIP_OA_AUTH === "true"
+
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
     initInviteSchema(this.sql)
     this.invites = {
@@ -192,7 +227,13 @@ export class NostrRelayDO implements DurableObject {
       tenant: () => this.tenant,
       devSeed: env.DEV_SEED === "true",
       policyVersion: env.JOIN_POLICY_VERSION || undefined,
-      authenticate: (request, url, bodyText) => this.authenticateHttp(request, url, bodyText),
+      authenticate: async (request, url, bodyText) => {
+        const { pubkey, attestation } = await this.authenticateHttp(request, url, bodyText)
+        // A banned key (or one whose attested owner is banned) can neither mint nor redeem an invite.
+        const owner = attestation === undefined ? undefined : attestedOwner(pubkey, attestation)
+        if (this.bannedPrincipal(pubkey, owner)) throw new HttpError(403, BAN_MESSAGE)
+        return pubkey
+      },
       corsHeaders: () => this.corsHeaders(),
     }
     this.operatorPubkey = env.RELAY_PUBKEY || undefined
@@ -333,15 +374,14 @@ export class NostrRelayDO implements DurableObject {
     for (const row of [...authRows, ...subRows]) {
       if (!live.has(row.conn_id)) this.forgetConnection(row.conn_id)
     }
-    // Membership may have changed while the DO slept: drop non-members' sockets.
-    if (this.membership.enforced) {
-      for (const row of authRows) {
-        if (live.has(row.conn_id) && !this.membership.isMember(row.pubkey)) {
-          for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, REMOVED_REASON)
-          this.forgetConnection(row.conn_id)
-          live.delete(row.conn_id)
-        }
-      }
+    // Membership or a ban may have changed while the DO slept: drop those sockets.
+    for (const row of authRows) {
+      if (!live.has(row.conn_id)) continue
+      const reason = this.wakeRefusal(row.pubkey)
+      if (reason === undefined) continue
+      for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, reason)
+      this.forgetConnection(row.conn_id)
+      live.delete(row.conn_id)
     }
     if (live.size === 0) return
     await this.getRuntime().runPromise(
@@ -361,14 +401,120 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /** Close every live socket of `pubkey` and delete its ws_auth / ws_subs rows. */
-  private dropMemberConnections(pubkey: string): void {
+  private dropConnectionsOf(pubkey: string, reason: string): void {
     const rows = this.sql
       .exec<{ conn_id: string }>("SELECT conn_id FROM ws_auth WHERE pubkey = ?", pubkey)
       .toArray()
     for (const row of rows) {
-      for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, REMOVED_REASON)
+      for (const ws of this.state.getWebSockets(row.conn_id)) ws.close(1008, reason)
       this.forgetConnection(row.conn_id)
     }
+  }
+
+  /**
+   * A removed member loses its sockets, and so do the agents that were let in
+   * through it (NIP-OA), unless they are members themselves.
+   */
+  private dropMemberConnections(pubkey: string): void {
+    this.dropConnectionsOf(pubkey, REMOVED_REASON)
+    if (!this.allowNipOa) return
+    for (const agent of this.nip29.agentsOf(pubkey)) {
+      if (!this.membership.isMember(agent)) this.dropConnectionsOf(agent, REMOVED_REASON)
+    }
+  }
+
+  /** A banned key loses its sockets, and so do the agents that attested it as owner. */
+  private dropBannedConnections(pubkey: string): void {
+    this.dropConnectionsOf(pubkey, BAN_MESSAGE)
+    for (const agent of this.nip29.agentsOf(pubkey)) this.dropConnectionsOf(agent, BAN_MESSAGE)
+  }
+
+  /**
+   * Whether a socket restored after hibernation must be closed, and with what
+   * reason. An agent has no credential to present on a wake, so the owner it
+   * attested while connected stands in for it.
+   */
+  private wakeRefusal(pubkey: string): string | undefined {
+    if (this.bannedPrincipal(pubkey, undefined)) return BAN_MESSAGE
+    if (!this.membership.enforced || this.membership.isMember(pubkey)) return undefined
+    const owner = this.allowNipOa ? this.nip29.ownerOf(pubkey) : undefined
+    return owner !== undefined && this.membership.isMember(owner) ? undefined : REMOVED_REASON
+  }
+
+  /**
+   * Whether `pubkey` is banned: by its own row, by the owner it attested on an
+   * earlier AUTH (Buzz reads that link from the database), or by the owner it
+   * attests on this request.
+   */
+  private bannedPrincipal(pubkey: string, presentedOwner: string | undefined): boolean {
+    if (this.bans.isBanned(pubkey)) return true
+    const stored = this.nip29.ownerOf(pubkey)
+    if (stored !== undefined && this.bans.isBanned(stored)) return true
+    return presentedOwner !== undefined && this.bans.isBanned(presentedOwner)
+  }
+
+  /**
+   * Whether `pubkey` may use this relay: the relay-membership gate first
+   * (non-members, with a NIP-OA owner who is a member standing in only when
+   * ALLOW_NIP_OA_AUTH is "true"), then the community ban gate, which runs with
+   * membership enforcement on or off. Every route and the git gateway call this.
+   * `attestation` is the NIP-OA tag the request presented with the `created_at`
+   * of its signed NIP-42, NIP-98 or Blossom event.
+   */
+  admission(pubkey: string, attestation?: AttestationInput): Admission {
+    const owner = attestedOwner(pubkey, attestation)
+    let via: "open" | "member" | "owner" = "open"
+    if (this.membership.enforced) {
+      if (this.membership.isMember(pubkey)) via = "member"
+      else if (this.allowNipOa && owner !== undefined && this.membership.isMember(owner)) via = "owner"
+      else {
+        return { ok: false, reason: "relay_membership_required", message: MEMBERSHIP_REQUIRED_MESSAGE }
+      }
+    }
+    if (this.bannedPrincipal(pubkey, owner)) return { ok: false, reason: "banned", message: BAN_MESSAGE }
+    return via === "owner" && owner !== undefined ? { ok: true, via, owner } : { ok: true, via }
+  }
+
+  /** Refusal for a 9040/9041 event; undefined when allowed or not a ban command. */
+  private banRefusal(event: unknown): string | undefined {
+    const e = this.asBanEvent(event)
+    if (e === undefined) return undefined
+    const verdict = evaluateBanEvent(e, this.banContext(e.pubkey), (pk) => this.bans.isBanned(pk))
+    return verdict.ok ? undefined : verdict.reason
+  }
+
+  private banContext(signer: string) {
+    return {
+      roleOf: (pk: string) => this.membership.roleOf(pk),
+      signerBanned: this.bannedPrincipal(signer, undefined),
+      nowSec: Math.floor(Date.now() / 1000),
+    }
+  }
+
+  /** Apply an accepted, stored 9040/9041 event to the ban store. */
+  private applyBanEvent(event: unknown): void {
+    const e = this.asBanEvent(event)
+    if (e === undefined) return
+    const verdict = evaluateBanEvent(e, this.banContext(e.pubkey), (pk) => this.bans.isBanned(pk))
+    if (!verdict.ok) return
+    const action = verdict.action
+    if (action.type === "ban") {
+      this.bans.ban(action.pubkey, e.pubkey, action.reason, action.expiresAt)
+      this.dropBannedConnections(action.pubkey)
+    } else if (action.type === "unban") {
+      this.bans.unban(action.pubkey, e.pubkey)
+    }
+  }
+
+  private asBanEvent(
+    event: unknown
+  ): { kind: number; pubkey: string; created_at: number; tags: string[][] } | undefined {
+    if (typeof event !== "object" || event === null) return undefined
+    const e = event as { kind?: unknown; pubkey?: unknown; created_at?: unknown; tags?: unknown }
+    if (e.kind !== KIND_BAN && e.kind !== KIND_UNBAN) return undefined
+    if (typeof e.pubkey !== "string" || typeof e.created_at !== "number" || !Array.isArray(e.tags)) return undefined
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return undefined
+    return e as { kind: number; pubkey: string; created_at: number; tags: string[][] }
   }
 
   /** Refusal for a 9030/9031 event under enforcement; undefined when allowed or enforcement is off. */
@@ -545,6 +691,16 @@ export class NostrRelayDO implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
 
+    // The RelayAuthority entrypoint's admission question. Only the Worker sends the
+    // marker (it deletes it from every public request), and it never binds a tenant.
+    if (
+      request.method === "POST" &&
+      (url.pathname === ADMISSION_PATH || url.pathname === REPO_ACCESS_PATH) &&
+      request.headers.has(INTERNAL_HEADER)
+    ) {
+      return this.handleAdmissionCall(request, url.pathname === REPO_ACCESS_PATH)
+    }
+
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
     // an unmapped host cannot create or reveal one.
     const mapped = !request.headers.has(UNMAPPED_HEADER)
@@ -598,7 +754,7 @@ export class NostrRelayDO implements DurableObject {
         maxBytes: this.mediaMaxBytes,
         extraHeaders: this.corsHeaders(),
         limiter: this.uploadLimiter,
-        isMember: (pubkey: string) => (this.membership.enforced ? this.membership.isMember(pubkey) : true),
+        isMember: (pubkey: string, attestation?: AttestationInput) => this.admission(pubkey, attestation).ok,
       })
     }
 
@@ -663,7 +819,7 @@ export class NostrRelayDO implements DurableObject {
     request: Request,
     url: URL,
     bodyText: string
-  ): Promise<string> {
+  ): Promise<{ pubkey: string; attestation: AttestationInput | undefined }> {
     const authorization = request.headers.get("authorization")
     if (authorization?.startsWith("Nostr ")) {
       try {
@@ -676,7 +832,10 @@ export class NostrRelayDO implements DurableObject {
           hasPayloadTag ? bodyText : undefined
         )
         this.rejectReplayedToken(event.id)
-        return event.pubkey
+        // NIP-OA as Buzz takes it: one X-Auth-Tag header (a JSON array), else the
+        // NIP-98 event's own single auth tag; judged at the event's created_at.
+        const tag = parseAuthTagJson(request.headers.get("x-auth-tag")) ?? singleAuthTag(event.tags)
+        return { pubkey: event.pubkey, attestation: { tag, createdAt: event.created_at } }
       } catch (error) {
         throw new HttpError(401, `NIP-98: ${(error as Error).message}`)
       }
@@ -684,7 +843,7 @@ export class NostrRelayDO implements DurableObject {
     const claimed = request.headers.get("x-pubkey")
     if (this.devPubkeyHeader && claimed) {
       if (!/^[0-9a-f]{64}$/.test(claimed)) throw new HttpError(401, "invalid X-Pubkey hex")
-      return claimed
+      return { pubkey: claimed, attestation: undefined }
     }
     throw new HttpError(401, "missing Nostr auth")
   }
@@ -735,11 +894,48 @@ export class NostrRelayDO implements DurableObject {
     return this.jsonResponse({ names, relays })
   }
 
+  /** POST /__internal/admission: `{pubkey, authTag?, authCreatedAt?}` answers an {@link Admission}. */
+  private async handleAdmissionCall(request: Request, repoAccess: boolean): Promise<Response> {
+    let body: { pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown; owner?: unknown; repo?: unknown }
+    try {
+      body = (await request.json()) as typeof body
+    } catch {
+      return this.jsonResponse({ error: "invalid JSON" }, 400)
+    }
+    const { pubkey, authTag, authCreatedAt } = body
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) {
+      return this.jsonResponse({ error: "pubkey must be 64 lowercase hex" }, 400)
+    }
+    const tag =
+      Array.isArray(authTag) && authTag.every((v) => typeof v === "string")
+        ? (authTag as string[])
+        : typeof authTag === "string"
+          ? authTag
+          : undefined
+    const createdAt = typeof authCreatedAt === "number" ? authCreatedAt : undefined
+    if (!repoAccess) return this.jsonResponse(this.admission(pubkey, { tag, createdAt }))
+    const { owner, repo } = body
+    if (typeof owner !== "string" || typeof repo !== "string" || repo === "") {
+      return this.jsonResponse({ error: "owner and repo are required" }, 400)
+    }
+    return this.jsonResponse(this.repoAccess(owner, repo, pubkey, { tag, createdAt }))
+  }
+
+  /**
+   * Git read gate for `(owner, repo)` as `pubkey`: the relay-membership and ban
+   * gates first ({@link admission}), then Buzz's `authorize_git_read` against the
+   * live kind:30617. `null` for every denial; no owner bypass.
+   */
+  repoAccess(owner: string, repo: string, pubkey: string, attestation?: AttestationInput): RepoAccess | null {
+    if (!this.admission(pubkey, attestation).ok) return null
+    return authorizeGitRead(this.nip29.gitFacts, owner, repo, pubkey)
+  }
+
   private membershipRequired(): Response {
     return this.jsonResponse(
       {
         error: "relay_membership_required",
-        message: "You must be a relay member to access this relay",
+        message: MEMBERSHIP_REQUIRED_MESSAGE,
       },
       403
     )
@@ -749,9 +945,12 @@ export class NostrRelayDO implements DurableObject {
     try {
       const bodyText = await request.text()
       if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
-      const pubkey = await this.authenticateHttp(request, url, bodyText)
-      if (this.membership.enforced && !this.membership.isMember(pubkey)) {
-        return this.membershipRequired()
+      const { pubkey, attestation } = await this.authenticateHttp(request, url, bodyText)
+      const admitted = this.admission(pubkey, attestation)
+      if (!admitted.ok) {
+        return admitted.reason === "banned"
+          ? this.jsonResponse({ error: admitted.message }, 403)
+          : this.membershipRequired()
       }
       let body: unknown
       try {
@@ -806,7 +1005,7 @@ export class NostrRelayDO implements DurableObject {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(400, "body must be a signed event object")
     }
-    const refusal = this.membershipRefusal(body)
+    const refusal = this.membershipRefusal(body) ?? this.banRefusal(body)
     if (refusal !== undefined) {
       const id = (body as { id?: unknown }).id
       return this.jsonResponse(
@@ -824,6 +1023,7 @@ export class NostrRelayDO implements DurableObject {
     if (!ok) throw new HttpError(400, "event was not processed")
     if (ok[2] && !ok[3].startsWith("duplicate:")) {
       this.applyMembershipEvent(body)
+      this.applyBanEvent(body)
       this.nip29.emitThreadSummaries(touched)
       this.nip29.runWorkflows(body as NostrEvent)
     }
@@ -937,7 +1137,7 @@ export class NostrRelayDO implements DurableObject {
         return
       }
 
-      const memberDenied = this.membershipDenied(raw)
+      const memberDenied = this.membershipDenied(raw, connectionId)
       if (memberDenied !== undefined) {
         ws.send(JSON.stringify(memberDenied))
         return
@@ -986,6 +1186,7 @@ export class NostrRelayDO implements DurableObject {
         const event = this.acceptedEvent(raw)
         if (event !== undefined) {
           this.applyMembershipEvent(event)
+          this.applyBanEvent(event)
           this.nip29.runWorkflows(event)
         }
       }
@@ -996,11 +1197,12 @@ export class NostrRelayDO implements DurableObject {
   }
 
   /**
-   * Membership gate on a WebSocket frame: a NIP-42 AUTH from a non-member and a
-   * refused 9030/9031 both answer OK false before the handler sees them.
+   * Membership and ban gate on a WebSocket frame, before the handler sees it.
+   * A NIP-42 AUTH from a non-member or a banned key, a refused 9030/9031 or
+   * 9040/9041, and any EVENT, REQ or COUNT from a connection whose key has been
+   * banned since it authenticated all answer without reaching the handler.
    */
-  private membershipDenied(raw: string): RelayMessage | undefined {
-    if (!this.membership.enforced) return undefined
+  private membershipDenied(raw: string, connectionId: string): RelayMessage | undefined {
     let frame: unknown
     try {
       frame = JSON.parse(raw)
@@ -1008,17 +1210,32 @@ export class NostrRelayDO implements DurableObject {
       return undefined
     }
     if (!Array.isArray(frame)) return undefined
-    const event = frame[1] as { id?: unknown; pubkey?: unknown } | null | undefined
+    const event = frame[1] as
+      | { id?: unknown; pubkey?: unknown; created_at?: unknown; tags?: unknown }
+      | null
+      | undefined
     const id = typeof event?.id === "string" ? event.id : ""
-    let reason: string | undefined
     if (frame[0] === "AUTH") {
-      if (typeof event?.pubkey === "string" && !this.membership.isMember(event.pubkey)) {
-        reason = "restricted: not a relay member"
-      }
-    } else if (frame[0] === "EVENT") {
-      reason = this.membershipRefusal(event)
+      if (typeof event?.pubkey !== "string") return undefined
+      const tags = Array.isArray(event.tags) ? (event.tags as readonly (readonly string[])[]) : []
+      const createdAt = typeof event.created_at === "number" ? event.created_at : undefined
+      const admitted = this.admission(event.pubkey, { tag: singleAuthTag(tags), createdAt })
+      if (admitted.ok) return undefined
+      const reason = admitted.reason === "banned" ? BAN_MESSAGE : "restricted: not a relay member"
+      return ["OK", id, false, reason] as unknown as RelayMessage
     }
-    return reason === undefined ? undefined : (["OK", id, false, reason] as unknown as RelayMessage)
+    if (frame[0] === "EVENT" || frame[0] === "REQ" || frame[0] === "COUNT") {
+      const viewer = this.authenticatedPubkey(connectionId)
+      if (viewer !== undefined && this.bannedPrincipal(viewer, undefined)) {
+        if (frame[0] === "EVENT") return ["OK", id, false, BAN_MESSAGE] as unknown as RelayMessage
+        return ["CLOSED", typeof frame[1] === "string" ? frame[1] : "", BAN_MESSAGE] as unknown as RelayMessage
+      }
+    }
+    if (frame[0] === "EVENT") {
+      const reason = this.membershipRefusal(event) ?? this.banRefusal(event)
+      if (reason !== undefined) return ["OK", id, false, reason] as unknown as RelayMessage
+    }
+    return undefined
   }
 
   /**
@@ -1338,7 +1555,7 @@ export class NostrRelayDO implements DurableObject {
   private corsHeaders(): Record<string, string> {
     return {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-SHA-256, Range",
+      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-Auth-Tag, X-SHA-256, Range",
       "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
       "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Retry-After",
     }

@@ -10,7 +10,7 @@
  * Optional env, read at deploy/dev time: RELAY_URLS, AUTH_REQUIRED,
  * DEV_PUBKEY_HEADER and DEV_SEED (dev stage only; any other stage throws),
  * JOIN_POLICY_VERSION, RELAY_NAME, RELAY_DESCRIPTION, RELAY_PUBKEY,
- * RELAY_CONTACT, MEDIA_MAX_BYTES, REQUIRE_RELAY_MEMBERSHIP, RELAY_OWNER_PUBKEY, RELAY_PRIVATE_KEY (bound as a secret, never logged).
+ * RELAY_CONTACT, MEDIA_MAX_BYTES, REQUIRE_RELAY_MEMBERSHIP, RELAY_OWNER_PUBKEY, ALLOW_NIP_OA_AUTH, RELAY_PRIVATE_KEY (bound as a secret, never logged).
  */
 import * as Alchemy from "alchemy"
 import * as Cloudflare from "@alchemy.run/cloudflare"
@@ -54,7 +54,7 @@ export default Alchemy.Stack(
     const media = yield* Cloudflare.R2.Bucket("Media")
     const relay = yield* Cloudflare.Worker("Relay", {
       ...workerName(stage),
-      main: "./src/relay/backends/cloudflare/worker.ts",
+      main: "./src/relay/backends/cloudflare/entry.ts",
       compatibility: { date: "2024-11-01" },
       // 8788, not wrangler's old 8787: the Buzz e2e suite runs against RELAY_URL on this port.
       dev: { host: "127.0.0.1", port: Number(process.env.PORT ?? 8788), strictPort: true },
@@ -66,7 +66,7 @@ export default Alchemy.Stack(
         ...relayKey,
         // DEV_PUBKEY_HEADER and DEV_SEED: bound on a dev stage only, refused elsewhere.
         ...devOnlyVars(stage, process.env, process.argv),
-        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES", "REQUIRE_RELAY_MEMBERSHIP", "RELAY_OWNER_PUBKEY", "JOIN_POLICY_VERSION"]),
+        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "RELAY_PUBKEY", "RELAY_CONTACT", "MEDIA_MAX_BYTES", "REQUIRE_RELAY_MEMBERSHIP", "RELAY_OWNER_PUBKEY", "JOIN_POLICY_VERSION", "ALLOW_NIP_OA_AUTH"]),
       },
     })
     return { url: relay.url }
