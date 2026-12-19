@@ -38,28 +38,35 @@ const relayKey = process.env.RELAY_PRIVATE_KEY
   ? { RELAY_PRIVATE_KEY: Redacted.make(process.env.RELAY_PRIVATE_KEY) }
   : {}
 
-export const Relay = Cloudflare.Worker("Relay", {
-  // The script name wrangler.toml deployed. Keeping it lets a deploy take over
-  // the existing Worker and its Durable Object storage instead of making a new one.
-  name: "nostr-relay",
-  main: "./src/relay/backends/cloudflare/worker.ts",
-  compatibility: { date: "2024-11-01" },
-  // 8788, not wrangler's old 8787: the Buzz e2e suite runs against RELAY_URL on this port.
-  dev: { host: "127.0.0.1", port: Number(process.env.PORT ?? 8788), strictPort: true },
-  env: {
-    NOSTR_RELAY: Cloudflare.DurableObject<NostrRelayDO>("NostrRelayDO"),
-    RELAY_NAME: process.env.RELAY_NAME ?? "nostr-effect relay",
-    RELAY_DESCRIPTION: process.env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
-    ...relayKey,
-    ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT"]),
-  },
-})
+/** The one stage that owns the production Worker script name. */
+const PROD_STAGE = "prod"
+
+// `name` is the script name wrangler.toml deployed. Only the prod stage pins it:
+// a pinned name makes every stage target the same Cloudflare script, so a test or
+// dev stage would create or take over the production Worker and its Durable Object
+// storage. Other stages let Alchemy derive a name from the stack and stage.
+const workerName = (stage: string): { name: string } | Record<string, never> =>
+  stage === PROD_STAGE ? { name: "nostr-relay" } : {}
 
 export default Alchemy.Stack(
   "NostrRelay",
   { providers: Cloudflare.providers(), state: Alchemy.localState() },
   Effect.gen(function* () {
-    const relay = yield* Relay
+    const stage = yield* Alchemy.Stage
+    const relay = yield* Cloudflare.Worker("Relay", {
+      ...workerName(stage),
+      main: "./src/relay/backends/cloudflare/worker.ts",
+      compatibility: { date: "2024-11-01" },
+      // 8788, not wrangler's old 8787: the Buzz e2e suite runs against RELAY_URL on this port.
+      dev: { host: "127.0.0.1", port: Number(process.env.PORT ?? 8788), strictPort: true },
+      env: {
+        NOSTR_RELAY: Cloudflare.DurableObject<NostrRelayDO>("NostrRelayDO"),
+        RELAY_NAME: process.env.RELAY_NAME ?? "nostr-effect relay",
+        RELAY_DESCRIPTION: process.env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
+        ...relayKey,
+        ...optional(["RELAY_URLS", "AUTH_REQUIRED", "DEV_PUBKEY_HEADER", "RELAY_PUBKEY", "RELAY_CONTACT"]),
+      },
+    })
     return { url: relay.url }
-  }),
+  })
 )
