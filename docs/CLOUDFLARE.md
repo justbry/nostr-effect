@@ -71,7 +71,7 @@ src/relay/backends/cloudflare/
 ├── DoSqliteStore.ts    # EventStore using storage.sql
 ├── NostrRelayDO.ts     # Durable Object class
 ├── worker.ts           # Worker routing entrypoint
-└── wrangler.toml       # Deployment config
+└── ../../../../alchemy.run.ts  # Alchemy stack (Worker + Durable Object)
 ```
 
 ### DoSqliteStore
@@ -201,40 +201,81 @@ export default {
 }
 ```
 
-### Wrangler Configuration
+### Alchemy Configuration
 
-```toml
-# wrangler.toml
-name = "nostr-relay"
-main = "dist/backends/cloudflare/worker.js"
-compatibility_date = "2024-01-01"
+The Worker and its Durable Object are declared in `alchemy.run.ts` at the repo
+root (this replaces `wrangler.toml`). `main` is the plain worker module, so
+`NostrRelayDO` stays an ordinary Durable Object class. Alchemy ships the
+SQLite-backed class through Cloudflare's `exports` map, so there is no
+`new_sqlite_classes` migration to maintain.
 
-[durable_objects]
-bindings = [
-  { name = "NOSTR_RELAY", class_name = "NostrRelayDO" }
-]
+## Development and verification
 
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["NostrRelayDO"]
+```bash
+just cf-dev            # alchemy dev: local workerd on 127.0.0.1:8788
+BUZZ_REPO=/path/to/buzz just cf-verify
+                       # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e
 ```
 
-The `new_sqlite_classes` migration enables SQLite storage for the DO.
+`alchemy dev` keeps state under the local state store, so no Cloudflare account
+is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
+`RELAY_URLS=ws://127.0.0.1:8788,...` are read from the environment.
 
 ## Deployment
 
 ```bash
-# Install wrangler
-bun add -D wrangler
+RELAY_PRIVATE_KEY=<64 hex> RELAY_URLS=wss://your.relay just cf-deploy   # needs Cloudflare credentials; `just cf-plan` previews it
+```
 
-# Build for Cloudflare
-bun run build:cloudflare
+- Only the `prod` stage uses the script name `nostr-relay` (the name `wrangler.toml`
+  deployed), so a prod deploy targets that Worker. Every other stage gets a name
+  Alchemy derives from the stack and stage, so a test stage (`--stage test_$USER`)
+  cannot touch the production Worker or its Durable Object storage. Neither path
+  has been tested against a live account; before the first prod deploy, confirm
+  whether a `nostr-relay` Worker exists and that its storage carries over.
+- Set `RELAY_PRIVATE_KEY` to the existing key. Left unset, the Durable Object keeps
+  its own generated key; a fresh one changes the relay identity.
+- `alchemy deploy` refuses to run with `DEV_PUBKEY_HEADER` set.
 
-# Deploy
-wrangler deploy
+### Local CI
 
-# View logs
-wrangler tail
+```bash
+BUZZ_REPO=/path/to/buzz just ci   # about 80s warm
+```
+
+Runs `pnpm run verify` (typecheck, the no-GitHub-Actions and infra gates, the
+full unit suite), then `just cf-verify`. It does **not** replace
+`pnpm run verify:postgres`: `ci` skips the `PostgresStore` suite (the gate
+prints a banner naming it), and that suite remains the gate for storage changes
+and releases. A cold `cargo build` of the Buzz test client is not in the 80s.
+
+### Testing a deploy
+
+Use a throwaway stage. Only `prod` pins the Worker name `nostr-relay`, so a
+`test_$USER` stage gets its own derived Worker name and cannot touch the
+production Worker or its Durable Object storage. Never test with `--stage prod`.
+
+```bash
+KEY=$(openssl rand -hex 32)   # keep it out of history and logs; or put it in .env
+RELAY_URLS=wss://placeholder.invalid RELAY_PRIVATE_KEY=$KEY just cf-plan test_$USER
+RELAY_URLS=wss://placeholder.invalid RELAY_PRIVATE_KEY=$KEY just cf-deploy test_$USER
+# the deploy prints `url`; the real host is unknown until the Worker exists,
+# so redeploy with it:
+RELAY_URLS=wss://<printed-host> RELAY_PRIVATE_KEY=$KEY just cf-deploy test_$USER
+```
+
+Smoke tests: `curl https://<host>/info` (the `pubkey` must be the one derived
+from `KEY`), `curl 'https://<host>/.well-known/nostr.json?name=nobody'` returns
+`{"names":{}}`, and a NIP-42 client can AUTH, publish, and read an event back
+after the Durable Object has idled. The Buzz e2e suite cannot run against a
+deployment: it sends unsigned `X-Pubkey` requests and `DEV_PUBKEY_HEADER` is
+never bound outside `alchemy dev`.
+
+Tear down from the same checkout, since the stack keeps its state under
+`.alchemy/`:
+
+```bash
+just cf-destroy test_$USER
 ```
 
 ## WebSocket Hibernation

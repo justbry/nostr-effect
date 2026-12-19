@@ -4,7 +4,7 @@
  * Groups are created by clients (kind 9007), unlike the seeded Node host. The
  * host keeps a GroupPolicyEngine in memory, rebuilds it from the stored
  * moderation history when the Durable Object starts, and writes relay-signed
- * group projections (39000-39003, 39005) after each state change.
+ * group projections (39000-39003) after each state change.
  *
  * The relay signing key comes from `RELAY_PRIVATE_KEY`, or is generated once
  * and kept in the Durable Object's own SQLite storage.
@@ -33,7 +33,6 @@ import {
   GROUP_LEAVE_REQUEST_KIND,
   GROUP_MEMBERS_KIND,
   GROUP_METADATA_KIND,
-  GROUP_PINNED_EVENTS_KIND,
   GROUP_PUT_USER_KIND,
   GROUP_REMOVE_USER_KIND,
   GROUP_ROLES_KIND,
@@ -43,6 +42,8 @@ import {
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
+import { matchesFilter } from "../../core/FilterMatcher.js"
+import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
 
 const HEX_PRIVATE_KEY = /^[a-f0-9]{64}$/
 
@@ -52,8 +53,19 @@ const AGENT_PROFILE_KIND = 10100
 /** NIP-42 AUTH is a protocol message, never a stored event. */
 const AUTH_KIND = 22242
 
-/** Kinds only the relay's own key may publish (membership and notification state). */
-const RELAY_SIGNED_ONLY_KINDS = new Set<number>([8000, 8001, 8002, 8003, 13534, 13535, 44100, 44101])
+/**
+ * Buzz overlay kinds: thread summary, window bounds, thread window bounds. The
+ * relay signs 39005 itself; clients may never submit any of the three.
+ */
+export const THREAD_SUMMARY_KIND = 39005
+const WINDOW_BOUNDS_KIND = 39006
+const THREAD_WINDOW_BOUNDS_KIND = 39007
+
+/** Kinds only the relay's own key may publish (membership, notification and overlay state). */
+const RELAY_SIGNED_ONLY_KINDS = new Set<number>([
+  8000, 8001, 8002, 8003, 13534, 13535, 44100, 44101,
+  THREAD_SUMMARY_KIND, WINDOW_BOUNDS_KIND, THREAD_WINDOW_BOUNDS_KIND,
+])
 
 /** Chat kinds that must name a group with an `h` tag. */
 const H_TAG_REQUIRED_KINDS = new Set<number>([9, 40002, 40003])
@@ -63,7 +75,6 @@ const PROJECTION_KINDS = [
   GROUP_ADMINS_KIND,
   GROUP_MEMBERS_KIND,
   GROUP_ROLES_KIND,
-  GROUP_PINNED_EVENTS_KIND,
 ] as const
 
 /** Moderation kinds that change group state and are replayed on startup. */
@@ -78,8 +89,144 @@ const REPLAY_KINDS = [
 ] as const
 const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
 
+/** Relay-signed membership notifications (Buzz): member added / removed. */
+export const MEMBER_ADDED_KIND = 44100
+export const MEMBER_REMOVED_KIND = 44101
+/** Kinds whose readers must name themselves in `#p` (Buzz P_GATED_KINDS subset served here). */
+const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND])
+
+interface ReqFilter {
+  readonly kinds?: readonly number[]
+  readonly ids?: readonly string[]
+  readonly [key: string]: unknown
+}
+
+/**
+ * Buzz rule: a filter that can match a p-gated kind (explicit kind, or no
+ * `kinds` at all) must carry a non-empty `#p` whose every value is the
+ * authenticated pubkey. A non-empty `ids` list exempts the filter. Returns a
+ * CLOSED reason, or undefined when allowed.
+ */
+export const pGatedFilterDenied = (
+  filters: readonly unknown[],
+  authedPubkey: string | undefined
+): string | undefined => {
+  for (const raw of filters) {
+    const filter = (typeof raw === "object" && raw !== null ? raw : {}) as ReqFilter
+    const canMatch =
+      !Array.isArray(filter.kinds) || filter.kinds.some((k) => P_GATED_KINDS.has(k))
+    if (!canMatch) continue
+    if (Array.isArray(filter.ids) && filter.ids.length > 0) continue
+    const p = filter["#p"]
+    const ok =
+      authedPubkey !== undefined &&
+      Array.isArray(p) &&
+      p.length > 0 &&
+      p.every((v) => v === authedPubkey)
+    if (!ok) return "restricted: p-gated kinds require #p tag matching your pubkey"
+  }
+  return undefined
+}
+
+/** A thread: its channel (`h` tag) and root event id. */
+export interface ThreadRef {
+  readonly channel: string
+  readonly root: string
+}
+
+const EVENT_ID_HEX = /^[0-9a-f]{64}$/i
+
+/**
+ * Buzz NIP-10 resolution (`ThreadMarkers::resolve`): only `e` tags with a
+ * marker and a 64-hex id count; the last `root` and `reply` marker win. A
+ * `reply` alone names a direct reply to the root; `root` alone is top-level.
+ */
+export const resolveThread = (
+  tags: readonly (readonly string[])[]
+): { readonly root: string; readonly parent: string } | undefined => {
+  let root: string | undefined
+  let reply: string | undefined
+  for (const tag of tags) {
+    const id = tag[1]
+    if (tag.length < 4 || tag[0] !== "e" || id === undefined || !EVENT_ID_HEX.test(id)) continue
+    if (tag[3] === "root") root = id
+    else if (tag[3] === "reply") reply = id
+  }
+  if (reply === undefined) return undefined
+  return { root: root ?? reply, parent: reply }
+}
+
+export interface ThreadSummaryContent {
+  readonly reply_count: number
+  readonly descendant_count: number
+  readonly last_reply_at: number | null
+  readonly participants: readonly string[]
+}
+
+const MAX_SUMMARY_PARTICIPANTS = 10
+/** Deliberate cap: a thread or channel scan reads at most this many newest events. */
+const MAX_THREAD_EVENTS = 1000
+
+/** The fields of a stored event the summary reads. */
+export interface ThreadEventLike {
+  readonly kind: number
+  readonly pubkey: string
+  readonly created_at: number
+  readonly id: string
+  readonly tags: readonly (readonly string[])[]
+}
+
+/** Summarize a thread from the events that carry its root's `e` tag. Pure. */
+export const summarizeThread = (
+  rootId: string,
+  events: readonly ThreadEventLike[]
+): ThreadSummaryContent => {
+  const members = events
+    .filter((e) => {
+      if (e.kind === 5 || RELAY_SIGNED_ONLY_KINDS.has(e.kind)) return false
+      const thread = resolveThread(e.tags)
+      return thread !== undefined && thread.root === rootId
+    })
+    .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+  const participants: string[] = []
+  for (const e of members) {
+    if (participants.length >= MAX_SUMMARY_PARTICIPANTS) break
+    if (!participants.includes(e.pubkey)) participants.push(e.pubkey)
+  }
+  return {
+    reply_count: members.filter((e) => resolveThread(e.tags)?.parent === rootId).length,
+    descendant_count: members.length,
+    last_reply_at: members[0]?.created_at ?? null,
+    participants,
+  }
+}
+
 export interface DoNip29Host {
   readonly relayPubkey: string
+  /** Take the notifications stored since the last call, for live delivery. */
+  readonly drainNotifications: () => readonly NostrEvent[]
+  /**
+   * Thread roots an incoming event changes: a reply adds to its root's thread,
+   * and a kind:5 deletion removes its targets from theirs. Call BEFORE the
+   * event is handled, because a deletion removes the targets it names.
+   */
+  readonly threadRootsTouched: (event: NostrEvent) => readonly ThreadRef[]
+  /** Queue a fresh relay-signed kind:39005 per thread for live delivery. */
+  readonly emitThreadSummaries: (threads: readonly ThreadRef[]) => void
+  /** Current relay-signed summary for one thread, recomputed from stored events. */
+  readonly buildThreadSummary: (thread: ThreadRef) => NostrEvent
+  /**
+   * Summaries a REQ filter asks for, computed on read (Buzz synthesizes them at
+   * query time too). Needs `kinds` to include 39005 and a non-empty `#h`;
+   * returns one per thread in those channels that has replies.
+   */
+  readonly threadSummariesForFilter: (filter: unknown) => readonly NostrEvent[]
+  /**
+   * Fire the narrow `message_posted` workflows (see DoWorkflow.ts) for an
+   * accepted event: stores relay-signed replies, queues them and the resulting
+   * thread summaries for live delivery.
+   */
+  readonly runWorkflows: (event: NostrEvent) => void
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
 }
@@ -111,7 +258,6 @@ const templateForKind = (
     readonly admins: EventTemplate
     readonly members: EventTemplate
     readonly roles: EventTemplate
-    readonly pinned: EventTemplate
   },
   kind: (typeof PROJECTION_KINDS)[number]
 ): EventTemplate => {
@@ -124,8 +270,6 @@ const templateForKind = (
       return projections.members
     case GROUP_ROLES_KIND:
       return projections.roles
-    case GROUP_PINNED_EVENTS_KIND:
-      return projections.pinned
   }
 }
 
@@ -381,6 +525,15 @@ export const createDoNip29Host = (
         { authors: [relayPubkey], kinds: [...PROJECTION_KINDS], "#d": [groupId] } as never,
       ])
     )
+    // Earlier versions wrote a NIP-29 pinned-events projection as kind:39005
+    // (d = group id). Buzz owns 39005 as the thread summary, so drop it.
+    for (const stale of run(
+      eventStore.queryEvents([
+        { authors: [relayPubkey], kinds: [THREAD_SUMMARY_KIND], "#d": [groupId] } as never,
+      ])
+    )) {
+      run(eventStore.deleteEvent(stale.id).pipe(Effect.catch(() => Effect.succeed(false))))
+    }
     const existingByKind = new Map<number, NostrEvent>(existing.map((e) => [e.kind, e]))
     const newest = existing.reduce((latest, e) => Math.max(latest, e.created_at), 0)
     const createdAt = Math.max(Math.floor(Date.now() / 1000), newest + 1)
@@ -406,6 +559,47 @@ export const createDoNip29Host = (
     }
   }
 
+  // Archived channels, so an unarchive can re-signal the members.
+  const archived = new Set<string>()
+  const trackArchive = (event: NostrEvent): boolean => {
+    if (event.kind !== GROUP_EDIT_METADATA_KIND) return false
+    const groupId = getHTag(event)
+    const flag = event.tags.find((t) => t[0] === "archived")?.[1]
+    if (groupId === undefined || (flag !== "true" && flag !== "false")) return false
+    if (flag === "true") {
+      archived.add(groupId)
+      return false
+    }
+    return archived.delete(groupId)
+  }
+
+  const pending: NostrEvent[] = []
+  const emitNotification = (
+    kind: number,
+    type: "member_added" | "member_removed",
+    groupId: string,
+    target: string,
+    actor: string
+  ): void => {
+    const event = finalizeEvent(
+      {
+        kind,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["p", target],
+          ["h", groupId],
+        ],
+        content: JSON.stringify({ type, channel_id: groupId, actor }),
+      },
+      secretKey
+    ) as unknown as NostrEvent
+    const stored = run(
+      eventStore.storeEvent(event).pipe(Effect.catch(() => Effect.succeed(false)))
+    )
+    // A duplicate id (same second, same target) was already delivered.
+    if (stored) pending.push(event)
+  }
+
   // Rebuild group state from durable history, oldest first. A stored event the
   // engine no longer accepts is skipped; it cannot be un-stored, and failing
   // here would leave the whole relay down.
@@ -416,10 +610,126 @@ export const createDoNip29Host = (
   const replayed = new Set<string>()
   for (const event of ordered) {
     if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
+    trackArchive(event)
     const groupId = getHTag(event)
     if (groupId !== undefined) replayed.add(groupId)
   }
   for (const groupId of replayed) persistGroupProjections(groupId)
+
+  // Thread summaries (kind:39005) are computed from stored events and pushed
+  // live; like Buzz's they are never stored.
+  const lastSummaryAt = new Map<string, number>()
+
+  const buildThreadSummary = (thread: ThreadRef): NostrEvent => {
+    const events = run(
+      eventStore.queryEvents([
+        { "#h": [thread.channel], "#e": [thread.root], limit: MAX_THREAD_EVENTS } as never,
+      ])
+    )
+    const content = summarizeThread(thread.root, events)
+    // Clients keep the newest summary per `d`: never reuse a second.
+    const key = `${thread.channel}:${thread.root}`
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (lastSummaryAt.get(key) ?? 0) + 1)
+    if (lastSummaryAt.size > 10_000) lastSummaryAt.clear()
+    lastSummaryAt.set(key, createdAt)
+    return finalizeEvent(
+      {
+        kind: THREAD_SUMMARY_KIND,
+        created_at: createdAt,
+        tags: [
+          ["e", thread.root],
+          ["d", thread.root],
+          ["h", thread.channel],
+        ],
+        content: JSON.stringify(content),
+      },
+      secretKey
+    ) as unknown as NostrEvent
+  }
+
+  const threadRootsTouched = (event: NostrEvent): readonly ThreadRef[] => {
+    const found = new Map<string, ThreadRef>()
+    const add = (channel: string | undefined, tags: readonly (readonly string[])[]): void => {
+      const thread = resolveThread(tags)
+      if (channel === undefined || thread === undefined) return
+      found.set(`${channel}:${thread.root}`, { channel, root: thread.root })
+    }
+    if (event.kind === 5) {
+      const ids = event.tags.filter((t) => t[0] === "e" && t[1]).map((t) => t[1] as string)
+      if (ids.length > 0) {
+        for (const target of run(eventStore.queryEvents([{ ids, limit: MAX_THREAD_EVENTS } as never]))) {
+          if (target.pubkey === event.pubkey) add(getHTag(target), target.tags)
+        }
+      }
+    } else if (!RELAY_SIGNED_ONLY_KINDS.has(event.kind)) {
+      add(getHTag(event), event.tags)
+    }
+    return [...found.values()]
+  }
+
+  const MAX_OVERLAY_THREADS = 100
+  const threadSummariesForFilter = (raw: unknown): readonly NostrEvent[] => {
+    if (typeof raw !== "object" || raw === null) return []
+    const filter = raw as Record<string, unknown>
+    const kinds = filter["kinds"]
+    const channels = filter["#h"]
+    if (!Array.isArray(kinds) || !kinds.includes(THREAD_SUMMARY_KIND)) return []
+    if (!Array.isArray(channels) || channels.length === 0) return []
+    const wanted = (name: string): readonly string[] | undefined => {
+      const v = filter[name]
+      return Array.isArray(v) && v.length > 0 ? (v as string[]) : undefined
+    }
+    const roots = wanted("#e") ?? wanted("#d")
+    const limit =
+      typeof filter["limit"] === "number" ? Math.max(0, Math.min(filter["limit"], MAX_OVERLAY_THREADS)) : MAX_OVERLAY_THREADS
+    const out: NostrEvent[] = []
+    for (const channel of channels as string[]) {
+      if (typeof channel !== "string") continue
+      const events = run(eventStore.queryEvents([{ "#h": [channel], limit: MAX_THREAD_EVENTS } as never]))
+      const seen = new Set<string>()
+      for (const e of events) {
+        if (e.kind === 5 || RELAY_SIGNED_ONLY_KINDS.has(e.kind)) continue
+        const root = resolveThread(e.tags)?.root
+        if (root === undefined || seen.has(root) || (roots && !roots.includes(root))) continue
+        seen.add(root)
+        if (out.length >= limit) return out
+        const summary = buildThreadSummary({ channel, root })
+        if (matchesFilter(summary, filter as never)) out.push(summary)
+      }
+    }
+    return out
+  }
+
+  const emitThreadSummaries = (threads: readonly ThreadRef[]): void => {
+    for (const thread of threads) pending.push(buildThreadSummary(thread))
+  }
+
+  const runWorkflows = (event: NostrEvent): void => {
+    const channel = getHTag(event)
+    if (channel === undefined || event.kind !== 9 || event.pubkey === relayPubkey) return
+    const isReply = resolveThread(event.tags) !== undefined
+    const defs = run(
+      eventStore.queryEvents([{ kinds: [WORKFLOW_DEFINITION_KIND], "#h": [channel], limit: 100 } as never])
+    )
+    for (const def of defs) {
+      const workflow = parseWorkflow(def.content)
+      if (workflow === undefined) continue
+      if (workflow.triggerIsReply !== undefined && workflow.triggerIsReply !== isReply) continue
+      for (const step of workflow.steps) {
+        const root = resolveThread(event.tags)?.root ?? event.id
+        const tags: string[][] = [["h", channel]]
+        if (step.replyInThread) tags.push(["e", root, "", "reply"])
+        const reply = finalizeEvent(
+          { kind: 9, created_at: Math.floor(Date.now() / 1000), tags, content: step.text },
+          secretKey
+        ) as unknown as NostrEvent
+        const stored = run(eventStore.storeEvent(reply).pipe(Effect.catch(() => Effect.succeed(false))))
+        if (!stored) continue
+        pending.push(reply)
+        if (step.replyInThread) emitThreadSummaries([{ channel, root }])
+      }
+    }
+  }
 
   const preStoreHook: PreStoreHook = (event) =>
     Effect.sync(() => {
@@ -444,7 +754,7 @@ export const createDoNip29Host = (
       return Effect.succeed(Reject("invalid: AUTH events must use the AUTH message, not EVENT"))
     }
     if (RELAY_SIGNED_ONLY_KINDS.has(ctx.event.kind) && ctx.event.pubkey !== relayPubkey) {
-      return Effect.succeed(Reject("restricted: relay-signed only; clients may not submit this kind"))
+      return Effect.succeed(Reject("restricted: relay-only kind"))
     }
     if (H_TAG_REQUIRED_KINDS.has(ctx.event.kind) && getHTag(ctx.event) === undefined) {
       return Effect.succeed(Reject("invalid: group messages require an h tag"))
@@ -462,7 +772,30 @@ export const createDoNip29Host = (
     postStoreHook: (event) => {
       const groupId = getHTag(event)
       if (groupId === undefined || !REGENERATE_KINDS.has(event.kind)) return Effect.void
+      const before = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
       const failure = applyBuzzEvent(bundle.engine, event)
+      if (failure === undefined) {
+        const after = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
+        if (event.kind !== GROUP_CREATE_GROUP_KIND) {
+          for (const pubkey of after) {
+            if (!before.has(pubkey)) {
+              emitNotification(MEMBER_ADDED_KIND, "member_added", groupId, pubkey, event.pubkey)
+            }
+          }
+          for (const pubkey of before) {
+            if (!after.has(pubkey)) {
+              emitNotification(MEMBER_REMOVED_KIND, "member_removed", groupId, pubkey, event.pubkey)
+            }
+          }
+        }
+        if (trackArchive(event)) {
+          // Archiving evicts live channel subscriptions; unarchive re-signals
+          // every member on the global feed so agents resubscribe.
+          for (const pubkey of after) {
+            emitNotification(MEMBER_ADDED_KIND, "member_added", groupId, pubkey, event.pubkey)
+          }
+        }
+      }
       if (failure !== undefined) {
         return Effect.fail(
           new StorageError({
@@ -482,5 +815,14 @@ export const createDoNip29Host = (
     },
   }
 
-  return { relayPubkey, module }
+  return {
+    relayPubkey,
+    module,
+    threadRootsTouched,
+    emitThreadSummaries,
+    runWorkflows,
+    threadSummariesForFilter,
+    buildThreadSummary,
+    drainNotifications: () => pending.splice(0, pending.length),
+  }
 }

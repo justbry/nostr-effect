@@ -13,18 +13,19 @@
 
 import { Effect, Layer, ManagedRuntime } from "effect"
 import { DoSqliteStoreLive, initDoSchema, makeDoSqliteStore, type SqlStorage } from "./DoSqliteStore.js"
-import { createDoNip29Host } from "./DoNip29Host.js"
+import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
+import { claimsNip05, escapeLike, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
 import { NipRegistryLive, NipRegistry } from "../../core/nip/NipRegistry.js"
-import { DefaultModules, createNip11Module } from "../../core/nip/modules/index.js"
+import { DefaultModules, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
 import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionManager.js"
 import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
 import { CryptoServiceLive } from "../../../services/CryptoService.js"
 import { unpackEventFromToken, validateEventFull } from "../../../core/Nip98.js"
-import type { RelayMessage } from "../../../core/Schema.js"
+import type { NostrEvent, RelayMessage } from "../../../core/Schema.js"
 import type { BroadcastMessage, HandleResult } from "../../core/MessageHandler.js"
 import type { RelayInfo } from "../../core/RelayInfo.js"
 
@@ -45,6 +46,8 @@ export interface Env {
   RELAY_URLS?: string
   /** "false" lets unauthenticated clients write to NIP-29 groups. Default: required. */
   AUTH_REQUIRED?: string
+  /** Version string advertised in NIP-11. Default "0.1.0". */
+  RELAY_VERSION?: string
   /** "true" accepts an unsigned `X-Pubkey` header on the HTTP routes. Dev only. */
   DEV_PUBKEY_HEADER?: string
 }
@@ -54,10 +57,20 @@ type Runtime = ManagedRuntime.ManagedRuntime<
   never
 >
 
+/** Largest WebSocket frame accepted, in bytes. Advertised as `max_message_length`. */
+const MAX_MESSAGE_BYTES = 512 * 1024
+/** Largest event `content`, in bytes. Always fits inside one frame. */
+const MAX_CONTENT_BYTES = 256 * 1024
+/** Client messages that require an authenticated connection (NIP-42). */
+const AUTH_GATED_MESSAGES = new Set(["REQ", "EVENT", "COUNT"])
+
 /** Largest accepted HTTP request body. */
 const MAX_HTTP_BODY_BYTES = 1_048_576
 /** Largest number of events one `POST /query` returns. */
 const MAX_QUERY_EVENTS = 5_000
+
+/** Open REQ subscriptions allowed per connection (Buzz NIP-11 max_subscriptions). */
+const MAX_SUBSCRIPTIONS_PER_CONNECTION = 1024
 
 const DEFAULT_RELAY_URLS = [
   "ws://127.0.0.1:8787",
@@ -88,6 +101,7 @@ export class NostrRelayDO implements DurableObject {
   >
   private runtime: Runtime | null = null
   private readonly devPubkeyHeader: boolean
+  private readonly nip29: DoNip29Host
 
   // Connection counter for generating unique IDs
   private connectionCounter = 0
@@ -104,23 +118,41 @@ export class NostrRelayDO implements DurableObject {
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
 
+    // Connection auth and subscriptions live in memory, which a hibernation
+    // wake discards; keep them in SQLite and rebuild them for the sockets
+    // that survived, before any request is handled.
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ws_auth (conn_id TEXT PRIMARY KEY, pubkey TEXT NOT NULL)"
+    )
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS ws_subs (conn_id TEXT NOT NULL, sub_id TEXT NOT NULL, filters TEXT NOT NULL, PRIMARY KEY (conn_id, sub_id))"
+    )
+    state.blockConcurrencyWhile(() => this.restoreConnections())
+
     // Durable NIP-29 groups, signed by the relay's own key
     const nip29 = createDoNip29Host(this.sql, makeDoSqliteStore(this.sql), env.RELAY_PRIVATE_KEY)
+    this.nip29 = nip29
 
     // Create custom NIP-11 module with environment config
-    const nip11Config: { name: string; description: string; pubkey?: string; contact?: string } = {
+    const nip11Config: {
+      name: string
+      description: string
+      version: string
+      pubkey?: string
+      contact?: string
+    } = {
       name: env.RELAY_NAME ?? "nostr-effect relay (Cloudflare)",
       description: env.RELAY_DESCRIPTION ?? "A Nostr relay running on Cloudflare Durable Objects",
+      version: env.RELAY_VERSION ?? "0.1.0",
     }
     nip11Config.pubkey = env.RELAY_PUBKEY ?? nip29.relayPubkey
     if (env.RELAY_CONTACT) nip11Config.contact = env.RELAY_CONTACT
     const customNip11 = createNip11Module(nip11Config)
 
     // Build modules list - replace default Nip11 with custom one
-    const modules = DefaultModules.filter((m) => m.id !== "nip-11" && m.id !== "nip-29").concat([
-      customNip11,
-      nip29.module,
-    ])
+    const modules = DefaultModules.filter(
+      (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
+    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
@@ -149,6 +181,84 @@ export class NostrRelayDO implements DurableObject {
     )
   }
 
+  /** Rebuild auth and subscriptions for the WebSockets that outlived hibernation. */
+  private async restoreConnections(): Promise<void> {
+    const live = new Set<string>()
+    for (const ws of this.state.getWebSockets()) {
+      const id = this.state.getTags(ws)[0]
+      if (id !== undefined) live.add(id)
+    }
+    const authRows = this.sql
+      .exec<{ conn_id: string; pubkey: string }>("SELECT conn_id, pubkey FROM ws_auth")
+      .toArray()
+    const subRows = this.sql
+      .exec<{ conn_id: string; sub_id: string; filters: string }>(
+        "SELECT conn_id, sub_id, filters FROM ws_subs"
+      )
+      .toArray()
+    for (const row of [...authRows, ...subRows]) {
+      if (!live.has(row.conn_id)) this.forgetConnection(row.conn_id)
+    }
+    if (live.size === 0) return
+    await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const subscriptions = yield* SubscriptionManager
+        for (const id of live) {
+          yield* connections.connect({ id })
+          const auth = authRows.find((r) => r.conn_id === id)
+          if (auth) yield* connections.setAuthPubkey(id, auth.pubkey as never)
+          for (const sub of subRows.filter((r) => r.conn_id === id)) {
+            yield* subscriptions.subscribe(id, sub.sub_id as never, JSON.parse(sub.filters))
+          }
+        }
+      })
+    )
+  }
+
+  private forgetConnection(connectionId: string): void {
+    this.sql.exec("DELETE FROM ws_auth WHERE conn_id = ?", connectionId)
+    this.sql.exec("DELETE FROM ws_subs WHERE conn_id = ?", connectionId)
+  }
+
+  /** Mirror a handled AUTH, REQ or CLOSE into SQLite so a wake can restore it. */
+  private async persistConnectionState(
+    connectionId: string,
+    raw: string,
+    responses: readonly RelayMessage[]
+  ): Promise<void> {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return
+    }
+    if (!Array.isArray(parsed)) return
+    if (parsed[0] === "CLOSE" && typeof parsed[1] === "string") {
+      this.sql.exec("DELETE FROM ws_subs WHERE conn_id = ? AND sub_id = ?", connectionId, parsed[1])
+    } else if (parsed[0] === "REQ" && typeof parsed[1] === "string") {
+      const refused = responses.some((r) => r[0] === "CLOSED" && r[1] === parsed[1])
+      if (!refused) {
+        this.sql.exec(
+          "INSERT OR REPLACE INTO ws_subs (conn_id, sub_id, filters) VALUES (?, ?, ?)",
+          connectionId,
+          parsed[1],
+          JSON.stringify(parsed.slice(2))
+        )
+      }
+    } else if (parsed[0] === "AUTH") {
+      const pubkey = await this.getRuntime().runPromise(
+        Effect.gen(function* () {
+          const connections = yield* ConnectionManager
+          return (yield* connections.get(connectionId))?.authPubkey as string | undefined
+        })
+      )
+      if (pubkey !== undefined) {
+        this.sql.exec("INSERT OR REPLACE INTO ws_auth (conn_id, pubkey) VALUES (?, ?)", connectionId, pubkey)
+      }
+    }
+  }
+
   /**
    * Get or create the Effect runtime
    */
@@ -172,7 +282,19 @@ export class NostrRelayDO implements DurableObject {
         }).pipe(Effect.provide(this.nipRegistryLayer))
       )
       const nips = new Set<number>([...(info.supported_nips ?? []), 42])
-      this.relayInfo = { ...info, supported_nips: [...nips].sort((a, b) => a - b) }
+      this.relayInfo = {
+        ...info,
+        supported_nips: [...nips].sort((a, b) => a - b),
+        // Every REQ, EVENT and COUNT needs an authenticated connection, and
+        // writes to groups need membership.
+        limitation: {
+          ...info.limitation,
+          auth_required: true,
+          restricted_writes: true,
+          max_message_length: MAX_MESSAGE_BYTES,
+          max_subscriptions: MAX_SUBSCRIPTIONS_PER_CONNECTION,
+        },
+      }
     }
     return this.relayInfo
   }
@@ -263,6 +385,16 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
+    // NIP-05: resolve `?name=` from the newest stored kind:0 of each author
+    if (request.method === "GET" && url.pathname === "/.well-known/nostr.json") {
+      return this.handleNip05(url)
+    }
+
+    // Buzz invite claim: the DO mints no invites, so every code is invalid
+    if (request.method === "POST" && url.pathname === "/api/invites/claim") {
+      return this.handleInviteClaim(request, url)
+    }
+
     // HTTP bridge
     if (
       request.method === "POST" &&
@@ -340,6 +472,49 @@ export class NostrRelayDO implements DurableObject {
     throw new HttpError(401, "missing Nostr auth")
   }
 
+  /**
+   * GET /.well-known/nostr.json?name=: names resolve from each author's newest
+   * kind:0 `nip05` handle, and only when the handle's domain is this host. A
+   * newer kind:0 with another (or no) handle therefore clears the mapping.
+   */
+  private handleNip05(url: URL): Response {
+    const name = (url.searchParams.get("name") ?? "").toLowerCase()
+    const names: Record<string, string> = {}
+    if (isValidNip05Name(name)) {
+      const host = url.hostname.toLowerCase()
+      // Prefilter on the full handle so profiles claiming the same name on
+      // other domains cannot crowd the real one out of the LIMIT.
+      const rows = this.sql
+        .exec(
+          `SELECT pubkey, content FROM events e
+           WHERE kind = 0 AND content LIKE ? ESCAPE '\\'
+             AND created_at = (SELECT MAX(created_at) FROM events WHERE kind = 0 AND pubkey = e.pubkey)
+           ORDER BY created_at ASC, pubkey ASC
+           LIMIT 50`,
+          `%${escapeLike(`${name}@${host}`)}%`
+        )
+        .toArray() as Array<{ pubkey: string; content: string }>
+      const claimant = rows.find((row) => claimsNip05(row.content, name, host))
+      if (claimant !== undefined) names[name] = claimant.pubkey
+    }
+    return this.jsonResponse({ names })
+  }
+
+  /** POST /api/invites/claim: authenticated, but no code can verify yet. */
+  private async handleInviteClaim(request: Request, url: URL): Promise<Response> {
+    try {
+      const bodyText = await request.text()
+      if (bodyText.length > MAX_HTTP_BODY_BYTES) throw new HttpError(413, "body too large")
+      await this.authenticateHttp(request, url, bodyText)
+      return this.jsonResponse({ error: "invite_invalid" }, 403)
+    } catch (error) {
+      if (error instanceof HttpError) {
+        return this.jsonResponse({ error: error.message }, error.status)
+      }
+      return this.jsonResponse({ error: `internal error: ${(error as Error).message}` }, 500)
+    }
+  }
+
   private async handleBridge(request: Request, url: URL): Promise<Response> {
     try {
       const bodyText = await request.text()
@@ -399,15 +574,24 @@ export class NostrRelayDO implements DurableObject {
       throw new HttpError(400, "body must be a signed event object")
     }
     const raw = JSON.stringify(["EVENT", body])
+    const touched = this.threadsTouchedBy(body)
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
     const ok = result.responses.find((r) => r[0] === "OK") as
       | readonly ["OK", string, boolean, string]
       | undefined
     if (!ok) throw new HttpError(400, "event was not processed")
+    if (ok[2] && !ok[3].startsWith("duplicate:")) {
+      this.nip29.emitThreadSummaries(touched)
+      this.nip29.runWorkflows(body as NostrEvent)
+    }
     this.broadcastEvents(result.broadcasts)
+    await this.deliverNotifications()
     // Rejections are still a 200 with accepted=false, as Buzz's relay does;
     // malformed events are a 400.
-    const malformed = !ok[2] && /^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")
+    const malformed =
+      !ok[2] &&
+      ((/^(invalid|error)/.test(ok[3]) && !ok[3].includes("signature")) ||
+        ok[3] === "restricted: relay-only kind")
     return this.jsonResponse(
       { event_id: ok[1], accepted: ok[2], message: ok[3] },
       malformed ? 400 : 200
@@ -425,6 +609,8 @@ export class NostrRelayDO implements DurableObject {
   /** POST /query: one filter or an array of filters. Responds with an event array. */
   private async bridgeQuery(pubkey: string, body: unknown): Promise<Response> {
     const filters = this.parseFilters(body)
+    const denied = pGatedFilterDenied(filters, pubkey)
+    if (denied !== undefined) throw new HttpError(403, denied)
     const subId = `http-query-${crypto.randomUUID()}`
     const raw = JSON.stringify(["REQ", subId, ...filters])
     const result = await this.withHttpConnection(pubkey, (id, handler) =>
@@ -438,7 +624,7 @@ export class NostrRelayDO implements DurableObject {
     if (notice && !result.responses.some((r) => r[0] === "EOSE")) {
       throw new HttpError(403, String(notice[notice.length - 1]))
     }
-    const events = result.responses
+    const events = this.withSummaryOverlay(raw, result.responses)
       .filter((r) => r[0] === "EVENT")
       .slice(0, MAX_QUERY_EVENTS)
       .map((r) => r[2])
@@ -448,6 +634,8 @@ export class NostrRelayDO implements DurableObject {
   /** POST /count: one filter or an array of filters. Responds `{count}`. */
   private async bridgeCount(pubkey: string, body: unknown): Promise<Response> {
     const filters = this.parseFilters(body)
+    const denied = pGatedFilterDenied(filters, pubkey)
+    if (denied !== undefined) throw new HttpError(403, denied)
     const subId = `http-count-${crypto.randomUUID()}`
     const raw = JSON.stringify(["COUNT", subId, ...filters])
     const result = await this.withHttpConnection(pubkey, (id, handler) => handler.handleRaw(id, raw))
@@ -473,6 +661,10 @@ export class NostrRelayDO implements DurableObject {
     }
 
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message)
+    if (raw.length > MAX_MESSAGE_BYTES) {
+      ws.send(JSON.stringify(["NOTICE", `invalid: message exceeds ${MAX_MESSAGE_BYTES} bytes`]))
+      return
+    }
 
     try {
       const runtime = this.getRuntime()
@@ -487,6 +679,19 @@ export class NostrRelayDO implements DurableObject {
       )
       if (!known) await this.openConnection(connectionId, ws)
 
+      const denied = await this.rejectUnauthenticated(connectionId, raw)
+      if (denied) {
+        ws.send(JSON.stringify(denied))
+        return
+      }
+
+      const refusal = await this.preflightReq(connectionId, raw)
+      if (refusal !== undefined) {
+        ws.send(JSON.stringify(refusal))
+        return
+      }
+
+      const touched = this.threadsTouchedByFrame(raw)
       const result = await runtime.runPromise(
         Effect.gen(function* () {
           const handler = yield* MessageHandler
@@ -501,16 +706,61 @@ export class NostrRelayDO implements DurableObject {
         )
       )
 
+      await this.persistConnectionState(connectionId, raw, result.responses)
+
       // Send responses to this connection
-      for (const response of result.responses) {
+      for (const response of this.withSummaryOverlay(raw, result.responses)) {
         ws.send(JSON.stringify(response))
       }
 
       // Broadcast to matching subscriptions
       this.broadcastEvents(result.broadcasts)
+      // A duplicate is OK=true too; re-running side effects on it would let a
+      // replayed event make the relay post again.
+      if (result.responses.some((r) => r[0] === "OK" && r[2] === true && !String(r[3]).startsWith("duplicate:"))) {
+        this.nip29.emitThreadSummaries(touched)
+        const event = this.acceptedEvent(raw)
+        if (event !== undefined) this.nip29.runWorkflows(event)
+      }
+      await this.deliverNotifications()
     } catch (error) {
       ws.send(JSON.stringify(["NOTICE", `internal error: ${(error as Error).message}`]))
     }
+  }
+
+  /**
+   * NIP-42: REQ, EVENT and COUNT need an authenticated connection. Returns the
+   * rejection frame to send, or undefined when the message may proceed.
+   * Malformed frames fall through so the handler reports the parse error.
+   */
+  private async rejectUnauthenticated(
+    connectionId: string,
+    raw: string
+  ): Promise<RelayMessage | undefined> {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(frame) || typeof frame[0] !== "string" || !AUTH_GATED_MESSAGES.has(frame[0])) {
+      return undefined
+    }
+    const authenticated = await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const auth = yield* AuthService
+        return yield* auth.isAuthenticated(connectionId)
+      })
+    )
+    if (authenticated) return undefined
+
+    const reason = "auth-required: authenticate with NIP-42 before sending REQ, EVENT or COUNT"
+    if (frame[0] === "EVENT") {
+      const id = (frame[1] as { id?: unknown } | undefined)?.id
+      return ["OK", typeof id === "string" ? id : "", false, reason] as unknown as RelayMessage
+    }
+    const subscriptionId = typeof frame[1] === "string" ? frame[1] : ""
+    return ["CLOSED", subscriptionId, reason] as unknown as RelayMessage
   }
 
   /**
@@ -526,6 +776,7 @@ export class NostrRelayDO implements DurableObject {
     if (!connectionId) return
 
     // Clean up subscriptions and connection state
+    this.forgetConnection(connectionId)
     try {
       const runtime = this.getRuntime()
       await runtime.runPromise(
@@ -546,6 +797,136 @@ export class NostrRelayDO implements DurableObject {
    */
   async webSocketError(_ws: WebSocket, error: unknown): Promise<void> {
     console.error("WebSocket error:", error)
+  }
+
+  /**
+   * Refuse a REQ before it reaches the handler: p-gated kinds need `#p` equal
+   * to the authenticated pubkey, and a connection holds a bounded number of
+   * subscriptions. Returns the CLOSED message to send, or undefined to proceed.
+   */
+  private async preflightReq(connectionId: string, raw: string): Promise<RelayMessage | undefined> {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return undefined
+    }
+    if (!Array.isArray(parsed) || parsed[0] !== "REQ" || typeof parsed[1] !== "string") return undefined
+    const subId = parsed[1]
+    const filters = parsed.slice(2)
+    const { authPubkey, existing } = await this.getRuntime().runPromise(
+      Effect.gen(function* () {
+        const connections = yield* ConnectionManager
+        const subscriptions = yield* SubscriptionManager
+        const ctx = yield* connections.get(connectionId)
+        const subs = yield* subscriptions.getSubscriptions(connectionId)
+        return {
+          authPubkey: ctx?.authPubkey as string | undefined,
+          existing: subs.filter((s) => s.subscriptionId !== subId).length,
+        }
+      })
+    )
+    const denied = pGatedFilterDenied(filters, authPubkey)
+    if (denied !== undefined) return ["CLOSED", subId, denied] as unknown as RelayMessage
+    if (existing >= MAX_SUBSCRIPTIONS_PER_CONNECTION) {
+      return [
+        "CLOSED",
+        subId,
+        `error: too many subscriptions (max ${MAX_SUBSCRIPTIONS_PER_CONNECTION})`,
+      ] as unknown as RelayMessage
+    }
+    return undefined
+  }
+
+  /**
+   * Add computed kind:39005 summaries to a REQ's responses, ahead of EOSE.
+   * Other frames and filters that cannot match 39005 pass through unchanged.
+   */
+  private withSummaryOverlay(raw: string, responses: readonly RelayMessage[]): readonly RelayMessage[] {
+    let frame: unknown
+    try {
+      frame = JSON.parse(raw)
+    } catch {
+      return responses
+    }
+    if (!Array.isArray(frame) || frame[0] !== "REQ" || typeof frame[1] !== "string") return responses
+    const subId = frame[1]
+    const eose = responses.findIndex((r) => r[0] === "EOSE" && r[1] === subId)
+    if (eose < 0) return responses
+    const seen = new Set<string>()
+    const overlay: RelayMessage[] = []
+    try {
+      for (const filter of frame.slice(2)) {
+        for (const event of this.nip29.threadSummariesForFilter(filter)) {
+          if (seen.has(event.id)) continue
+          seen.add(event.id)
+          overlay.push(["EVENT", subId, event] as unknown as RelayMessage)
+        }
+      }
+    } catch {
+      return responses
+    }
+    return overlay.length === 0
+      ? responses
+      : [...responses.slice(0, eose), ...overlay, ...responses.slice(eose)]
+  }
+
+  /** Threads whose summary a raw `["EVENT", ...]` frame may change; read before it is handled. */
+  private threadsTouchedByFrame(raw: string): readonly ThreadRef[] {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      return Array.isArray(frame) && frame[0] === "EVENT" ? this.threadsTouchedBy(frame[1]) : []
+    } catch {
+      return []
+    }
+  }
+
+  private acceptedEvent(raw: string): NostrEvent | undefined {
+    try {
+      const frame: unknown = JSON.parse(raw)
+      if (!Array.isArray(frame) || frame[0] !== "EVENT") return undefined
+      const e = frame[1] as { kind?: unknown; pubkey?: unknown; tags?: unknown } | null
+      return typeof e === "object" && e !== null && typeof e.kind === "number" &&
+        typeof e.pubkey === "string" && Array.isArray(e.tags)
+        ? (e as unknown as NostrEvent)
+        : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private threadsTouchedBy(event: unknown): readonly ThreadRef[] {
+    if (typeof event !== "object" || event === null) return []
+    const e = event as { kind?: unknown; pubkey?: unknown; tags?: unknown }
+    if (typeof e.kind !== "number" || typeof e.pubkey !== "string" || !Array.isArray(e.tags)) return []
+    if (!e.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return []
+    try {
+      return this.nip29.threadRootsTouched(event as NostrEvent)
+    } catch {
+      return []
+    }
+  }
+
+  /** Push relay-signed membership notifications to matching live subscriptions. */
+  private async deliverNotifications(): Promise<void> {
+    const events = this.nip29.drainNotifications()
+    if (events.length === 0) return
+    const runtime = this.getRuntime()
+    for (const event of events) {
+      const subs = await runtime.runPromise(
+        Effect.gen(function* () {
+          const manager = yield* SubscriptionManager
+          return yield* manager.getMatchingSubscriptions(event)
+        })
+      )
+      this.broadcastEvents(
+        subs.map((sub) => ({
+          connectionId: sub.connectionId,
+          subscriptionId: sub.subscriptionId,
+          event,
+        }))
+      )
+    }
   }
 
   /**
