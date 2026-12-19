@@ -145,6 +145,7 @@ describe("status", () => {
       bans: 0,
       gitBindings: 0,
       gitRepos: 0,
+      replaySkipped: 0,
       channels: 0,
       channelMembers: 0,
     })
@@ -626,5 +627,51 @@ describe("status counts", () => {
     made.sql.exec("INSERT INTO git_repo_names (d, owner, created) VALUES (?, ?, ?)", "beta", pk(author), 2)
     made.sql.exec("INSERT INTO git_repos (owner, d, channel, created) VALUES (?, ?, ?, ?)", pk(author), "alpha", "c1", 1)
     expect(await status(w)).toMatchObject({ gitBindings: 2, gitRepos: 1 })
+  })
+})
+
+describe("close and events the group replay could not apply", () => {
+  /** A group created twice: the engine refuses the second creation when it replays. */
+  const duplicateCreate = () => {
+    const channel = crypto.randomUUID()
+    const at = Math.floor(Date.now() / 1000) - 100
+    const tags = [["h", channel], ["name", "twice"], ["visibility", "private"]]
+    return [
+      finalizeEvent({ kind: 9007, created_at: at, tags, content: "" }, relayOwner),
+      finalizeEvent({ kind: 9007, created_at: at + 1, tags, content: "again" }, relayOwner),
+    ]
+  }
+
+  test("status reports the skip; close refuses until it is accepted", async () => {
+    const events = duplicateCreate()
+    const w = world()
+    await ok(await post(w, "events", ndjson(events)))
+    // the replay signs the projections of the group these rows lack: take the numbers after it
+    await ok(await post(w, "backfill-git", {}))
+    const settled = await status(w)
+    const want = { events: settled["events"], digest: settled["digest"], members: 0, bans: 0 }
+    // close replays group state before it compares; the refusal names the count
+    const refused = await post(w, "close", want)
+    expect(refused.status).toBe(409)
+    expect(await refused.json()).toMatchObject({ error: "replay skipped", replaySkipped: 1 })
+    expect(await status(w)).toMatchObject({ phase: "open", replaySkipped: 1 })
+
+    expect((await post(w, "close", { ...want, acceptReplaySkips: "yes" })).status).toBe(400)
+    const accepted = await post(w, "close", { ...want, acceptReplaySkips: true })
+    expect(accepted.status).toBe(200)
+    expect(await accepted.json()).toMatchObject({ phase: "closed", replaySkipped: 1 })
+  })
+
+  test("a mismatch is still the first refusal, and a clean replay needs no flag", async () => {
+    const events = duplicateCreate()
+    const w = world()
+    await ok(await post(w, "events", ndjson(events)))
+    const res = await post(w, "close", { events: 99, digest: "0".repeat(64), members: 0, bans: 0, acceptReplaySkips: true })
+    expect(res.status).toBe(409)
+    expect(await res.json()).toMatchObject({ error: "mismatch" })
+
+    const clean = world()
+    await ok(await post(clean, "events", ndjson(fixtureEvents())))
+    await ok(await post(clean, "close", { events: 3, digest: FIXTURE_DIGEST, members: 0, bans: 0 }))
   })
 })

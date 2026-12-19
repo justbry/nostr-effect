@@ -340,6 +340,7 @@ export class NostrRelayDO implements DurableObject {
       tenant: () => this.tenant as string,
       relayPubkey: () => this.nip29.relayPubkey,
       rebuild: () => this.rebuildGroupState(),
+      replaySkipped: () => this.nip29.replaySkipped,
       ownerPubkey: this.membership.ownerPubkey,
       reopenTenant: env.RELAY_IMPORT_REOPEN === undefined ? undefined : tenantKey(env.RELAY_IMPORT_REOPEN),
       backfillGit: () => this.importBackfill(),

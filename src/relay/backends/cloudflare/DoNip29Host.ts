@@ -43,7 +43,7 @@ import {
   getPTags,
   type EventTemplate,
 } from "../../../core/Nip29GroupPolicy.js"
-import { eventsInReplayOrder, type ReplayCursor, type SqlStorage } from "./DoSqliteStore.js"
+import { replayBatches, type SqlStorage } from "./DoSqliteStore.js"
 import { matchesFilter } from "../../core/FilterMatcher.js"
 import { isUnsharedForeign, validateSharedGatedEnvelope } from "./DoSharedProjections.js"
 import { WORKFLOW_DEFINITION_KIND, parseWorkflow } from "./DoWorkflow.js"
@@ -109,8 +109,11 @@ const PROJECTION_KINDS = [
   GROUP_ROLES_KIND,
 ] as const
 
-/** Events read per page when group state is replayed on startup. */
+/** Events read per batch when group state is replayed on startup. */
 const REPLAY_PAGE_SIZE = 500
+
+/** At most this many skipped replay events are logged one by one; the count is always exact. */
+const MAX_REPLAY_SKIP_LOGS = 1000
 
 /** Moderation kinds that change group state and are replayed on startup. */
 const REPLAY_KINDS = [
@@ -124,6 +127,9 @@ const REPLAY_KINDS = [
   DM_OPEN_KIND,
 ] as const
 const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
+
+/** Within one second a group's creation replays before anything that names the group. */
+const REPLAY_CREATE_FIRST = [GROUP_CREATE_GROUP_KIND, DM_OPEN_KIND] as const
 
 /** Relay-signed membership notifications (Buzz): member added / removed. */
 export const MEMBER_ADDED_KIND = 44100
@@ -245,6 +251,11 @@ export const summarizeThread = (
 
 export interface DoNip29Host {
   readonly relayPubkey: string
+  /**
+   * What the rebuild from stored events could not apply: events the engine refused and
+   * groups named by an event but never created. Zero for a relay whose history replays whole.
+   */
+  readonly replaySkipped: number
   /** Take the notifications stored since the last call, for live delivery. */
   readonly drainNotifications: () => readonly NostrEvent[]
   /**
@@ -973,11 +984,19 @@ export const createDoNip29Host = (
   // engine no longer accepts is skipped; it cannot be un-stored, and failing
   // here would leave the whole relay down.
   const replayed = new Set<string>()
-  let cursor: ReplayCursor | undefined
-  for (;;) {
-    const page = eventsInReplayOrder(sql, REPLAY_KINDS, cursor, REPLAY_PAGE_SIZE)
-    for (const event of page) {
-      if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
+  let replaySkipped = 0
+  const skipped = (message: string): void => {
+    replaySkipped += 1
+    if (replaySkipped <= MAX_REPLAY_SKIP_LOGS) console.warn(message)
+    else if (replaySkipped === MAX_REPLAY_SKIP_LOGS + 1) console.warn("relay: further replay skips are counted, not logged")
+  }
+  for (const batch of replayBatches(sql, REPLAY_KINDS, REPLAY_CREATE_FIRST, REPLAY_PAGE_SIZE)) {
+    for (const event of batch) {
+      const failure = applyBuzzEvent(bundle.engine, event)
+      if (failure !== undefined) {
+        skipped(`relay: replay skipped event ${event.id} (kind ${event.kind}): ${failure}`)
+        continue
+      }
       trackArchive(event)
       const groupId = groupIdOf(event)
       if (groupId !== undefined) {
@@ -985,16 +1004,13 @@ export const createDoNip29Host = (
         replayed.add(groupId)
       }
     }
-    const last = page[page.length - 1]
-    if (last === undefined || page.length < REPLAY_PAGE_SIZE) break
-    cursor = { created_at: last.created_at, id: last.id }
   }
   // A group a replayed event names but the engine does not hold (its creation is not
   // stored, as after a partial import) has no state to project: it is skipped with a
   // warning, and `canRead` keeps its messages from everyone but the relay itself.
   for (const groupId of replayed) {
     if (bundle.engine.getGroup(groupId) === undefined) {
-      console.warn(`relay: skipping NIP-29 projections for group ${groupId}: no stored group creation`)
+      skipped(`relay: replay skipped group ${groupId}: no stored group creation, so no projections`)
       continue
     }
     persistGroupProjections(groupId)
@@ -1338,6 +1354,7 @@ export const createDoNip29Host = (
 
   return {
     relayPubkey,
+    replaySkipped,
     module,
     hasGroup: (groupId) => {
       const group = bundle.engine.getGroup(groupId)
