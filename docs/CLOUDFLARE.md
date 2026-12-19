@@ -227,10 +227,12 @@ is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
 RELAY_PRIVATE_KEY=<64 hex> RELAY_URLS=wss://your.relay alchemy deploy   # needs Cloudflare credentials
 ```
 
-- The Worker keeps the script name `nostr-relay` from the old `wrangler.toml`, so
-  a deploy targets the existing Worker rather than a new one. This has not been
-  tested against a live account: run the first deploy on a throwaway stage and
-  confirm the Durable Object storage carries over before pointing production at it.
+- Only the `prod` stage uses the script name `nostr-relay` (the name `wrangler.toml`
+  deployed), so a prod deploy targets that Worker. Every other stage gets a name
+  Alchemy derives from the stack and stage, so a test stage (`--stage test_$USER`)
+  cannot touch the production Worker or its Durable Object storage. Neither path
+  has been tested against a live account; before the first prod deploy, confirm
+  whether a `nostr-relay` Worker exists and that its storage carries over.
 - Set `RELAY_PRIVATE_KEY` to the existing key. Left unset, the Durable Object keeps
   its own generated key; a fresh one changes the relay identity.
 - `alchemy deploy` refuses to run with `DEV_PUBKEY_HEADER` set.
