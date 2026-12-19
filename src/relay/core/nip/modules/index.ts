@@ -7,7 +7,14 @@
 // Module exports
 export { Nip01Module, createNip01Module, type Nip01Config } from "./Nip01Module.js"
 export { Nip11Module, createNip11Module, type Nip11Config } from "./Nip11Module.js"
+export { Nip02Module } from "./Nip02Module.js"
+export { Nip10Module } from "./Nip10Module.js"
 export { Nip16Module } from "./Nip16Module.js"
+export { Nip17Module } from "./Nip17Module.js"
+export { Nip23Module } from "./Nip23Module.js"
+export { Nip25Module } from "./Nip25Module.js"
+export { Nip38Module } from "./Nip38Module.js"
+export { Nip56Module } from "./Nip56Module.js"
 export { Nip28Module } from "./Nip28Module.js"
 export { Nip57Module } from "./Nip57Module.js"
 export { Nip09Module } from "./Nip09Module.js"
@@ -59,7 +66,13 @@ export {
 
 import { Nip01Module } from "./Nip01Module.js"
 import { Nip11Module } from "./Nip11Module.js"
+import { Nip02Module } from "./Nip02Module.js"
+import { Nip10Module } from "./Nip10Module.js"
 import { Nip16Module } from "./Nip16Module.js"
+import { Nip23Module } from "./Nip23Module.js"
+import { Nip25Module } from "./Nip25Module.js"
+import { Nip38Module } from "./Nip38Module.js"
+import { Nip56Module } from "./Nip56Module.js"
 import { Nip28Module } from "./Nip28Module.js"
 import { Nip57Module } from "./Nip57Module.js"
 import { Nip09Module } from "./Nip09Module.js"
@@ -106,4 +119,10 @@ export const DefaultModules: readonly NipModule[] = [
   Nip67Module,
   Nip29Module,
   Nip34Module,
+  Nip02Module,
+  Nip10Module,
+  Nip23Module,
+  Nip25Module,
+  Nip38Module,
+  Nip56Module,
 ]

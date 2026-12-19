@@ -20,7 +20,7 @@ import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandle
 import { SubscriptionManager, SubscriptionManagerLive } from "../../core/SubscriptionManager.js"
 import { PolicyPipelineFromRegistry } from "../../core/policy/PolicyPipeline.js"
 import { NipRegistryLive, NipRegistry } from "../../core/nip/NipRegistry.js"
-import { DefaultModules, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
+import { DefaultModules, Nip17Module, createNip01Module, createNip11Module } from "../../core/nip/modules/index.js"
 import { ConnectionManager, ConnectionManagerLive } from "../../core/ConnectionManager.js"
 import { AuthService, makeAuthServiceLayer } from "../../core/AuthService.js"
 import { EventServiceLive } from "../../../services/EventService.js"
@@ -153,7 +153,7 @@ export class NostrRelayDO implements DurableObject {
     // Build modules list - replace default Nip11 with custom one
     const modules = DefaultModules.filter(
       (m) => m.id !== "nip-01" && m.id !== "nip-11" && m.id !== "nip-29"
-    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module, BuzzTimestampModule])
+    ).concat([createNip01Module({ maxContentLength: MAX_CONTENT_BYTES }), customNip11, nip29.module, BuzzTimestampModule, Nip17Module])
 
     // Keep NipRegistry layer reference for relay info lookup
     this.nipRegistryLayer = NipRegistryLive(modules)
