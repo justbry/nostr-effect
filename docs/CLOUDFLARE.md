@@ -242,6 +242,33 @@ Both need Cloudflare credentials. Outside `alchemy dev` the stack requires:
 derives one from the stack and stage. No Worker named `nostr-relay` existed in
 the account when this was written, so there is nothing to adopt.
 
+### Testing a deploy
+
+Use a throwaway stage so nothing prod-like is touched:
+
+```bash
+KEY=$(openssl rand -hex 32)   # keep it out of history and logs; or put it in .env
+RELAY_URLS=wss://placeholder.invalid RELAY_PRIVATE_KEY=$KEY just cf-plan test_$USER
+RELAY_URLS=wss://placeholder.invalid RELAY_PRIVATE_KEY=$KEY just cf-deploy test_$USER
+# the deploy prints `url`; the real host is unknown until the Worker exists,
+# so redeploy with it:
+RELAY_URLS=wss://<printed-host> RELAY_PRIVATE_KEY=$KEY just cf-deploy test_$USER
+```
+
+Smoke tests: `curl https://<host>/info` (the `pubkey` must be the one derived
+from `KEY`), `curl 'https://<host>/.well-known/nostr.json?name=nobody'` returns
+`{"names":{}}`, and a NIP-42 client can AUTH, publish, and read an event back
+after the Durable Object has idled. The Buzz e2e suite cannot run against a
+deployment: it sends unsigned `X-Pubkey` requests and `DEV_PUBKEY_HEADER` is
+never bound outside `alchemy dev`.
+
+Tear down from the same checkout, since the stack keeps its state under
+`.alchemy/` (`Alchemy.localState()`):
+
+```bash
+just cf-destroy test_$USER
+```
+
 ## WebSocket Hibernation
 
 For production with many idle connections, use WebSocket Hibernation:
