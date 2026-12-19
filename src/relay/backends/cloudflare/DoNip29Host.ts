@@ -78,8 +78,49 @@ const REPLAY_KINDS = [
 ] as const
 const REGENERATE_KINDS = new Set<number>(REPLAY_KINDS)
 
+/** Relay-signed membership notifications (Buzz): member added / removed. */
+export const MEMBER_ADDED_KIND = 44100
+export const MEMBER_REMOVED_KIND = 44101
+/** Kinds whose readers must name themselves in `#p` (Buzz P_GATED_KINDS subset served here). */
+const P_GATED_KINDS = new Set<number>([MEMBER_ADDED_KIND, MEMBER_REMOVED_KIND])
+
+interface ReqFilter {
+  readonly kinds?: readonly number[]
+  readonly ids?: readonly string[]
+  readonly [key: string]: unknown
+}
+
+/**
+ * Buzz rule: a filter that can match a p-gated kind (explicit kind, or no
+ * `kinds` at all) must carry a non-empty `#p` whose every value is the
+ * authenticated pubkey. A non-empty `ids` list exempts the filter. Returns a
+ * CLOSED reason, or undefined when allowed.
+ */
+export const pGatedFilterDenied = (
+  filters: readonly unknown[],
+  authedPubkey: string | undefined
+): string | undefined => {
+  for (const raw of filters) {
+    const filter = (typeof raw === "object" && raw !== null ? raw : {}) as ReqFilter
+    const canMatch =
+      !Array.isArray(filter.kinds) || filter.kinds.some((k) => P_GATED_KINDS.has(k))
+    if (!canMatch) continue
+    if (Array.isArray(filter.ids) && filter.ids.length > 0) continue
+    const p = filter["#p"]
+    const ok =
+      authedPubkey !== undefined &&
+      Array.isArray(p) &&
+      p.length > 0 &&
+      p.every((v) => v === authedPubkey)
+    if (!ok) return "restricted: p-gated kinds require #p tag matching your pubkey"
+  }
+  return undefined
+}
+
 export interface DoNip29Host {
   readonly relayPubkey: string
+  /** Take the notifications stored since the last call, for live delivery. */
+  readonly drainNotifications: () => readonly NostrEvent[]
   /** NIP-29 module that replaces the default advertisement-only module. */
   readonly module: NipModule
 }
@@ -406,6 +447,47 @@ export const createDoNip29Host = (
     }
   }
 
+  // Archived channels, so an unarchive can re-signal the members.
+  const archived = new Set<string>()
+  const trackArchive = (event: NostrEvent): boolean => {
+    if (event.kind !== GROUP_EDIT_METADATA_KIND) return false
+    const groupId = getHTag(event)
+    const flag = event.tags.find((t) => t[0] === "archived")?.[1]
+    if (groupId === undefined || (flag !== "true" && flag !== "false")) return false
+    if (flag === "true") {
+      archived.add(groupId)
+      return false
+    }
+    return archived.delete(groupId)
+  }
+
+  const pending: NostrEvent[] = []
+  const emitNotification = (
+    kind: number,
+    type: "member_added" | "member_removed",
+    groupId: string,
+    target: string,
+    actor: string
+  ): void => {
+    const event = finalizeEvent(
+      {
+        kind,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [
+          ["p", target],
+          ["h", groupId],
+        ],
+        content: JSON.stringify({ type, channel_id: groupId, actor }),
+      },
+      secretKey
+    ) as unknown as NostrEvent
+    const stored = run(
+      eventStore.storeEvent(event).pipe(Effect.catch(() => Effect.succeed(false)))
+    )
+    // A duplicate id (same second, same target) was already delivered.
+    if (stored) pending.push(event)
+  }
+
   // Rebuild group state from durable history, oldest first. A stored event the
   // engine no longer accepts is skipped; it cannot be un-stored, and failing
   // here would leave the whole relay down.
@@ -416,6 +498,7 @@ export const createDoNip29Host = (
   const replayed = new Set<string>()
   for (const event of ordered) {
     if (applyBuzzEvent(bundle.engine, event) !== undefined) continue
+    trackArchive(event)
     const groupId = getHTag(event)
     if (groupId !== undefined) replayed.add(groupId)
   }
@@ -444,7 +527,7 @@ export const createDoNip29Host = (
       return Effect.succeed(Reject("invalid: AUTH events must use the AUTH message, not EVENT"))
     }
     if (RELAY_SIGNED_ONLY_KINDS.has(ctx.event.kind) && ctx.event.pubkey !== relayPubkey) {
-      return Effect.succeed(Reject("restricted: relay-signed only; clients may not submit this kind"))
+      return Effect.succeed(Reject("restricted: relay-only kind"))
     }
     if (H_TAG_REQUIRED_KINDS.has(ctx.event.kind) && getHTag(ctx.event) === undefined) {
       return Effect.succeed(Reject("invalid: group messages require an h tag"))
@@ -462,7 +545,30 @@ export const createDoNip29Host = (
     postStoreHook: (event) => {
       const groupId = getHTag(event)
       if (groupId === undefined || !REGENERATE_KINDS.has(event.kind)) return Effect.void
+      const before = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
       const failure = applyBuzzEvent(bundle.engine, event)
+      if (failure === undefined) {
+        const after = new Set(bundle.engine.getGroup(groupId)?.members.keys() ?? [])
+        if (event.kind !== GROUP_CREATE_GROUP_KIND) {
+          for (const pubkey of after) {
+            if (!before.has(pubkey)) {
+              emitNotification(MEMBER_ADDED_KIND, "member_added", groupId, pubkey, event.pubkey)
+            }
+          }
+          for (const pubkey of before) {
+            if (!after.has(pubkey)) {
+              emitNotification(MEMBER_REMOVED_KIND, "member_removed", groupId, pubkey, event.pubkey)
+            }
+          }
+        }
+        if (trackArchive(event)) {
+          // Archiving evicts live channel subscriptions; unarchive re-signals
+          // every member on the global feed so agents resubscribe.
+          for (const pubkey of after) {
+            emitNotification(MEMBER_ADDED_KIND, "member_added", groupId, pubkey, event.pubkey)
+          }
+        }
+      }
       if (failure !== undefined) {
         return Effect.fail(
           new StorageError({
@@ -482,5 +588,9 @@ export const createDoNip29Host = (
     },
   }
 
-  return { relayPubkey, module }
+  return {
+    relayPubkey,
+    module,
+    drainNotifications: () => pending.splice(0, pending.length),
+  }
 }
