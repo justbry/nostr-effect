@@ -3,7 +3,7 @@ import { Effect } from "effect"
 import type { NostrEvent } from "../../../core/Schema.js"
 import { NipRegistry, NipRegistryLive } from "../../core/nip/NipRegistry.js"
 import { DefaultModules, Nip16Module, Nip17Module } from "../../core/nip/modules/index.js"
-import { GIFT_WRAP_KIND, pGatedFilterDenied } from "./DoNip29Host.js"
+import { GIFT_WRAP_KIND, partitionRestoredSubscriptions, pGatedFilterDenied } from "./DoNip29Host.js"
 
 const ME = "aa".repeat(32)
 const OTHER = "bb".repeat(32)
@@ -83,5 +83,37 @@ describe("NIP-17: gift wraps are readable only by the recipient", () => {
     expect(pGatedFilterDenied(wrapFilter({ "#p": [ME] }), ME)).toBeUndefined()
     expect(pGatedFilterDenied([{ kinds: [7] }], ME)).toBeUndefined()
     expect(pGatedFilterDenied(wrapFilter({ ids: ["11".repeat(32)] }), ME)).toBeUndefined()
+  })
+})
+
+describe("restored subscriptions are re-gated after a wake", () => {
+  const row = (conn: string, sub: string, filters: unknown) => ({
+    conn_id: conn,
+    sub_id: sub,
+    filters: typeof filters === "string" ? filters : JSON.stringify(filters),
+  })
+  const auth = new Map([["c1", ME]])
+
+  test("drops a saved gift-wrap subscription without #p and keeps a recipient one", () => {
+    const { keep, denied } = partitionRestoredSubscriptions(
+      [
+        row("c1", "old", [{ kinds: [GIFT_WRAP_KIND] }]),
+        row("c1", "mine", [{ kinds: [GIFT_WRAP_KIND], "#p": [ME] }]),
+        row("c1", "chat", [{ kinds: [9] }]),
+      ],
+      auth
+    )
+    expect(keep.map((r) => r.sub_id)).toEqual(["mine", "chat"])
+    expect(denied.map((r) => r.sub_id)).toEqual(["old"])
+    expect(denied[0]?.reason).toContain("p-gated")
+  })
+
+  test("drops a subscription whose connection has no stored auth, and unreadable filters", () => {
+    const { keep, denied } = partitionRestoredSubscriptions(
+      [row("c2", "x", [{ kinds: [GIFT_WRAP_KIND], "#p": [ME] }]), row("c1", "bad", "not json"), row("c1", "obj", {})],
+      auth
+    )
+    expect(keep).toEqual([])
+    expect(denied.map((r) => r.sub_id)).toEqual(["x", "bad", "obj"])
   })
 })
