@@ -41,8 +41,28 @@ import {
   KIND_UNBAN,
   type Bans,
 } from "./DoBans.js"
-import { ADMISSION_PATH, INTERNAL_HEADER, REPO_ACCESS_PATH } from "./RelayAuthority.js"
-import { authorizeGitRead, type RepoAccess } from "./DoGitAccess.js"
+import {
+  ADMISSION_PATH,
+  APPEND_REF_LOG_PATH,
+  GIT_CALL_PATHS,
+  INTERNAL_HEADER,
+  LIST_BOUND_REPOS_PATH,
+  PUBLISH_REF_STATE_PATH,
+  REPO_ACCESS_PATH,
+  REPO_CREATED_PATH,
+} from "./RelayAuthority.js"
+import { authorizeGitRead, KIND_REPO_STATE, resolveRepoBinding, type RepoAccess } from "./DoGitAccess.js"
+import {
+  createGitRepos,
+  GitArgError,
+  GitConflictError,
+  isActor,
+  parseHeadArg,
+  parseRefsArg,
+  parseUpdatesArg,
+  publishableRefs,
+  type GitRepos,
+} from "./DoGitRepos.js"
 import { attestedOwner, parseAuthTagJson, singleAuthTag } from "./DoOwnerAttestation.js"
 import { claimsNip05, isValidNip05Name } from "./DoNip05.js"
 import { MessageHandler, MessageHandlerWithAuth } from "../../core/MessageHandler.js"
@@ -195,6 +215,7 @@ export class NostrRelayDO implements DurableObject {
   private readonly store: EventStore
   private readonly membership: Membership
   private readonly bans: Bans
+  private readonly gitRepos: GitRepos
   private readonly allowNipOa: boolean
 
   // Connection counter for generating unique IDs
@@ -217,6 +238,7 @@ export class NostrRelayDO implements DurableObject {
     })
 
     this.bans = createBans(this.sql)
+    this.gitRepos = createGitRepos(this.sql)
     this.allowNipOa = env.ALLOW_NIP_OA_AUTH === "true"
 
     this.devPubkeyHeader = env.DEV_PUBKEY_HEADER === "true"
@@ -700,6 +722,9 @@ export class NostrRelayDO implements DurableObject {
     ) {
       return this.handleAdmissionCall(request, url.pathname === REPO_ACCESS_PATH)
     }
+    if (request.method === "POST" && GIT_CALL_PATHS.has(url.pathname) && request.headers.has(INTERNAL_HEADER)) {
+      return this.handleGitCall(request, url.pathname)
+    }
 
     // NIP-11 is host-agnostic static data: it never binds a tenant, so probing
     // an unmapped host cannot create or reveal one.
@@ -928,7 +953,85 @@ export class NostrRelayDO implements DurableObject {
    */
   repoAccess(owner: string, repo: string, pubkey: string, attestation?: AttestationInput): RepoAccess | null {
     if (!this.admission(pubkey, attestation).ok) return null
-    return authorizeGitRead(this.nip29.gitFacts, owner, repo, pubkey)
+    const access = authorizeGitRead(this.nip29.gitFacts, owner, repo, pubkey)
+    if (access === null) return null
+    const row = this.gitRepos.get(owner.toLowerCase(), repo)
+    return row !== undefined && row.channel === access.channelId ? access : null
+  }
+
+  /**
+   * The channel the live 30617 for `(owner, repo)` names, or undefined when it
+   * is missing, deleted, unbound or broken.
+   */
+  private liveChannel(owner: string, repo: string): string | undefined {
+    const tags = this.nip29.gitFacts.announcementTags(owner, repo)
+    if (tags === undefined) return undefined
+    const binding = resolveRepoBinding(tags)
+    return binding.type === "bound" ? binding.channelId : undefined
+  }
+
+  /** POST /__internal/git/*: the git gateway's calls other than the read gate. */
+  private async handleGitCall(request: Request, path: string): Promise<Response> {
+    let body: Record<string, unknown>
+    try {
+      body = (await request.json()) as Record<string, unknown>
+    } catch {
+      return this.jsonResponse({ error: "invalid JSON" }, 400)
+    }
+    if (typeof body !== "object" || body === null) return this.jsonResponse({ error: "invalid JSON" }, 400)
+    try {
+      if (path === LIST_BOUND_REPOS_PATH) {
+        const repos = this.gitRepos.list().map((row) => ({
+          owner: row.owner,
+          repo: row.repo,
+          live: this.liveChannel(row.owner, row.repo) === row.channel,
+          lastPublished: this.gitRepos.lastPublished(row.owner, row.repo),
+          lastLogged: this.gitRepos.lastLogged(row.owner, row.repo),
+        }))
+        return this.jsonResponse({ repos })
+      }
+      const owner = body["owner"]
+      const repo = body["repo"]
+      if (typeof owner !== "string" || !/^[0-9a-f]{64}$/.test(owner) || typeof repo !== "string" || repo === "") {
+        return this.jsonResponse({ error: "owner (lowercase hex) and repo are required" }, 400)
+      }
+      if (path === REPO_CREATED_PATH) {
+        const channel = this.liveChannel(owner, repo)
+        if (channel === undefined) return this.jsonResponse({ error: "no live bound announcement" }, 409)
+        return this.jsonResponse({ ok: true, result: this.gitRepos.create(owner, repo, channel) })
+      }
+      if (path === PUBLISH_REF_STATE_PATH) {
+        const refs = parseRefsArg(body["refs"])
+        const head = parseHeadArg(body["head"])
+        const actor = body["actor"]
+        if (actor !== undefined && !isActor(actor)) return this.jsonResponse({ error: "actor must be 64 lowercase hex" }, 400)
+        const row = this.gitRepos.get(owner, repo)
+        if (row === undefined || this.liveChannel(owner, repo) !== row.channel) return this.jsonResponse({ id: null })
+        const published = publishableRefs(refs)
+        const tags: string[][] = [["d", repo], ...Object.entries(published).map(([name, oid]) => [name, oid])]
+        if (head !== undefined) tags.push(["HEAD", `ref: ${head}`])
+        if (typeof actor === "string") tags.push(["p", actor])
+        const event = this.nip29.publishRelaySigned(KIND_REPO_STATE, repo, tags)
+        this.gitRepos.recordPublished(owner, repo, event.id, published)
+        await this.deliverNotifications()
+        return this.jsonResponse({ id: event.id })
+      }
+      if (path === APPEND_REF_LOG_PATH) {
+        const actor = body["actor"]
+        if (!isActor(actor)) return this.jsonResponse({ error: "actor must be 64 lowercase hex" }, 400)
+        const updates = parseUpdatesArg(body["updates"])
+        if (this.gitRepos.get(owner, repo) === undefined) return this.jsonResponse({ error: "repo is not bound" }, 409)
+        for (const alert of this.gitRepos.appendLog(owner, repo, actor, updates)) {
+          console.error(`git: ref log alert ${alert.kind} ${alert.owner}/${alert.repo} ${alert.ref}: ${alert.detail}`)
+        }
+        return this.jsonResponse({ ok: true })
+      }
+      return this.jsonResponse({ error: "not found" }, 404)
+    } catch (error) {
+      if (error instanceof GitConflictError) return this.jsonResponse({ error: error.code, message: error.message }, 409)
+      if (error instanceof GitArgError) return this.jsonResponse({ error: error.message }, 400)
+      throw error
+    }
   }
 
   private membershipRequired(): Response {

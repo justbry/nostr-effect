@@ -9,6 +9,7 @@
  */
 
 export const KIND_REPO_ANNOUNCEMENT = 30617
+export const KIND_REPO_STATE = 30618
 
 export const CHANNEL_ROLES = ["owner", "admin", "member", "guest", "bot"] as const
 export type ChannelRole = (typeof CHANNEL_ROLES)[number]

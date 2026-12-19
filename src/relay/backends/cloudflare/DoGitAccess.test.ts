@@ -7,7 +7,7 @@ import { finalizeEvent, getPublicKey } from "../../../wrappers/pure.js"
 import { NostrRelayDO } from "./NostrRelayDO.js"
 import type { SqlStorage } from "./DoSqliteStore.js"
 import { authorizeGitRead, parseProtectTags, resolveRepoBinding, type GitAccessFacts } from "./DoGitAccess.js"
-import { requestRepoAccess } from "./RelayAuthority.js"
+import { requestRepoAccess, requestRepoCreated } from "./RelayAuthority.js"
 
 const CH = "0b0a5b4e-6b7a-4f6c-9d38-1a2b3c4d5e6f"
 const OWNER = "aa".repeat(32)
@@ -144,7 +144,9 @@ const setup = (extra: Record<string, string> = {}) => {
   }
   const access = (who: Uint8Array, over: Partial<{ owner: string; repo: string; authTag: string[]; authCreatedAt: number }> = {}) =>
     requestRepoAccess(env, { tenant: HOST, owner: pk(author), repo: "course", pubkey: pk(who), ...over })
-  return { relay, send, access }
+  const created = (over: Partial<{ owner: string; repo: string }> = {}) =>
+    requestRepoCreated(env, { tenant: HOST, owner: pk(author), repo: "course", ...over })
+  return { relay, send, access, created }
 }
 
 const channelWithRepo = async (s: ReturnType<typeof setup>, announceTags: string[][] = [["buzz-protect", "refs/**", "push:admin"]]) => {
@@ -154,6 +156,7 @@ const channelWithRepo = async (s: ReturnType<typeof setup>, announceTags: string
   expect((await s.send(relayOwner, 9000, [["h", ch], ["p", pk(member)]])).accepted).toBe(true)
   const announce = await s.send(author, 30617, [["d", "course"], ["name", "course"], ["buzz-channel", ch], ...announceTags])
   expect(announce.accepted).toBe(true)
+  await s.created()
   return ch
 }
 
@@ -187,14 +190,14 @@ describe("repoAccess through the Durable Object", () => {
     expect(await s.access(admin, { repo: "bent" })).toBeNull()
   })
 
-  test("a re-announcement on another channel moves the ACL; a deleted announcement resolves to null", async () => {
+  test("a re-announcement on another channel is refused, not followed (the binding row keeps the first channel); a deleted announcement resolves to null", async () => {
     const s = setup()
     await channelWithRepo(s)
     const other = crypto.randomUUID()
     await s.send(relayOwner, 9007, [["h", other], ["name", "other"], ["visibility", "open"]])
     await s.send(author, 30617, [["d", "course"], ["buzz-channel", other]])
     expect(await s.access(admin)).toBeNull() // admin is in the first channel only
-    expect(await s.access(relayOwner)).toMatchObject({ channelId: other })
+    expect(await s.access(relayOwner)).toBeNull() // owner of the new channel: the row still says the first one
     const del = await s.send(author, 5, [["a", `30617:${pk(author)}:course`]])
     expect(del.accepted).toBe(true)
     expect(await s.access(relayOwner)).toBeNull()
