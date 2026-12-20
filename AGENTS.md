@@ -1,5 +1,5 @@
 ---
-description: Node 24 with pnpm and Vite Plus. Bun and Cloudflare are retired.
+description: Node 24 with pnpm and Vite Plus. Bun is retired. Cloudflare Durable Objects run only in the DO relay lane.
 globs: "*.ts, *.tsx, *.html, *.css, *.js, *.jsx, package.json"
 alwaysApply: false
 ---
@@ -9,9 +9,19 @@ Do not use beads/`bd` — that system is retired.
 
 ## Runtime: Node 24, pnpm, Vite Plus (owner direction, 2026-07-24)
 
-OpenAgents has removed all dependence on, and usage of, Cloudflare and Bun.
-This repository serves Node only, on the Node and Vite Plus stack the
+OpenAgents has removed all dependence on, and usage of, Bun. The Node host
+(`src/relay/backends/node`) runs on the Node and Vite Plus stack the
 `openagents` monorepo uses, deployed to Google Cloud.
+
+Cloudflare was removed from the Node line on 2026-07-24 and is back in one
+place only: the **Durable Object relay lane** (owner direction, 2026-12-19),
+which moves `relay.b4uni.com` off Fly onto one SQLite-backed Durable Object per
+tenant. It lives in `src/relay/backends/cloudflare/**` plus `alchemy.run.ts`,
+`justfile`, `scripts/verify-cf.sh` and `docs/CLOUDFLARE.md`, deploys with
+Alchemy from the `buzz-school` repository's `stacks/relay-do`, and `main` is
+its primary branch. Read [`docs/CLOUDFLARE.md`](docs/CLOUDFLARE.md) before
+touching it: it covers the jurisdiction (`DO_JURISDICTION`), the import door
+(`/__import/*`), the nightly R2 backup and git forwarding.
 
 Read
 [`docs/2026-07-24-node-google-cloud-migration.md`](docs/2026-07-24-node-google-cloud-migration.md)
@@ -23,8 +33,9 @@ Rules for all work:
 
 - Target Node 24. Do not add a `bun:` import, a `Bun.*` API call, or a Bun
   dependency (`@types/bun`, `bun.lock`, or a package script that invokes `bun`).
-- Do not add Cloudflare Workers, Durable Objects, D1, or R2 as a runtime, a
-  store, a fallback, or a compatibility lane. They are retired.
+- Do not add Cloudflare Workers, Durable Objects, D1, or R2 anywhere outside
+  the DO relay lane above, and never to the Node host as a store, a fallback,
+  or a compatibility lane.
 - Use pnpm for dependency work. **Always use exact versions**
   (`pnpm add package@1.2.3`, no `^` or `~` ranges).
 - Prefer the platform: `node:http` plus `ws` for the server, `node:sqlite` for
@@ -48,6 +59,13 @@ storage changes and for cutting a release — it is the only one of the two that
 actually covers the relay's production store. The pre-push hook runs
 `verify:postgres` when this machine can provide a Postgres 17 and falls back to
 `verify` with a warning when it cannot.
+
+For a change to the DO relay lane, `pnpm run verify` already runs its unit tests
+(`src/relay/backends/cloudflare/*.test.ts`). Also run
+`BUZZ_REPO=<path to the buzz checkout> scripts/verify-cf.sh` (or `just verify-cf`):
+frozen lockfile, typecheck, those tests, `alchemy dev`, then the Buzz relay e2e.
+It needs the `buzz` repository checked out; `pnpm run verify:postgres` does not
+cover the lane.
 
 ### No GitHub-hosted CI
 
