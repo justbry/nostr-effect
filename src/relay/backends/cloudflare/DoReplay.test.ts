@@ -334,5 +334,38 @@ describe("groups that exist only as relay-signed projections (Buzz channels with
     expect(host.canRead(createdNote, pkOf(outsider))).toBe(false)
     expect(host.canRead(createdNote, pkOf(creator))).toBe(true)
   })
+
+  test("a removal after the 39002 applies even when a newer 39001 exists", () => {
+    const w = world()
+    const g = crypto.randomUUID()
+    const t1 = BASE + 100
+    w.put(relaySk, 39000, t1, [["d", g], ["private"], ["closed"]])
+    w.put(relaySk, 39002, t1, [["d", g], ["p", pkOf(admin)], ["p", pkOf(member)]])
+    const removal = w.put(creator, 9001, t1 + 10, [["h", g], ["p", pkOf(member)]])
+    w.put(relaySk, 39001, t1 + 20, [["d", g], ["p", pkOf(admin), "", "admin"]])
+    const note = w.put(admin, 9, t1 + 30, [["h", g]], "after")
+    const host = w.host()
+    expect(removal.created_at).toBeLessThan(t1 + 20)
+    expect(host.replaySeeded).toBe(1)
+    expect(host.replaySkipped).toBe(0)
+    expect(host.canRead(note, pkOf(member))).toBe(false) // removed at t2, though the 39002 at t1 lists them
+    expect(host.canRead(note, pkOf(admin))).toBe(true)
+    expect(host.canRead(note, pkOf(outsider))).toBe(false)
+  })
+
+  test("the relay key is no member of a seeded group, even when its 39002 lists it", () => {
+    const w = world()
+    const g = crypto.randomUUID()
+    w.put(relaySk, 39000, BASE + 100, [["d", g], ["private"], ["closed"]])
+    w.put(relaySk, 39002, BASE + 100, [["d", g], ["p", relayPk], ["p", pkOf(member)]])
+    const note = w.put(member, 9, BASE + 110, [["h", g]], "x")
+    const host = w.host()
+    expect(host.replaySeeded).toBe(1)
+    const [members] = Effect.runSync(w.store.queryEvents([{ kinds: [39002], authors: [relayPk], "#d": [g], limit: 1 } as never]))
+    expect((members?.tags ?? []).filter((t) => t[0] === "p").map((t) => t[1])).toEqual([pkOf(member)])
+    expect(host.canRead(note, pkOf(member))).toBe(true)
+    expect(host.canRead(note, pkOf(outsider))).toBe(false)
+    expect(host.canRead(note, host.relayPubkey)).toBe(true) // the relay still reads everything
+  })
 })
 

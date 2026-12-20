@@ -890,14 +890,19 @@ const seedFromProjections = (
       fail(decision.reason)
       continue
     }
-    // The relay key made the group only to hold it; it is no member of it.
+    // The relay key made the group only to hold it; it is no member of it, even when a
+    // 39002 lists it (the relay reads every group already).
     engine.removeUser({ groupId, pubkey: relayPubkey })
     for (const pubkey of memberKeys) {
+      if (pubkey === relayPubkey) continue
       engine.putUser({ groupId, pubkey, roles: [...new Set(["member", ...(rolesOf.get(pubkey) ?? [])])] })
     }
     cutoffs.set(groupId, {
       metadata: metadata.created_at,
-      members: Math.max(members?.created_at ?? -1, admins?.created_at ?? -1),
+      // The 39002 is the member list: events after it replay on top, even ones the newer 39001
+      // already reflects (applying a member event twice changes nothing). Taking the later of the
+      // two would skip a removal between them while the older 39002 still lists the member.
+      members: members?.created_at ?? -1,
     })
   }
   return { cutoffs }
