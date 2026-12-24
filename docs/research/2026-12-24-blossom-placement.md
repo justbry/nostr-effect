@@ -286,6 +286,128 @@ Recommendation:
 | Both | about 3 days | both of the above |
 | Canvas re-encode helper for rotated photos (review, optional) | +0.5 day | none |
 
+## 6. Presigned and capability URLs (owner's follow-up from buzz-school)
+
+Context from buzz-school, verified there:
+
+- Lesson files and chat pictures no longer come from the relay. The family service keeps its own R2 buckets and hands out S3 presigned links, after checking access in its own database:
+  - lesson files: 300-second GET links (`docs/features/lesson-files.md:8,28`);
+  - chat pictures: five-minute PUT and GET links (`docs/features/chat-files.md:3,16`).
+- Chat pictures moved off the relay because the relay has no delete.
+- The relay is now only a fallback: the web's `BlossomClient.getBlob` fetches with a signed `t=get` header, checks the hash and keeps the bytes (`packages/web/src/lib/blossom.ts:310-334`). A browser `<img src>` cannot send that header.
+
+### 6.1 Does any spec or server define them?
+
+**Blossom: no capability URLs, but an optional redirect.**
+
+- BUD-11 carries the token only in a header: "Using the `Authorization` HTTP header, the authorization token MUST be encoded as Base64 URL-safe without padding". No BUD defines a token in the query string (`?auth=`, `?token=`), or a presigned or expiring URL. The `expiration` tag lives inside the signed event, not in a URL.
+- BUD-01's "Proxying and Redirection (Optional)" allows `GET /<sha256>` to answer a 3xx (307 or 308) that "MUST redirect to a URL containing the same sha256 hash as the requested blob". The destination "MUST set the `Access-Control-Allow-Origin: *` header". The status table lists 307 as "temporarily available from another URL containing the same sha256".
+
+**Buzz: nothing either.**
+
+- The Buzz source has no presign or query-token code (`crates/buzz-media`, `crates/buzz-relay/src/api/media.rs`).
+- The desktop client fetches media natively with the auth header and hands the bytes to the webview (`desktop/src-tauri/src/commands/media_fetch_cancellation.rs:76-95`). That is how Buzz avoids the `<img src>` problem.
+
+**Other servers make reads public instead.**
+
+- hzrd149's `blossom-server`: `GET /:sha256` auth is "Optional". Its S3 store has an optional `publicURL` redirect "instead of proxying": an unsigned prefix that assumes a public bucket.
+- `route96`: its examples read blobs with no auth.
+- blossomflare: `handleGetBlob` checks no token (`src/worker/blobs.ts:50`); only upload, mirror and delete do (`:199,250,284`).
+- `cf-blossom`: GET and HEAD need no auth.
+
+None of these gates reads by membership the way Buzz does, so none has needed capability links.
+
+### 6.2 Option R: capability URLs issued by the relay
+
+**Shape.**
+
+- **Mint.** `POST /media/links` with a `t=get` proof (scoped by `x` tags or a `server` tag) and a list of hashes, at most 50, like buzz-school's links route. For each blob the caller may read, it answers:
+
+  ```
+  /media/<sha>.<ext>?exp=<unix>&kid=<n>&sig=<HMAC(key[kid], tenant|sha|ext|exp)>
+  ```
+
+  - Minting runs admission once (one hop to the object).
+  - `exp` is rounded up to a 5-minute window, so repeated mints in the same window give the same URL, which browsers can cache.
+- **Read.** A `GET` or `HEAD` with a valid, unexpired `sig` and no `Authorization` header is served by the front Worker after one HMAC check. It needs no hop to the object.
+  - The blob must still exist and must not be in `_trash/`, so a delete takes effect at once.
+  - Responses carry `Cache-Control: private, max-age=<seconds left>` and `Referrer-Policy: no-referrer`, plus today's headers (`DoMedia.ts:417-425`).
+
+**Security.**
+
+- **Leaks.** A link is a bearer credential until it expires: copy and paste, logs, browser history, and the `Referer` header (hence `no-referrer`).
+- **Expiry.** Short: 300 s, as buzz-school's own links.
+- **Revocation on delete:** immediate, because the read checks the blob still exists.
+- **Revocation on ban:** not immediate. A banned member's links keep working until they expire, at most 300 s. Making a ban instant would mean an admission hop on every read, which removes the point of the links. This is the same trade buzz-school's presigned links make.
+- **Revoke everything:** rotate the key (`kid`).
+- **Scope.** The signature names tenant, hash and extension, so a link cannot be widened to another blob or another tenant.
+
+**Buzz compatibility.**
+
+- Additive and fork-only. Buzz clients never call `/media/links`, and `/media/<sha>.<ext>` with a `t=get` header behaves exactly as before.
+- Links must never be written into events. imeta's `isLocalMediaUrl` already refuses `?` (`DoMedia.ts:553`), so a link in an `imeta url` is rejected, which is the right outcome.
+- Upstream is unlikely to want it, because its own client fetches natively.
+
+**Cost.**
+
+- About 2 to 2.5 days after placement B (stage 2): the mint route, HMAC with key ids, the read path, and tests for expiry, tampering, a deleted blob and the wrong tenant.
+- **Owner:** a new secret, the HMAC key, bound in buzz-school's `stacks/relay-do`; the TTL; and whether every member may mint.
+
+**Would it let the web drop its own copies of relay blobs?**
+
+- **Only for media whose rule is "any member of the relay may see it".** The relay's read gate is relay membership: any member may read any hash (`DoMedia.ts:428-434`).
+- buzz-school's lesson and chat files are gated per course and per channel, in the family service's database (`lesson-files.md:8`). The relay cannot make that decision without learning buzz-school's access rules.
+- So capability links would let the web show relay-hosted, community-wide media in `<img>`. They would not replace the family service's buckets for course or channel files, and should not.
+
+**A cheaper alternative with no relay change: a service worker.**
+
+- The web registers a service worker that intercepts `/media/` requests and adds an `Authorization` header.
+- The header carries a `t=get` token scoped by a `server` tag, which covers every blob on the host (`verifyGetScope`, `DoMedia.ts:247-253`). It is minted on the page once an hour (the proof window, `DoMedia.ts:171`) and posted to the worker.
+- Then `<img src="https://relay.b4uni.com/media/<sha>.<ext>">` works as is.
+- Cost: about 1 day in buzz-school, and nothing in the relay.
+- Limits:
+  - the first image load waits for the worker to be active;
+  - the token can be read by any script on that origin, the same exposure the page's signer already has;
+  - it does nothing for links opened outside the app.
+
+### 6.3 Option S: 302/307 to an R2 presigned URL
+
+BUD-01 allows it: a 307 to a URL containing the same hash, with `Access-Control-Allow-Origin: *` set on the R2 bucket's CORS rules. The R2 key `<sha>.<ext>` contains the hash, so the presigned URL qualifies.
+
+But it does **not** solve the `<img src>` problem. The first request to the relay still needs the `t=get` header to get the redirect. Only clients that can already send the header benefit, and they get the bytes from the Worker anyway.
+
+Against streaming from the front Worker (section 1, B):
+
+| | Stream from the front Worker | 307 to R2 presigned |
+|---|---|---|
+| Bytes through the Worker | yes. Cheap: a streamed R2 body costs little CPU, and egress is free | no |
+| Secrets | none (binding only) | R2 S3-API keys in the Worker, a new secret |
+| Security headers (`DoMedia.ts:417-425`) | all kept | only what signed overrides can set (`response-content-type`, `response-content-disposition`, as buzz-school does, `lesson-files.md:28`); no CSP or `nosniff` |
+| Ban | applies on every read | the link outlives it for its lifetime |
+| Caching | per URL | none (a new signature each time) |
+| Redirect handling | n/a | every client must follow a cross-origin 307 |
+| Effort | part of stage 2 | about 1.5 days, plus the R2 key and the bucket CORS rule (owner) |
+
+**Not recommended.** With a 32 MiB cap it saves nothing that matters, and it costs a secret, headers and ban latency.
+
+### 6.4 Public tier against capability links, for catalog tutor pictures
+
+These are public and immutable: they appear on signed-out pages and in shared links, and they should be cached hard.
+
+- **Capability links do not fit.** They expire, so they cannot sit in static HTML, social previews or a stored catalog. Every viewer needs a mint first, and a signed-out visitor cannot mint.
+- **A public tier fits.** buzz-school PR #2012 already recommends a separate R2 bucket bound to FamilyCore and served at `/public/catalog/pictures/<name>`, with an approval step and a delete. A public bucket on a custom domain is the equivalent if it is ever served from the relay side (section 3).
+- **Either way, not the relay bucket.** Its reads are gated by design, and it holds members' media.
+
+### 6.5 Recommendation
+
+1. **Do not build Option S.**
+2. **Do not build Option R now.** buzz-school's own buckets with presigned links stay the answer for gated files. The access rule (course, channel, approval) lives in the family service, and the rule must decide who gets a link.
+   - Build R only when a web client must show relay-hosted, community-wide media in `<img>`, and the service-worker approach is not enough.
+   - Then: about 2 to 2.5 days after stage 2. **Owner:** the HMAC key secret, the TTL, the mint policy, the deploy.
+3. **For the relay fallback in the web today, the service worker** (about 1 day in buzz-school, no relay change) is the cheapest way to make `<img>` work, if it is needed at all.
+4. **Catalog pictures:** a public bucket owned by FamilyCore (PR #2012), not the relay.
+5. **What nostr-effect should build for this:** BUD-12 delete (section 3), because "no delete" is why chat pictures left the relay. Nothing else.
+
 ## Open questions (my recommendation in each, after the review)
 
 1. **Placement:** the front Worker in the same script (B), with the code in the `blossom-effect` workspace package (owner's decision). Keep a rollback flag for one deploy. The owner deploys it, after confirming the CPU budget of the account's plan.
@@ -297,3 +419,8 @@ Recommendation:
 7. **ICC (changed):** keep refusing, and drop the allowlist idea.
 8. **The 226 blobs (changed):** repair them now with a one-off rewrite run by the owner, after checking their keys. The per-tenant sidecar read gate can wait, but every new key carries the tenant from the start.
 9. **Orientation (review):** the stripper returns "needs re-encode" rather than refusing outright, and the package ships an optional canvas re-encode helper.
+10. **Presigned and capability URLs (section 6):**
+    - no redirect to presigned R2 (S);
+    - no relay capability links (R) until a web client needs community-wide relay media in `<img>`, and a service worker in buzz-school (no relay change) is tried first;
+    - gated course and channel files stay in buzz-school's own buckets;
+    - catalog pictures in a public bucket owned by FamilyCore.
