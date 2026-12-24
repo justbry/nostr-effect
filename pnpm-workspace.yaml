@@ -1,7 +1,15 @@
-# Single-package workspace so pnpm 11 reads overrides here
-# (package.json "pnpm" field is no longer honored).
+# The root package plus workspace packages under packages/ (blossom-effect).
+# pnpm 11 reads overrides here (package.json "pnpm" field is no longer honored).
 packages:
   - .
+  - packages/*
+
+# Versions shared by the root and the workspace packages. Exact pins only.
+# `pnpm pack` rewrites `catalog:` to these versions on publish.
+catalog:
+  "@noble/curves": 1.8.1
+  "@noble/hashes": 1.7.1
+  effect: 4.2.1
 
 allowBuilds:
   esbuild: true
