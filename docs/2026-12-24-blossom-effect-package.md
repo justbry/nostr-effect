@@ -8,6 +8,14 @@ Owner decisions this spec records (2026-12-24):
 - **Name:** `blossom-effect`.
 - **Effect:** v4. The repository already pins `effect` `4.2.1` (`package.json`), and `BlossomService` already uses the v4 `Context.Service` API (`src/client/BlossomService.ts:119`).
 
+**Revised 2026-12-24** after an independent review by a second model (Fable). Its corrections are marked **(review)**, and the brief records the same changes. The ones that matter most:
+
+- the package must be a `devDependency` of the root, or nostr-effect's next npm release breaks;
+- every R2 key carries the tenant;
+- one authorization call per request, which also takes the exact upload slot;
+- no lock and no 409 for an upload that races a delete;
+- Buzz's media suites must run with membership enforced.
+
 ## Goals
 
 1. One Blossom implementation, platform-neutral, with the Buzz media contract (`buzz-relay/src/api/media.rs:3-7`) as its default profile and plain Blossom (BUD-01, 02, 04, 05, 06 and 12) as the target of later work.
@@ -43,8 +51,10 @@ packages/blossom-effect/
       index.ts            classify(bytes, route) -> { sniffed, extra }
     sanitize/
       jpeg.ts png.ts webp.ts gif.ts
-      orientation.ts      EXIF orientation read (refuse when != 1)
-      index.ts            sanitize(bytes, mime) -> Effect<Uint8Array, MediaError>
+      orientation.ts      EXIF orientation read
+      index.ts            sanitize(bytes, mime) -> Effect<Sanitized, MediaError>
+                          Sanitized = { bytes } | { needsReencode: orientation }   (review)
+      canvas.ts           optional browser helper: decode, rotate, re-encode via canvas  (review)
     paths.ts              parseMediaPath, isLocalMediaUrl, mediaBases
     range.ts              parseByteRange, chunk cap
     imeta.ts              validateImetaTags (pure) + verifyImetaBlobs (BlobIndex)
@@ -54,7 +64,8 @@ packages/blossom-effect/
       memory.ts           in-memory BlobStore + BlobIndex layers (tests, dev)
       contract.ts         reusable conformance suite for any adapter (test-only export)
     server/
-      Hooks.ts            Context.Service: admit, roleOf, rateLimit, consumeToken, now
+      Hooks.ts            Context.Service: authorize (one host call per request), now
+      budget.ts           per-isolate budget of in-flight upload bytes (review)
       routes/upload.ts    PUT /upload, PUT /media/upload
       routes/read.ts      GET|HEAD /media/<sha>[.ext|.thumb.jpg]
       routes/delete.ts    DELETE /<sha256>, DELETE /media/<sha>[.ext]   (stage 3)
@@ -90,7 +101,9 @@ These are source exports, like nostr-effect's own (`package.json` maps every sub
 ### Dependencies (exact versions, per `CLAUDE.md`)
 
 - `effect`: `catalog:`, with the root catalog pinned to `4.2.1`, so the package and the root never drift. `pnpm pack` rewrites `catalog:` (`CLAUDE.md`, Releasing).
-- `@noble/hashes` `1.7.1` and `@noble/curves` `1.8.1` (through `catalog:`): sha256 for the client and Schnorr verification. Verification today goes through nostr-effect's `verifyEvent` (`DoMedia.ts:19`). The package must not import nostr-effect, so it either takes a `verify` function through `Hooks`, or calls `@noble/curves` `schnorr.verify` itself. **I recommend calling it itself.** That keeps the package standalone, and it is about 20 lines.
+- `@noble/hashes` `1.7.1` and `@noble/curves` `1.8.1` (through `catalog:`): sha256 for the client and Schnorr verification. Verification today goes through nostr-effect's `verifyEvent` (`DoMedia.ts:19`). The package must not import nostr-effect, so it calls `@noble/curves` `schnorr.verify` itself (decided; the review agrees).
+  - **(review)** The copy must also recompute the event id from the serialized event, and check every field's type, because `extractBlossomAuth` checks only that `tags` is an array (`DoMedia.ts:198-199`).
+  - Test it with the BIP-340 vectors, and with a root-level differential test against nostr-effect's `verifyEvent` over valid and tampered events.
 - No runtime dependency on nostr-effect, `ws`, `postgres` or Cloudflare.
 
 ## Services (Effect v4)
@@ -109,21 +122,31 @@ export interface BlobStore {
 }
 export const BlobStore = Context.Service<BlobStore>("blossom-effect/BlobStore")
 
-// store/BlobIndex.ts: everything that is not the bytes
+// store/BlobIndex.ts: everything that is not the bytes. Every method is tenant-scoped (review).
 export interface BlobIndex {
-  readonly lookup: (sha256: string) => Effect.Effect<StoredBlob | undefined, StoreError>   // mime, ext, size, dim, duration
-  readonly addUploader: (sha256: string, pubkey: string, at: number) => Effect.Effect<void, StoreError>
-  readonly removeUploader: (sha256: string, pubkey: string) => Effect.Effect<{ readonly remaining: number }, StoreError>
-  readonly uploaders: (sha256: string) => Effect.Effect<ReadonlyArray<string>, StoreError>
-  readonly isPublic: (sha256: string) => Effect.Effect<boolean, StoreError>
+  readonly lookup: (sha256: string, ext?: string) => Effect.Effect<StoredBlob | undefined, StoreError>   // mime, ext, size, dim, duration
+  readonly addUploader: (tenant: string, sha256: string, pubkey: string, at: number) => Effect.Effect<void, StoreError>
+  readonly removeUploader: (tenant: string, sha256: string, pubkey: string) => Effect.Effect<void, StoreError>
+  readonly uploaders: (tenant: string, sha256: string) => Effect.Effect<ReadonlyArray<string>, StoreError>
+  readonly anyUploader: (sha256: string) => Effect.Effect<boolean, StoreError>   // across tenants: may the bytes go?
+  readonly isPublic: (tenant: string, sha256: string) => Effect.Effect<boolean, StoreError>
 }
 
-// server/Hooks.ts: what the host decides
+// server/Hooks.ts: what the host decides, in ONE call per request (review).
+// The DO lane implements it as one internal POST to the tenant's object.
+export interface AuthorizeInput {
+  readonly tenant: string
+  readonly verb: "get" | "upload" | "delete"
+  readonly pubkey: string
+  readonly attestation: Attestation
+  readonly token?: { readonly id: string; readonly createdAt: number }   // delete: consumed once, kept until createdAt + 3600
+}
+export interface Authorized {
+  readonly role: "owner" | "admin" | "member" | "open"
+  readonly release?: () => void   // reserved; the upload slot is a rate count, so nothing to release today
+}
 export interface Hooks {
-  readonly admit: (pubkey: string, attestation: Attestation) => Effect.Effect<Admission, HostUnavailable>
-  readonly roleOf: (pubkey: string) => Effect.Effect<"owner" | "admin" | "member" | undefined, HostUnavailable>
-  readonly rateLimit: (pubkey: string, verb: "upload" | "delete") => Effect.Effect<void, RateLimited>
-  readonly consumeToken: (eventId: string, expires: number) => Effect.Effect<boolean, HostUnavailable> // one-time delete tokens
+  readonly authorize: (input: AuthorizeInput) => Effect.Effect<Authorized, Denied | RateLimited | TokenReused | HostUnavailable>
   readonly now: Effect.Effect<number>
 }
 ```
@@ -131,7 +154,13 @@ export interface Hooks {
 Rules carried over from the brief:
 
 - **`HostUnavailable` answers 503 and is never read as a refusal.** The brief's rule for admission errors, from `RelayAuthority.ts:10-13`.
-- **The default `BlobIndex` for R2 keeps today's layout.** Metadata stays on the blob's `customMetadata`, keyed `<sha256>.<ext>` (`DoMedia.ts:372-379`). Uploaders are `_uploads/<sha>/<pubkey>` markers and public marks are `_public/<sha>`, the brief's design. So stage 1 needs no data migration. Per-tenant sidecars (brief, open question 8) would be a second `BlobIndex`, swapped in by layer.
+- **`authorize` folds three questions into one hop (review)**: admission, the exact upload slot (the object's existing `UploadLimiter`, so `Retry-After` stays exact, `DoMedia.ts:105-109`), and the signer's role plus one-time token consumption for deletes. The order is Buzz's: membership, then rate limit, then the body is read (`buzz-relay/src/api/media.rs:3678-3686`).
+- **The "2 in flight" cap becomes a memory budget (review).** `budget.ts` counts declared bytes in flight per isolate and refuses with 429 past a limit. This replaces the per-key in-flight cap (`DoMedia.ts:76`), which was the only memory guard. `readBounded` peaks at about twice the body size (`DoMedia.ts:268-290`), so the budget counts each upload twice.
+- **The default `BlobIndex` for R2 keeps today's blob layout.** Metadata stays on the blob's `customMetadata`, keyed `<sha256>.<ext>` (`DoMedia.ts:372-379`), so stage 1 needs no data migration.
+  - **(review)** Markers carry the tenant from the first key written: `_uploads/<tenant>/<sha>/<pubkey>` and `_public/<tenant>/<sha>`.
+  - `lookup` with an extension is one `get`, or one `head`, of `<sha>.<ext>`; `list` is used only for extensionless URLs.
+  - Per-tenant sidecars (`_meta/<tenant>/<sha>.json`) would be a second `BlobIndex`, swapped in by layer.
+- **Uploader records in the object's SQLite instead of R2 markers** is a second `BlobIndex` the hooks would serve. It is the owner's choice (brief, open question 5); R2 markers are the default.
 - **`Profile`** is a plain options object passed to `makeHandler`:
   - `buzz` (default): `/media/` paths, `t=get` required, metadata refused, the `/media/upload` alias, 3600 s proof window, 30 uploads a minute (`DoMedia.ts:73-76`).
   - `blossom`: root `/<sha256>` paths, public reads allowed.
@@ -143,34 +172,40 @@ Rules carried over from the brief:
 | File | Change |
 |---|---|
 | `src/relay/backends/cloudflare/media/R2Adapter.ts` (new) | `BlobStore` and `BlobIndex` layers over the R2 binding. The only Cloudflare-typed media code. |
-| `src/relay/backends/cloudflare/media/hooks.ts` (new) | `Hooks` layer. `admit` posts to the tenant's `ADMISSION_PATH` with `INTERNAL_HEADER` (`RelayAuthority.ts:92-113`); `roleOf` and `consumeToken` use new internal paths on the relay object; `rateLimit` uses the Workers Rate Limiting binding, or the object, per the brief's open question 2. |
-| `worker.ts` | Before `stubFor(...)` (`worker.ts:67`), and after the internal-path, import-door and `ALLOWED_HOSTS` checks (`:38-61`), route `isMediaRoute` to `toFetchHandler(...)`. |
-| `NostrRelayDO.ts` | Drop the media branch (`:1155-1163`). Keep `createMediaImetaModule`, now imported from `blossom-effect` with the R2 `BlobIndex` (`:393-398`). Add the internal `roleOf` and `consumeToken` paths next to `ADMISSION_PATH` (`:1071-1080`). |
+| `src/relay/backends/cloudflare/media/hooks.ts` (new) | `Hooks` layer. `authorize` makes one internal `POST /__internal/media/authorize` to the tenant's object with `INTERNAL_HEADER`, the pattern of `requestAdmission` (`RelayAuthority.ts:92-113`). An error or non-2xx becomes `HostUnavailable` (503). |
+| `worker.ts` | Before `stubFor(...)` (`worker.ts:67`), and after the internal-path, import-door and `ALLOWED_HOSTS` checks (`:38-61`), route `isMediaRoute` to `toFetchHandler(...)`. **(review)** Also answer media `OPTIONS` preflights there, including `DELETE`, with one CORS constant shared with the object (`NostrRelayDO.ts:1121-1126,2052-2056`), because `isMediaRoute` does not match `OPTIONS` (`DoMedia.ts:479-481`). |
+| `NostrRelayDO.ts` | Add `/__internal/media/authorize` next to `ADMISSION_PATH` (`:1071-1080`): admission (`:619-631`), the `UploadLimiter` slot (`:226`), the role, and a `used_media_tokens` SQLite table with expiry clean-up. **(review)** Keep the media branch (`:1155-1163`) behind an env flag for one deploy, as a rollback, then remove it. Keep `createMediaImetaModule`, now imported from `blossom-effect` with the R2 `BlobIndex` (`:393-398`). |
 | `DoMedia.ts`, `DoMediaValidation.ts` | Removed once their contents move. Their tests move to the package. |
 | `src/client/BlossomService.ts`, `src/wrappers/nipb7.ts` | Stay until the package is published (see Packaging). Then they become re-exports of `blossom-effect/client`. |
 
 ## Workspace changes
 
 - `pnpm-workspace.yaml`: `packages: [".", "packages/*"]`. Today it lists only `.` (`pnpm-workspace.yaml:3-4`). Add a `catalog:` with `effect: 4.2.1` and the `@noble` pins, and move the root's own pins to `catalog:` in the same PR.
-- Root `package.json`: `"blossom-effect": "workspace:*"` in `dependencies`. The DO lane imports it at runtime; Alchemy bundles it into the Worker.
+- Root `package.json`: `"blossom-effect": "workspace:*"` in **`devDependencies`**, not `dependencies` (review).
+  - `pnpm pack` rewrites `workspace:*` to a concrete version, and nostr-effect publishes all of `src` (`package.json:139-143`). A runtime dependency would make the next nostr-effect release require an npm package that does not exist. Installs would fail, or pull whatever a stranger later registers under the name.
+  - The DO lane still imports it at runtime, and Alchemy bundles it into the Worker from the workspace.
+  - **Guard:** a check in `verify` (for example inside `release:dry-run`'s preflight) that fails when any published entry point imports `blossom-effect` while the package is private.
 - **Typecheck:** add `packages/*/src/**/*` and `packages/*/test/**/*` to `tsconfig.check.json` (`include` is only `src/**/*` today). Typechecking the package with `lib: ESNext` and no DOM catches any accidental dependence on browser-only globals beyond `Request`, `Response`, `ReadableStream` and `crypto`. Those come from `@types/node` 24.
 - **Tests:** add `packages/*/{src,test}/**/*.test.ts` to `vite.config.ts` `test.include` (today `src/**`), so `pnpm run verify` covers the package without a second runner.
 - `scripts/verify-cf.sh`: the unit-test step runs `src/relay/backends/cloudflare` only (`verify-cf.sh`, "cloudflare unit tests"). Add `packages/blossom-effect`.
 
 ## Packaging
 
-- **Stage 1 to 3: `private: true`.** nostr-effect publishes `src/**` (`package.json` `files`). As long as no exported entry point imports `blossom-effect`, the published tarball stays valid without it. Only the unexported DO lane imports it today.
+- **Stage 1 to 3: `private: true`, a dev dependency of the root** (above). nostr-effect publishes `src/**` (`package.json` `files`). The DO lane files that import `blossom-effect` ship in the tarball, but no exported entry point reaches them, so consumers never resolve the import. Nothing in the published package may change that. The guard above enforces it.
 - **When the client moves** (stage 4), `./nipb7` would import `blossom-effect`, so `blossom-effect` must be on npm first. That means a second `pnpm run release`-style script, the same token handling and no provenance (`CLAUDE.md`, Releasing). **That is the owner's decision.** Until then, the client stays duplicated in nostr-effect.
+- **(review)** Check whether the npm name `blossom-effect` is free now, and if the owner intends to publish, reserve it before then. This has not been checked.
 
 ## Stages (one PR each, each green on `verify` and `verify-cf`)
 
+Before stage 0, outside the package (review): **repair the 226 metadata-less blobs** (brief, section 3) with a one-off owner-run rewrite, after checking their keys are `<sha>.<ext>`. It is a production R2 write, so it is the owner's.
+
 | Stage | Content | Behaviour change |
 |---|---|---|
-| 0 | Workspace plumbing: workspace globs, catalog, tsconfig and vite includes, an empty package with one test | none |
+| 0 | Workspace plumbing: workspace globs, catalog, tsconfig and vite includes, the dev-dependency guard, an empty package with one test. **(review)** Turn on Buzz's media e2e suites in `verify-cf.sh`, with membership enforced, and record the `KNOWN_FAILURES` baseline | none |
 | 1 | Move validators, auth, paths, range and imeta. Port `DoMedia.test.ts` into the package. The relay object still serves media, by calling the package | **none** (same answers, byte for byte) |
-| 2 | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media; the object answers admission | none on the wire. Media no longer runs in the object |
-| 3 | BUD-12 delete: uploader markers, takedown, one-time tokens, a 409 on a race, `_trash/` | new route |
-| 4 | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP and orientation | client only |
+| 2 | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media and preflights; one `authorize` call to the object; the memory budget; the single-`get` read; the object's media branch kept behind a rollback flag | none on the wire. Media no longer runs in the object |
+| 3 | BUD-12 delete: tenant-scoped uploader markers (written by every upload from this stage on), takedown with a hard-purge variant, one-time tokens in the object's SQLite, the no-lock race protocol, `_trash/` | new route |
+| 4 | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP, the typed "needs re-encode" orientation result, and the optional canvas helper | client only |
 | 5 (optional) | BUD-05 `PUT /media` with server-side sanitizing; public marks; BUD-04 mirror | new routes, behind config |
 
 ## Testing
@@ -212,19 +247,43 @@ The suite runs against the in-memory layer in the package, and against an **R2 f
 ### 4. Handler tests over in-memory layers
 
 - **Full HTTP:** a `Request` in, a `Response` out, with test `Hooks`. Admission is scripted (member, non-member, banned, host down → 503), as are roles, the rate limiter and the token store.
-- **Concurrency:** a deferred-promise store that pauses a delete between "markers gone" and "bytes moved". An upload of the same hash in that gap must end with the bytes present and the uploader recorded, or with a 409. It must never return a descriptor for bytes that are gone. Token replay: the second `DELETE` with the same event id gets a 401.
+- **Concurrency (revised by the review):** a deferred-promise store pauses each step of a delete and an upload of the same hash, and interleaves them in every order.
+  - The upload must always succeed: never a 409, and never a descriptor for bytes that are gone. Afterwards the bytes are present and the uploader is recorded.
+  - The protocol: an upload writes its marker, puts the bytes if absent, then heads again and puts them again if they vanished. A delete removes its marker, lists, trashes the bytes if no marker remains, then lists again and restores them if one appeared.
+  - Token replay: the second `DELETE` with the same event id gets a 401. A token with a far-future `expiration` is still forgotten after `created_at + 3600`.
+- **Tenant isolation:** an admin of tenant A taking down a blob tenant B also holds removes only A's markers, and B still reads it.
 - **Client against server, in process:** `BlossomClient` takes its `fetch` as a dependency, wired to `toFetchHandler(memoryLayers)`, with no network. Upload, read with range, delete, then the 429 retry and the typed errors. This is the test that would have caught today's `BlossomService` problems (no `X-SHA-256`, root paths).
 
 ### 5. workerd integration (`verify-cf.sh`, `alchemy dev`)
 
-The relay runs locally under `alchemy dev` on workerd, with a local R2 (`verify-cf.sh`, "alchemy dev"). It exercises the real R2 binding semantics (`customMetadata`, ranged `get`, `list` prefix) and the Worker-to-object admission hop that unit tests fake. Add a short media smoke step with `curl`: upload as a seeded member, read, a 416, a 401 for a non-member, and a 503 while the import door is open.
+The relay runs locally under `alchemy dev` on workerd, with a local R2 (`verify-cf.sh`, "alchemy dev"). It exercises the real R2 binding semantics (`customMetadata`, ranged `get`, `list` prefix) and the Worker-to-object authorization hop that unit tests fake. Add a short media smoke step with `curl`:
+
+- upload as a seeded member, then read;
+- a 416 for a bad range;
+- **(review)** a 403, not 401, for a non-member with a valid token (`DoMedia.ts:162`);
+- a 401 with no token;
+- a 503 while the import door is open;
+- **(review)** a 404 for media on a host outside `ALLOWED_HOSTS`, before any R2 call;
+- **(review)** a successful `DELETE` preflight;
+- **(review)** pinned production data shapes: a blob without `customMetadata` answers 404, and a legacy blob with no uploader markers can be deleted only by takedown.
+
+**(review) Load smoke.** Send several concurrent 32 MiB uploads while a WebSocket client keeps sending REQs and timing the answers. The REQs must keep being answered without a reset, and the uploads must succeed or get 429 from the budget. This is the claim the whole move rests on.
 
 ### 6. Buzz conformance (the real contract test)
 
 - **Not run today.** `run-buzz-seeded.sh` runs only `e2e_relay` (`scripts/run-buzz-seeded.sh:32`). Buzz's three media suites never run against this relay: `e2e_media.rs`, `e2e_media_extended.rs` and `e2e_media_video.rs` in `buzz/crates/buzz-test-client/tests/`, about 77 tests in all.
-- **Add them** to `run-buzz-seeded.sh` in stage 1, before anything moves, and record the honest baseline in `KNOWN_FAILURES`. Thumbnails and blurhash are not generated (`DoMediaValidation.ts:10`), so some tests are expected to fail, and each one should be listed by name.
+- **Add them** to `run-buzz-seeded.sh` in stage 0, before anything moves, and record the honest baseline in `KNOWN_FAILURES`. Thumbnails and blurhash are not generated (`DoMediaValidation.ts:10`), so some tests are expected to fail, and each one should be listed by name.
+- **Run them twice (review).** `verify-cf.sh` starts the relay without `REQUIRE_RELAY_MEMBERSHIP` (`verify-cf.sh:49-51`), and the media suites sign with fresh `Keys::generate()` keys (for example `e2e_media.rs:318`). So one run proves the contract with the gate open, and never crosses the Worker-to-object membership check. Add a second pass with membership enforced, and seed the suite's keys as members through the dev seed. The suites' denial tests then also cover the gate.
 - From then on, every stage has to keep that list exactly as it is. `verify-cf.sh` already fails when a listed test starts passing.
 - **Why this is the best test:** it is the upstream contract, executed against the real Worker and object. It is the only layer that proves Buzz clients still work.
+
+### Old handler against new handler (review)
+
+While both exist (stages 1 and 2), run one request corpus through the old `handleMediaRequest` and the new handler over the same fake bucket, and compare status, headers and body exactly. The corpus covers every route, every error, ranges, and each fixture uploaded. This is what proves "byte for byte", and it is cheap because both are in-process. Remove it with the old code.
+
+### After each deploy (owner's step)
+
+Extend the unauthenticated check table in the brief with an authenticated member read of a known blob, run once after each production deploy.
 
 ### Optional: differential check against Buzz's Rust validator
 
@@ -233,18 +292,35 @@ Run the fixture corpus through both `blossom-effect/validate` and `buzz-media`'s
 ## Acceptance criteria
 
 - **BE-1:** `pnpm run verify` covers the package: typecheck and tests, with no second runner.
-- **BE-2:** Stage 1 ports the 26 `DoMedia.test.ts` tests unchanged and they pass. The Buzz media e2e baseline is recorded in `KNOWN_FAILURES` and unchanged.
+- **BE-2:** Stage 1 ports the 26 `DoMedia.test.ts` tests unchanged and they pass. The old-against-new handler comparison shows no difference. The Buzz media e2e baseline (stage 0, both passes) is recorded in `KNOWN_FAILURES` and unchanged.
 - **BE-3:** The package has no import of nostr-effect, Cloudflare types, `ws` or `postgres`. Enforced by a test that scans the package's imports.
 - **BE-4:** Stage 2 serves every media route from `worker.ts`. A media request reaches the relay object only through the admission path, proven by a test that counts object fetches.
 - **BE-5:** Every adapter passes the contract suite.
 - **BE-6:** `HostUnavailable` answers 503 on every route; never 401 or 403.
-- **BE-7 (stage 3):** BUD-12 delete follows the brief's design (uploader markers, takedown, `_trash/`) plus one-time tokens and a 409 on a race. The concurrency tests pass.
+- **BE-7 (stage 3):** BUD-12 delete follows the brief's revised design: tenant-scoped uploader markers, takedown with hard purge, `_trash/`, one-time tokens kept at most until `created_at + 3600`, and the no-lock race protocol. An upload never answers 409. The concurrency and tenant-isolation tests pass.
+- **BE-9:** The published nostr-effect tarball imports `blossom-effect` from no exported entry point while the package is private, enforced by the guard.
+- **BE-10 (stage 2):** The load smoke passes: concurrent 32 MiB uploads never reset the relay object, and its sockets keep answering.
 - **BE-8 (stage 4):** Client-against-server tests in process cover upload, read, range, delete, the 429 retry and typed errors.
+
+## Prior art: blossomflare
+
+`github.com/iqbqioza/blossomflare` is a small Blossom server on Workers, R2, D1 and a Durable Object for each blob. It is licensed Apache-2.0 and MIT. It is not a starting point: it is not Effect, it does not speak the Buzz contract, and its storage design needs D1 and Durable Objects the package must not use. These parts are worth reading:
+
+| Where | What to take |
+|---|---|
+| `src/worker/blobs.ts:300-308`, migration `0004_used_auth_events.sql` | one-time delete tokens (taken, stage 3) |
+| `src/worker/coordinator.ts`, migration `0003_blob_upload_id.sql` | its upload-id conflict check: the race it handles (we solve it without a lock, above) |
+| `src/worker/mirror.ts` | BUD-04 mirror, for stage 5. Read how it guards server-side fetches (private addresses, size, timeouts) before reusing anything. Not yet read |
+| `src/worker/report.ts` | BUD-09 reports, if moderation reports are wanted |
+| `tests/*.test.ts` | plain-Blossom edge cases, as a checklist |
+
+Avoid its design flaw: only the first uploader of a blob is recorded (`coordinator.ts:49-62`), so the first uploader can delete media others uploaded too, and later uploaders can never delete.
 
 ## Open questions (my recommendation)
 
-1. **Schnorr verification:** in the package with `@noble/curves`, or through `Hooks`? I recommend the package.
-2. **Publishing `blossom-effect`:** needed only when the client moves (stage 4). It is the owner's decision, because it means a second release process with no provenance.
-3. **Rate limiter after the move:** the Workers Rate Limiting binding, which is approximate, or the object, which is exact. Carried over from the brief.
-4. **`fast-check` for fuzzing:** optional. A seeded loop is enough to start.
-5. **Differential check against Buzz's Rust validator:** in `verify-cf.sh` when the validators change.
+1. **Schnorr verification:** decided, in the package with `@noble/curves`, with id recomputation, field type checks, BIP-340 vectors and a differential test against `verifyEvent`.
+2. **Publishing `blossom-effect`:** needed only when the client moves (stage 4). It is the owner's decision, because it means a second release process with no provenance. Check whether the npm name is free.
+3. **Rate limiter after the move (changed):** the exact slot in the object through `authorize`, plus the per-isolate memory budget. The Workers Rate Limiting binding is the fallback.
+4. **Where uploader records live:** R2 markers (the default), or the object's SQLite. Owner's choice; see the brief.
+5. **`fast-check` for fuzzing:** optional. A seeded loop is enough to start.
+6. **Differential check against Buzz's Rust validator:** in `verify-cf.sh` when the validators change.
