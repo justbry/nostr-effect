@@ -12,7 +12,7 @@
  * - `keep-gps`: unchanged (bytes after the end marker aside, which every mode
  *   refuses); the structure is still checked.
  *
- * JPEG, PNG, WebP and GIF here; an MP4 is only validated (strip). Other types come back
+ * JPEG, PNG, WebP and GIF here; MP4 in ./mp4.ts. Other types come back
  * unchanged. A structurally invalid image fails with its MediaError.
  * `originalSha256` (hex SHA-256 of the input) is for the NIP-94 `ox` tag.
  */
@@ -24,12 +24,11 @@ import type { MetadataMode } from "../metadata.js"
 import { validateGif } from "../validate/gif.js"
 import { validateJpeg } from "../validate/jpeg.js"
 import { validatePng } from "../validate/png.js"
-import { BUZZ_LIMITS } from "../validate/file.js"
-import { validateMp4 } from "../validate/mp4.js"
 import { looksLikeIsoBmff, sniff } from "../validate/sniff.js"
 import { validateWebp } from "../validate/webp.js"
 import { sanitizeGif } from "./gif.js"
 import { sanitizeJpeg, type SanitizedImage } from "./jpeg.js"
+import { sanitizeMp4 } from "./mp4.js"
 import { needsRotation } from "./orientation.js"
 import { sanitizePng } from "./png.js"
 import { sanitizeWebp } from "./webp.js"
@@ -53,9 +52,7 @@ const IMAGES: Record<string, readonly [(bytes: Uint8Array, mode: MetadataMode) =
 const run = (bytes: Uint8Array, mode: MetadataMode, originalSha256: string): Sanitized => {
   const head = bytes.subarray(0, 4096)
   if (sniff(head)?.mime === "video/mp4" || looksLikeIsoBmff(head)) {
-    // Videos are checked, not yet cleaned: an MP4 must already be metadata-free.
-    validateMp4(bytes, BUZZ_LIMITS.video)
-    return { kind: "clean", bytes, mime: "video/mp4", originalSha256 }
+    return { kind: "clean", bytes: sanitizeMp4(bytes, mode), mime: "video/mp4", originalSha256 }
   }
   const mime = sniff(bytes)?.mime ?? "application/octet-stream"
   const image = IMAGES[mime]

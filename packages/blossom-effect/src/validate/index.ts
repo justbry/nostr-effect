@@ -36,7 +36,7 @@ export interface Classified {
 export const classify = (bytes: Uint8Array, legacyRoute: boolean, maxBytes: number, mode: MetadataMode = "strip"): Classified => {
   const kind = sniff(bytes.subarray(0, 4096))
   if (kind?.mime === "video/mp4" || looksLikeIsoBmff(bytes.subarray(0, 4096))) {
-    const meta = validateMp4(bytes, maxBytes)
+    const meta = validateMp4(bytes, maxBytes, mode)
     return {
       sniffed: { mime: "video/mp4", ext: "mp4" },
       extra: { duration: String(meta.durationSecs), dim: `${meta.width}x${meta.height}` },
