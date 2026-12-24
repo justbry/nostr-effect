@@ -67,3 +67,20 @@ export const mediaBasesFromRelayUrls = (relayUrls: readonly string[]): string[] 
 export const isMediaRoute = (method: string, pathname: string): boolean =>
   (method === "PUT" && (pathname === "/upload" || pathname === "/media/upload")) ||
   ((method === "GET" || method === "HEAD") && pathname.startsWith("/media/"))
+
+/**
+ * Whether a request is a BUD-12 delete: `DELETE /<sha256>[.ext]` or
+ * `DELETE /media/<sha256>[.ext]`. Kept apart from {@link isMediaRoute}, so a
+ * host that serves only stage 1 media (the relay object under rollback) keeps
+ * its answers.
+ */
+export const isDeleteRoute = (method: string, pathname: string): boolean =>
+  method === "DELETE" && (pathname.startsWith("/media/") || /^\/[0-9a-f]{64}(\.|$)/.test(pathname))
+
+/** The blob a delete names; 404 for anything that is not `[/media]/<sha256>[.ext]`. */
+export const parseDeletePath = (pathname: string): { sha256: string; ext?: string } => {
+  const rest = pathname.startsWith("/media/") ? pathname.slice("/media/".length) : pathname.slice(1)
+  const path = parseMediaPath(rest)
+  if (path.thumb) throw new MediaError(404, "not found")
+  return path.ext === undefined ? { sha256: path.sha256 } : { sha256: path.sha256, ext: path.ext }
+}

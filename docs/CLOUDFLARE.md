@@ -217,8 +217,8 @@ BUZZ_REPO=/path/to/buzz just cf-verify
 ```
 
 Against the running `alchemy dev`, before the Buzz e2e, `cf-verify` runs `scripts/cf-media-smoke.ts` (upload, GET,
-HEAD, 206/416 ranges, 401 without a token, 403 for a banned key, through the Worker's real authorize call to the
-object) and `scripts/cf-media-load.ts` (a WebSocket's REQs keep their EOSE, p95 under 250 ms, while 4 x 32 MiB uploads
+HEAD, 206/416 ranges, 401 without a token, 403 for a banned key, BUD-12 delete by the uploader with a one-time
+token, re-upload, and an admin's hard purge, through the Worker's real authorize call to the object) and `scripts/cf-media-load.ts` (a WebSocket's REQs keep their EOSE, p95 under 250 ms, while 4 x 32 MiB uploads
 run; each answers 200 or a budget 429), each on its own tenant host so the Buzz tenant is untouched.
 
 `alchemy dev` keeps state under the local state store, so no Cloudflare account
@@ -374,23 +374,53 @@ binding the relay boots normally and the media routes answer `501`.
   descriptor (`url`, `sha256`, `size`, `type`, `uploaded`, plus `dim` and `duration` when known).
 - `GET|HEAD /media/<sha256>[.ext|.thumb.jpg]`: kind:24242 `t=get` auth (`x` or `server` scoped),
   single `Range` support, `nosniff` + `CSP: default-src 'none'`, generic files as attachments.
+- `DELETE /<sha256>[.ext]`, `DELETE /media/<sha256>[.ext]` (BUD-12): kind:24242 `t=delete` auth with an `x` tag
+  naming the blob, `204` on success. See **Delete** below.
 - Events carrying `imeta` tags are rejected (`invalid: ...`) unless they name local, stored blobs.
 
 **Placement.** The front Worker (`worker.ts`) serves the media routes itself, with `blossom-effect`'s handler over
 R2 (`media/R2Adapter.ts`), so a 32 MiB upload never runs inside the relay object. The object answers only
 authorization, in exactly one internal call per media request: `POST /__internal/media/authorize` (internal marker
-required; the Worker 404s the path from outside) with `{verb: "get"|"upload", pubkey?, authTag?, authCreatedAt?}`.
+required; the Worker 404s the path from outside) with `{verb: "get"|"upload"|"delete", pubkey?, authTag?,
+authCreatedAt?, tokenId?}`.
 It applies the gate the public path did (open import → 503, tenant not bindable → 404, both sent to the client as
 they are), then admission (`{ok: false, kind: "denied", status: 403, ...}`) and, for an upload, one slot of the
-30-per-minute key limit (`{ok: false, kind: "rate", ...}` → 429); otherwise `{ok: true, role}`. Any other answer is
+30-per-minute key limit (`{ok: false, kind: "rate", ...}` → 429), or, for a delete, consumption of the one-time token
+(a reused one is `{ok: false, kind: "denied", status: 401, ...}`); otherwise `{ok: true, role}`. Any other answer is
 a 503. Upload bytes one Worker isolate buffers at once are capped by `MEDIA_UPLOAD_BUDGET_BYTES` (default 96 MiB, each upload
 charged twice its size, so one full 32 MiB upload at a time;
-over it → 429). Rollback: `MEDIA_VIA_OBJECT=true` forwards media to the object, which serves it as before; without
-the flag the object answers its media routes 404.
+over it → 429). Rollback: `MEDIA_VIA_OBJECT=true` forwards media to the object, which serves it as before (it has no
+delete: a `DELETE` there answers 400, and its uploads write no uploader markers); without the flag the object answers
+its media routes 404.
+
+**Delete (BUD-12).** Every upload through the Worker, a re-upload of stored bytes included, writes an uploader marker
+`_uploads/<sha256>/<tenant>/<pubkey>` (an empty R2 object) before the bytes. Who may delete is policy:
+
+- the uploader (a marker under this tenant) removes their own marker;
+- otherwise the owner or an admin of the tenant takes the blob down, removing every marker of this tenant;
+- a token with the signed tag `["purge", "true"]` (owner or admin only) is a hard purge: no `_trash/` copy, and an
+  earlier trashed copy is removed too. The owner's purge removes every tenant's markers, because `RELAY_OWNER_PUBKEY`
+  is deployment-wide; an admin's stays in its tenant;
+- anyone else gets 403 `not allowed by server policy`; a banned or non-member key gets 403 `relay membership required`.
+
+The bytes are shared by every tenant, so they are removed only when no marker remains under any tenant. Otherwise a
+delete moves them to `_trash/<sha256>.<ext>` (with their metadata plus `trashed`); **expiring `_trash/` needs an R2
+lifecycle rule on the bucket (for example 30 days), which is the owner's configuration and is not set by this repo.**
+Blobs uploaded before markers existed, or through the rollback path, have none: only a takedown removes them.
+Tokens are one-time: the object keeps each used delete token's id in `media_delete_tokens` until `created_at + 3600`.
+There is no lock: an upload racing a delete always wins (the upload writes its marker first and re-checks its bytes;
+the delete re-lists the markers after moving the bytes and puts them back if one appeared), and an upload never
+answers 409.
+
+What delete does not do: it does not remove events that reference the blob (they show broken media; use NIP-09 or a
+9005 for that); it does not reach browser caches, which may keep a blob for a year (`Cache-Control: private,
+max-age=31536000, immutable`); reads are not checked against markers, so a blob another tenant still holds stays
+readable by hash on every tenant; neither the markers nor the bytes are in the nightly backup.
 
 Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than
 Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored
-original, and the descriptor omits `thumb`); no upload records (uploader markers come with BUD-12 delete);
+original, and the descriptor omits `thumb`); uploader markers keep the key and time but no event id (Buzz's
+upload records keep one);
 Permissive (pre-NIP-FI) auth rules only.
 
 ## Relay allowlist (members only)

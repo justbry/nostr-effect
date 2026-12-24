@@ -19,8 +19,10 @@
     "./server/fetch": "./src/server/fetch.ts",
     "./server/hooks": "./src/server/Hooks.ts",
     "./server/budget": "./src/server/budget.ts",
+    "./server/delete": "./src/server/delete.ts",
     "./store": "./src/store/BlobStore.ts",
     "./store/index": "./src/store/BlobIndex.ts",
+    "./store/keys": "./src/store/keys.ts",
     "./store/memory": "./src/store/memory.ts",
     "./testing": "./src/store/contract.ts"
   },

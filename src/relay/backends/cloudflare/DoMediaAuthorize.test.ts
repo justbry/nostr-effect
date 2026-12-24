@@ -94,7 +94,11 @@ describe("media authorize: the gate", () => {
 
   test("a malformed question is a 400, never an answer", async () => {
     const made = makeRelay()
-    expect((await authorize(made.relay, { verb: "delete" })).status).toBe(400)
+    expect((await authorize(made.relay, { verb: "mirror" })).status).toBe(400)
+    // delete needs the token id (64 hex) and its created_at
+    expect((await authorize(made.relay, { verb: "delete", pubkey: pk(memberSk), authCreatedAt: now() })).status).toBe(400)
+    expect((await authorize(made.relay, { verb: "delete", pubkey: pk(memberSk), tokenId: "x", authCreatedAt: now() })).status).toBe(400)
+    expect((await authorize(made.relay, { verb: "delete", pubkey: pk(memberSk), tokenId: "a".repeat(64) })).status).toBe(400)
     expect((await authorize(made.relay, { verb: "get", pubkey: "ABC" })).status).toBe(400)
     const res = await made.relay.fetch(
       new Request(`https://${HOST}${MEDIA_AUTHORIZE_PATH}`, { method: "POST", headers: { [INTERNAL_HEADER]: "admission" }, body: "{" })
@@ -151,6 +155,75 @@ describe("media authorize: the upload rate limit", () => {
     for (let i = 0; i < UPLOAD_RATE_LIMIT; i++) {
       expect(await answer(made.relay, { verb: "upload", pubkey: pk(ownerSk) })).toEqual({ ok: true, role: "owner" })
     }
+  })
+})
+
+describe("media authorize: delete (BUD-12)", () => {
+  const del = (pubkey: string, tokenId: string, authCreatedAt = now()) => ({ verb: "delete", pubkey, tokenId, authCreatedAt })
+  const tokenRows = (made: MadeRelay) => made.sql.exec("SELECT id, keep_until FROM media_delete_tokens ORDER BY id").toArray()
+
+  test("a token is one-time: the second use is a 401 denial", async () => {
+    const made = makeRelay()
+    const id = "a".repeat(64)
+    const createdAt = now()
+    expect(await answer(made.relay, del(pk(memberSk), id, createdAt))).toEqual({ ok: true, role: "open" })
+    expect(await answer(made.relay, del(pk(memberSk), id, createdAt))).toEqual({
+      ok: false,
+      kind: "denied",
+      status: 401,
+      message: "delete token already used",
+    })
+    // kept until created_at + 3600, the end of the proof window
+    expect(tokenRows(made)).toEqual([{ id, keep_until: createdAt + 3600 }])
+  })
+
+  test("a far-future created_at cannot pin a row past now + 5 s + 3600 s", async () => {
+    const made = makeRelay()
+    const at = now()
+    await answer(made.relay, del(pk(memberSk), "b".repeat(64), at + 10 * 365 * 86400))
+    const [row] = tokenRows(made) as Array<{ keep_until: number }>
+    expect(row!.keep_until).toBeGreaterThanOrEqual(at + 5 + 3600)
+    expect(row!.keep_until).toBeLessThanOrEqual(at + 5 + 3600 + 2)
+  })
+
+  test("expired ids are pruned on the next delete question", async () => {
+    const made = makeRelay()
+    made.sql.exec("INSERT INTO media_delete_tokens (id, keep_until) VALUES (?, ?)", "c".repeat(64), now() - 1)
+    await answer(made.relay, del(pk(memberSk), "d".repeat(64)))
+    expect(tokenRows(made).map((r) => r.id)).toEqual(["d".repeat(64)])
+  })
+
+  test("a refused signer's token is not consumed; get and upload never record one", async () => {
+    const made = makeRelay(ENFORCED)
+    const id = "e".repeat(64)
+    expect(await answer(made.relay, del(pk(outsiderSk), id))).toEqual(DENIED)
+    await answer(made.relay, { verb: "upload", pubkey: pk(ownerSk), tokenId: "f".repeat(64), authCreatedAt: now() })
+    expect(tokenRows(made)).toEqual([])
+    await command(made.relay, ownerSk, 9030, [["p", pk(outsiderSk)]])
+    expect(await answer(made.relay, del(pk(outsiderSk), id))).toEqual({ ok: true, role: "member" })
+  })
+
+  test("membership enforced: owner, admin and member roles", async () => {
+    const made = makeRelay(ENFORCED)
+    await command(made.relay, ownerSk, 9030, [["p", pk(adminSk)], ["role", "admin"]])
+    await command(made.relay, ownerSk, 9030, [["p", pk(memberSk)]])
+    expect(await answer(made.relay, del(pk(ownerSk), "1".repeat(64)))).toEqual({ ok: true, role: "owner" })
+    expect(await answer(made.relay, del(pk(adminSk), "2".repeat(64)))).toEqual({ ok: true, role: "admin" })
+    expect(await answer(made.relay, del(pk(memberSk), "3".repeat(64)))).toEqual({ ok: true, role: "member" })
+  })
+
+  test("membership off: the owner still has its role (an open relay stores no admins)", async () => {
+    const made = makeRelay({ RELAY_OWNER_PUBKEY: pk(ownerSk) })
+    expect(await answer(made.relay, del(pk(ownerSk), "1".repeat(64)))).toEqual({ ok: true, role: "owner" })
+    expect(await answer(made.relay, del(pk(outsiderSk), "3".repeat(64)))).toEqual({ ok: true, role: "open" })
+    // a get still answers "open" for everyone on an open relay, as before
+    expect(await answer(made.relay, { verb: "get", pubkey: pk(ownerSk) })).toEqual({ ok: true, role: "open" })
+  })
+
+  test("a banned uploader cannot delete", async () => {
+    const made = makeRelay({ RELAY_OWNER_PUBKEY: pk(ownerSk) })
+    await command(made.relay, ownerSk, KIND_BAN, [["p", pk(memberSk)]])
+    expect(await answer(made.relay, del(pk(memberSk), "4".repeat(64)))).toEqual(DENIED)
   })
 })
 

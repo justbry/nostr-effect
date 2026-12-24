@@ -18,6 +18,7 @@ import { withSharedOverlay } from "./DoSharedProjections.js"
 import { createDoNip29Host, pGatedFilterDenied, type DoNip29Host, type ThreadRef } from "./DoNip29Host.js"
 import { BuzzTimestampModule, bridgeAnswer } from "./DoBuzzWire.js"
 import { bridgeDmExisted, bridgeOkMessage } from "./DoDirectMessageWire.js"
+import { FUTURE_SKEW_SECS, PROOF_WINDOW_SECS } from "blossom-effect/auth"
 import {
   handleMediaRequest,
   UploadLimiter,
@@ -323,6 +324,7 @@ export class NostrRelayDO implements DurableObject {
     )
     this.sql.exec("CREATE TABLE IF NOT EXISTS tenant_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
     this.sql.exec("CREATE TABLE IF NOT EXISTS nip98_seen (id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)")
+    this.sql.exec("CREATE TABLE IF NOT EXISTS media_delete_tokens (id TEXT PRIMARY KEY, keep_until INTEGER NOT NULL)")
     const storedTenant = this.sql
       .exec<{ v: string }>("SELECT v FROM tenant_meta WHERE k = 'tenant'")
       .toArray()[0]?.v
@@ -1339,23 +1341,41 @@ export class NostrRelayDO implements DurableObject {
       return refused(new Response("not found", { status: 404 }))
     }
     await this.ensureBackupAlarm()
-    let body: { verb?: unknown; pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown }
+    let body: { verb?: unknown; pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown; tokenId?: unknown }
     try {
       body = (await request.json()) as typeof body
     } catch {
       return this.jsonResponse({ error: "invalid JSON" }, 400)
     }
-    const { verb, pubkey, authTag, authCreatedAt } = body
-    if (verb !== "get" && verb !== "upload") return this.jsonResponse({ error: "verb must be get or upload" }, 400)
+    const { verb, pubkey, authTag, authCreatedAt, tokenId } = body
+    if (verb !== "get" && verb !== "upload" && verb !== "delete") {
+      return this.jsonResponse({ error: "verb must be get, upload or delete" }, 400)
+    }
     if (pubkey === undefined) return this.jsonResponse({ ok: true, role: "open" })
     if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) {
       return this.jsonResponse({ error: "pubkey must be 64 lowercase hex" }, 400)
+    }
+    if (verb === "delete" && (typeof tokenId !== "string" || !/^[0-9a-f]{64}$/.test(tokenId))) {
+      return this.jsonResponse({ error: "tokenId must be 64 lowercase hex" }, 400)
+    }
+    if (verb === "delete" && typeof authCreatedAt !== "number") {
+      return this.jsonResponse({ error: "authCreatedAt is required" }, 400)
     }
     const tag = typeof authTag === "string" ? authTag : null
     const createdAt = typeof authCreatedAt === "number" ? authCreatedAt : undefined
     const admitted = this.admission(pubkey, { tag, createdAt })
     if (!admitted.ok) {
       return this.jsonResponse({ ok: false, kind: "denied", status: 403, message: "relay membership required" })
+    }
+    if (verb === "delete") {
+      // BUD-12 delete tokens are one-time. Only an admitted signer's token is
+      // consumed, so a refused delete can be retried once the signer is let in.
+      if (!this.consumeDeleteToken(tokenId as string, createdAt as number)) {
+        return this.jsonResponse({ ok: false, kind: "denied", status: 401, message: "delete token already used" })
+      }
+      // Takedown depends on the role even on an open relay (owner, stored admins).
+      const role = this.membership.roleOf(pubkey) ?? (this.membership.enforced ? "member" : "open")
+      return this.jsonResponse({ ok: true, role })
     }
     if (verb === "upload") {
       try {
@@ -1367,6 +1387,20 @@ export class NostrRelayDO implements DurableObject {
     }
     const role = this.membership.enforced ? (this.membership.roleOf(pubkey) ?? "member") : "open"
     return this.jsonResponse({ ok: true, role })
+  }
+
+  /**
+   * Record a BUD-12 delete token's id; false if it was already used. A token
+   * is accepted only until `created_at + 3600` (PROOF_WINDOW_SECS), so its id is
+   * kept until then and no longer, whatever its `expiration`. Expired ids are
+   * pruned on each call.
+   */
+  consumeDeleteToken(id: string, createdAt: number, nowSec = Math.floor(Date.now() / 1000)): boolean {
+    this.sql.exec("DELETE FROM media_delete_tokens WHERE keep_until < ?", nowSec)
+    if (this.sql.exec("SELECT 1 FROM media_delete_tokens WHERE id = ?", id).toArray().length > 0) return false
+    const keepUntil = Math.min(createdAt, nowSec + FUTURE_SKEW_SECS) + PROOF_WINDOW_SECS
+    this.sql.exec("INSERT INTO media_delete_tokens (id, keep_until) VALUES (?, ?)", id, keepUntil)
+    return true
   }
 
   /** POST /__internal/admission: `{pubkey, authTag?, authCreatedAt?}` answers an {@link Admission}. */

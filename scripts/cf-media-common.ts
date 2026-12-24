@@ -83,16 +83,17 @@ export const newKey = (): Key => {
 const now = (): number => Math.floor(Date.now() / 1000)
 
 /** `Authorization: Nostr <base64>` for a kind 24242 token scoped to `sha256`. */
-export const blossomAuth = (key: Key, verb: "upload" | "get", sha256: string): string => {
+export const blossomAuth = (key: Key, verb: "upload" | "get" | "delete", sha256: string, extra: string[][] = []): string => {
   const event = finalizeEvent(
     {
       kind: 24242,
       created_at: now(),
-      content: verb === "upload" ? "Upload blob" : "Get blob",
+      content: verb === "upload" ? "Upload blob" : verb === "get" ? "Get blob" : "Delete blob",
       tags: [
         ["t", verb],
         ["x", sha256],
         ["expiration", String(now() + 600)],
+        ...extra,
       ],
     },
     key.sk

@@ -24,13 +24,13 @@ const BODY = new TextEncoder().encode("hello media")
 const sha256 = async (bytes: Uint8Array): Promise<string> =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), (b) => b.toString(16).padStart(2, "0")).join("")
 
-const token = (verb: "get" | "upload", sha: string, key: Uint8Array = memberSk): string => {
+const token = (verb: "get" | "upload" | "delete", sha: string, key: Uint8Array = memberSk, extra: string[][] = []): string => {
   const event = finalizeEvent(
     {
       kind: 24242,
       created_at: now(),
       content: verb,
-      tags: [["t", verb], ["x", sha], ["expiration", String(now() + 55)], ["server", HOST]],
+      tags: [["t", verb], ["x", sha], ["expiration", String(now() + 55)], ["server", HOST], ...extra],
     },
     key
   )
@@ -125,7 +125,8 @@ describe("Worker media: exactly one object call per request, to the authorize pa
     expectCors(res)
     expect(await res.json()).toMatchObject({ sha256: await sha256(BODY), size: BODY.byteLength })
     expectOneAuthorize(w.seen, "upload", pk(memberSk))
-    expect(w.bucket.calls).toEqual(["head", "put"])
+    // The uploader marker, then the blob if absent, then one head for a racing delete.
+    expect(w.bucket.calls).toEqual(["put", "head", "put", "head"])
   })
 
   test("the NIP-OA tag and the proof's created_at ride along", async () => {
@@ -277,7 +278,7 @@ describe("Worker media end to end, with real relay objects", () => {
     expect(await refused.json()).toEqual({ error: "relay membership required" })
     expect(bucket.store.size).toBe(0)
     expect((await worker.fetch(await put(ownerSk), w.env)).status).toBe(200)
-    expect(bucket.store.size).toBe(1)
+    expect([...bucket.store.keys()].filter((k) => !k.startsWith("_uploads/"))).toHaveLength(1)
   })
 
   test("an open import: the object's 503 reaches the client, unmarked, with CORS", async () => {
@@ -303,5 +304,69 @@ describe("Worker media end to end, with real relay objects", () => {
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThanOrEqual(59)
     // reads are not limited
     expect((await worker.fetch(await read("GET"), w.env)).status).toBe(200)
+  })
+})
+
+describe("Worker media: BUD-12 delete, with real relay objects", () => {
+  const del = async (authorization: string, path?: string): Promise<Request> =>
+    new Request(`https://${HOST}${path ?? `/${await sha256(BODY)}`}`, { method: "DELETE", headers: { authorization } })
+
+  test("the uploader deletes once: 204, one authorize call, bytes in _trash/; the same token again is 401", async () => {
+    const bucket = fakeBucket()
+    const w = makeWorld({ MEDIA: bucket })
+    expect((await worker.fetch(await put(), w.env)).status).toBe(200)
+    const sha = await sha256(BODY)
+    const tok = token("delete", sha)
+    const res = await worker.fetch(await del(tok), w.env)
+    expect(res.status).toBe(204)
+    expectCors(res)
+    expect([...bucket.store.keys()]).toEqual([`_trash/${sha}.bin`])
+    expect(w.seen.map((s) => new URL(s.request.url).pathname)).toEqual([MEDIA_AUTHORIZE_PATH, MEDIA_AUTHORIZE_PATH])
+    const again = await worker.fetch(await del(tok), w.env)
+    expect(again.status).toBe(401)
+    expect(await again.json()).toEqual({ error: "delete token already used" })
+    expect((await worker.fetch(await read("GET"), w.env)).status).toBe(404)
+  })
+
+  test("membership enforced: another member is refused 403, the owner takes it down, an outsider is 403", async () => {
+    const bucket = fakeBucket()
+    const w = makeWorld({ MEDIA: bucket }, { REQUIRE_RELAY_MEMBERSHIP: "true", RELAY_OWNER_PUBKEY: pk(ownerSk) })
+    const sha = await sha256(BODY)
+    expect((await worker.fetch(await put(ownerSk), w.env)).status).toBe(200)
+    // The owner adds a member who did not upload this blob.
+    const add = await worker.fetch(
+      new Request(`https://${HOST}/events`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pubkey": pk(ownerSk) },
+        body: JSON.stringify(finalizeEvent({ kind: 9030, created_at: now(), tags: [["p", pk(memberSk)]], content: "" }, ownerSk)),
+      }),
+      w.env
+    )
+    expect(((await add.json()) as { accepted?: boolean }).accepted).toBe(true)
+    const outsider = await worker.fetch(await del(token("delete", sha, outsiderSk)), w.env)
+    expect(outsider.status).toBe(403)
+    expect(await outsider.json()).toEqual({ error: "relay membership required" })
+    const member = await worker.fetch(await del(token("delete", sha, memberSk)), w.env)
+    expect(member.status).toBe(403)
+    expect(await member.json()).toEqual({ error: "not allowed by server policy" })
+    const purge = await worker.fetch(await del(token("delete", sha, ownerSk, [["purge", "true"]]), `/media/${sha}.bin`), w.env)
+    expect(purge.status).toBe(204)
+    expect([...bucket.store.keys()]).toEqual([])
+  })
+
+  test("the CORS preflight names DELETE", async () => {
+    const w = makeWorld({ MEDIA: fakeBucket() })
+    const res = await worker.fetch(new Request(`https://${HOST}/${"a".repeat(64)}`, { method: "OPTIONS" }), w.env)
+    expect(res.status).toBe(204)
+    expect(res.headers.get("access-control-allow-methods")).toContain("DELETE")
+  })
+
+  test("MEDIA_VIA_OBJECT=true: a DELETE goes to the object, which has no delete route", async () => {
+    const bucket = fakeBucket()
+    const w = makeWorld({ MEDIA: bucket, MEDIA_VIA_OBJECT: "true" }, { MEDIA: bucket, MEDIA_VIA_OBJECT: "true" })
+    expect((await worker.fetch(await put(), w.env)).status).toBe(200)
+    const res = await worker.fetch(await del(token("delete", await sha256(BODY))), w.env)
+    expect(res.status).toBe(400)
+    expect(bucket.store.size).toBe(1)
   })
 })

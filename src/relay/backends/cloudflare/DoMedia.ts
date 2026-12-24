@@ -41,6 +41,7 @@ export interface MediaBucket {
     value: ArrayBuffer | ArrayBufferView,
     options?: { customMetadata?: Record<string, string> }
   ): Promise<unknown>
+  delete(key: string): Promise<void>
   list(options?: { prefix?: string; limit?: number }): Promise<{ objects: ReadonlyArray<{ key: string }> }>
 }
 

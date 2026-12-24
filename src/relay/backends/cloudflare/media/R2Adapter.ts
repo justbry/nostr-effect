@@ -3,7 +3,7 @@
  *
  * One R2 call per store call, the same calls the object's stage 1 handler made
  * (DoMedia.ts): `head`, `get` (with `range` for a Range request), `put` with the
- * metadata as `customMetadata`, and `list({ prefix, limit })`. Every rejection
+ * metadata as `customMetadata`, `delete`, and `list({ prefix, limit })`. Every rejection
  * becomes a `StoreError`.
  */
 import { Effect, Layer } from "effect"
@@ -27,6 +27,7 @@ export const makeR2BlobStore = (bucket: MediaBucket): BlobStore => ({
       Effect.map((o) => (o === null ? undefined : { ...headOf(o), body: o.body }))
     ),
   put: (key, bytes, meta) => call(() => bucket.put(key, bytes, { customMetadata: meta })).pipe(Effect.asVoid),
+  delete: (key) => call(() => bucket.delete(key)),
   list: (prefix, limit) =>
     call(() => bucket.list({ prefix, limit })).pipe(Effect.map((listed) => listed.objects.map((o) => o.key))),
 })

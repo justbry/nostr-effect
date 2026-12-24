@@ -4,7 +4,8 @@
  * blob and metadata are written atomically.
  *
  * Methods mirror what the stage 1 handler called on the R2 bucket, one for one,
- * so the Worker path makes the same storage calls the object made.
+ * so the Worker path makes the same storage calls the object made. `delete`
+ * came with BUD-12 delete (stage 3).
  */
 import { Context, Data, type Effect } from "effect"
 
@@ -29,6 +30,8 @@ export interface BlobStore {
   readonly head: (key: string) => Effect.Effect<StoredHead | undefined, StoreError>
   readonly get: (key: string, range?: ByteRange) => Effect.Effect<StoredBody | undefined, StoreError>
   readonly put: (key: string, bytes: Uint8Array, meta: Record<string, string>) => Effect.Effect<void, StoreError>
+  /** Remove `key`; removing a missing key succeeds. */
+  readonly delete: (key: string) => Effect.Effect<void, StoreError>
   /** Keys starting with `prefix`, at most `limit`, in key order. */
   readonly list: (prefix: string, limit: number) => Effect.Effect<ReadonlyArray<string>, StoreError>
 }

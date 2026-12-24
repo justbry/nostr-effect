@@ -10,7 +10,7 @@ import { verifyEventSignature, type BlossomAuthEvent } from "./event.js"
 
 export { verifyEventSignature, verifySchnorr, type BlossomAuthEvent } from "./event.js"
 
-export type AuthVerb = "upload" | "get"
+export type AuthVerb = "upload" | "get" | "delete"
 
 export const PROOF_WINDOW_SECS = 3600
 export const FUTURE_SKEW_SECS = 5
