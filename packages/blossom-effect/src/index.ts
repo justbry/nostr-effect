@@ -22,6 +22,7 @@ export {
   disallowed,
   invalidImage,
   invalidVideo,
+  locationForbidden,
   metadataForbidden,
   tooLarge,
   unauthorized,
@@ -64,6 +65,15 @@ export {
   mediaBasesFromRelayUrls,
   parseMediaPath,
 } from "./paths.js"
+export {
+  METADATA_MODES,
+  atLeast,
+  effectiveMode,
+  isMetadataMode,
+  metadataTag,
+  requestedMode,
+  type MetadataMode,
+} from "./metadata.js"
 export { MAX_RANGE_CHUNK, parseByteRange } from "./range.js"
 export { readBounded, sha256Hex } from "./body.js"
 export { blobHeaders, descriptorFrom, type BlobDescriptor } from "./descriptor.js"
@@ -108,3 +118,4 @@ export {
 } from "./server/budget.js"
 export { UnconfiguredStorage, makeHandler, type HandlerOptions } from "./server/handler.js"
 export { toFetchHandler } from "./server/fetch.js"
+export { sanitize, type SanitizeOptions, type Sanitized } from "./sanitize/index.js"

@@ -152,6 +152,13 @@ export interface Env {
    * per request (media/hooks.ts, MEDIA_AUTHORIZE_PATH).
    */
   MEDIA_VIA_OBJECT?: string
+  /**
+   * Most metadata a tenant's uploads may keep: "strip" (default; Buzz's 422),
+   * "keep" (all but location) or "keep-gps"; one value, or "host=mode,*=mode".
+   * Read by the Worker's media path (media/metadataPolicy.ts). The object's
+   * rollback path ignores it and always strips.
+   */
+  MEDIA_METADATA?: string
   /** Bytes of upload bodies one Worker isolate buffers at once. Default: blossom-effect's DEFAULT_UPLOAD_BUDGET_BYTES. */
   MEDIA_UPLOAD_BUDGET_BYTES?: string
   /** "true" limits the relay to its members (RELAY_OWNER_PUBKEY plus those it adds). Default off. */

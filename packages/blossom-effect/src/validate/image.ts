@@ -7,6 +7,7 @@ import { BUZZ_LIMITS } from "./file.js"
 import { validateGif } from "./gif.js"
 import { validateJpeg } from "./jpeg.js"
 import { validatePng } from "./png.js"
+import type { MetadataMode } from "../metadata.js"
 import type { Sniffed } from "./sniff.js"
 import { validateWebp } from "./webp.js"
 
@@ -22,23 +23,24 @@ export const MAX_PIXELS = 25_000_000
 export const validateImage = (
   bytes: Uint8Array,
   kind: Sniffed,
-  maxBytes: number
+  maxBytes: number,
+  mode: MetadataMode = "strip"
 ): { sniffed: Sniffed; dim: string } => {
   if (!IMAGE_MIMES.has(kind.mime)) throw disallowed(kind.mime)
   const cap = Math.min(maxBytes, kind.mime === "image/gif" ? BUZZ_LIMITS.gif : BUZZ_LIMITS.image)
   if (bytes.length > cap) throw tooLarge()
   switch (kind.mime) {
     case "image/jpeg":
-      validateJpeg(bytes)
+      validateJpeg(bytes, mode)
       break
     case "image/png":
-      validatePng(bytes)
+      validatePng(bytes, mode)
       break
     case "image/webp":
-      validateWebp(bytes)
+      validateWebp(bytes, mode)
       break
     default:
-      validateGif(bytes)
+      validateGif(bytes, mode)
   }
   const size = imageSize(bytes, kind.mime)
   if (size === undefined) throw invalidImage()

@@ -27,7 +27,8 @@ import { Effect, Layer } from "effect"
 import { extractBlossomAuth, verifyBlossomAuthEvent, verifyGetScope, type BlossomAuthEvent } from "../auth/token.js"
 import { readBounded, sha256Hex } from "../body.js"
 import { blobHeaders, descriptorFrom, type BlobDescriptor } from "../descriptor.js"
-import { MediaError, RateLimitedError, tooLarge, unauthorized } from "../errors.js"
+import { invalidMetadataTag, MediaError, RateLimitedError, tooLarge, unauthorized } from "../errors.js"
+import { effectiveMode, requestedMode, type MetadataMode } from "../metadata.js"
 import { hasHex64, isDeleteRoute, isMediaRoute, parseDeletePath, parseMediaPath } from "../paths.js"
 import { MAX_RANGE_CHUNK, parseByteRange } from "../range.js"
 import { BlobIndex } from "../store/BlobIndex.js"
@@ -57,6 +58,12 @@ export interface HandlerOptions {
    * BlobIndex are never touched, so `UnconfiguredStorage` may provide them.
    */
   readonly unconfigured?: boolean
+  /**
+   * The most metadata a tenant's uploads may keep (../metadata.ts). Omitted
+   * means `strip` everywhere: Buzz's rule, every image or video with metadata
+   * is 422.
+   */
+  readonly metadataAllowed?: (tenant: string) => MetadataMode
 }
 
 type Failure = MediaError | StoreError | GateResponse
@@ -167,6 +174,11 @@ const storeUpload = (
     const claimed = request.headers.get("x-sha-256") ?? undefined
     if (!hasHex64(claimed)) return yield* Effect.fail(unauthorized())
     if (!auth.tags.some((t) => t[0] === "x" && t[1] === claimed)) return yield* Effect.fail(unauthorized())
+    // Stage 4: the token may ask to keep metadata; the tenant caps it. A bad
+    // tag is refused before the body is read.
+    const requested = requestedMode(auth.tags)
+    if (requested === undefined) return yield* Effect.fail(invalidMetadataTag())
+    const mode = effectiveMode(requested, opts.metadataAllowed?.(tenant) ?? "strip")
 
     // Refuse early on a declared oversize body, then enforce the cap while reading.
     const declared = Number(request.headers.get("content-length") ?? "")
@@ -177,7 +189,7 @@ const storeUpload = (
     const actual = yield* attemptPromise(() => sha256Hex(bytes))
     if (actual !== claimed) return yield* Effect.fail(unauthorized())
 
-    const { sniffed, extra } = yield* attempt(() => classify(bytes, url.pathname === "/media/upload", opts.maxBytes))
+    const { sniffed, extra } = yield* attempt(() => classify(bytes, url.pathname === "/media/upload", opts.maxBytes, mode))
     const key = `${actual}.${sniffed.ext}`
     const meta: Record<string, string> = {
       mime: sniffed.mime,

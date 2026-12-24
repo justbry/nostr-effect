@@ -24,7 +24,8 @@ import {
   type AuthorizeInput,
   type Authorized,
 } from "../src/server/Hooks.js"
-import { jpeg, PDF, png } from "./fixtures/media.js"
+import { cameraJpeg, jpeg, PDF, png } from "./fixtures/media.js"
+import { sanitize } from "../src/sanitize/index.js"
 
 const HOST = "relay.test"
 const BASE = `https://${HOST}`
@@ -97,7 +98,13 @@ interface Harness {
 }
 
 const harness = (
-  opts: { script?: Script; budget?: UploadBudget; unconfigured?: boolean; storeOverride?: Partial<BlobStore> } = {}
+  opts: {
+    script?: Script
+    budget?: UploadBudget
+    unconfigured?: boolean
+    storeOverride?: Partial<BlobStore>
+    metadataAllowed?: HandlerOptions["metadataAllowed"]
+  } = {}
 ): Harness => {
   const mem = makeMemoryStore()
   const log: Array<string | AuthorizeInput> = []
@@ -139,6 +146,7 @@ const harness = (
     tenant: (url) => url.host,
     ...(opts.budget === undefined ? {} : { budget: opts.budget }),
     ...(opts.unconfigured ? { unconfigured: true } : {}),
+    ...(opts.metadataAllowed === undefined ? {} : { metadataAllowed: opts.metadataAllowed }),
   }
   return Object.assign(h, {
     mem,
@@ -849,5 +857,74 @@ describe("delete: races and budget (no lock)", () => {
     release()
     expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
     expect(budget.inFlight).toBe(0)
+  })
+})
+
+// =============================================================================
+// Metadata modes (stage 4)
+// =============================================================================
+
+describe("metadata: the token asks, the tenant caps", () => {
+  const putMeta = (bytes: Uint8Array, extra: string[][]): Request => {
+    const sha = shaOf(bytes)
+    return new Request(`${BASE}/upload`, {
+      method: "PUT",
+      headers: { authorization: token([["t", "upload"], ["x", sha], exp, ...extra]), "x-sha-256": sha },
+      body: bytes,
+    })
+  }
+  const CAMERA = cameraJpeg()
+  const CAMERA_GPS = cameraJpeg({ gps: true })
+
+  test("unset: strip everywhere, a keep tag changes nothing (Buzz's 422)", async () => {
+    const h = harness()
+    for (const extra of [[], [["metadata", "keep"]], [["metadata", "keep-gps"]]]) {
+      const res = await h.fetch(putMeta(CAMERA, extra))
+      expect(res.status).toBe(422)
+      expect(await body(res)).toEqual({ error: "metadata forbidden" })
+    }
+  })
+
+  test("tenant allows keep: a keep upload keeps camera metadata; GPS is refused; no tag is still strip", async () => {
+    const h = harness({ metadataAllowed: () => "keep" })
+    expect((await h.fetch(putMeta(CAMERA, [["metadata", "keep"]]))).status).toBe(200)
+    expect(h.mem.entries.get(`${shaOf(CAMERA)}.jpg`)?.bytes).toEqual(CAMERA)
+    const gps = await h.fetch(putMeta(CAMERA_GPS, [["metadata", "keep"]]))
+    expect(gps.status).toBe(422)
+    expect(await body(gps)).toEqual({ error: "location metadata forbidden" })
+    // asking for more than the tenant allows is strip, so 422 as today
+    expect((await h.fetch(putMeta(CAMERA_GPS, [["metadata", "keep-gps"]]))).status).toBe(422)
+    expect((await h.fetch(putMeta(cameraJpeg({ orientation: 1, le: true }), []))).status).toBe(422)
+  })
+
+  test("tenant allows keep-gps: a keep-gps upload keeps location", async () => {
+    const h = harness({ metadataAllowed: () => "keep-gps" })
+    expect((await h.fetch(putMeta(CAMERA_GPS, [["metadata", "keep-gps"]]))).status).toBe(200)
+  })
+
+  test("the sanitizer's keep output is accepted under keep", async () => {
+    const h = harness({ metadataAllowed: () => "keep" })
+    const out = await Effect.runPromise(sanitize(CAMERA_GPS, { mode: "keep" }))
+    expect(out.kind).toBe("clean")
+    if (out.kind !== "clean") return
+    expect(out.originalSha256).toBe(shaOf(CAMERA_GPS))
+    expect((await h.fetch(putMeta(out.bytes, [["metadata", "keep"]]))).status).toBe(200)
+  })
+
+  test("a repeated or unknown metadata tag is 400 before the body is read; storage untouched", async () => {
+    const h = harness({ metadataAllowed: () => "keep-gps" })
+    for (const extra of [[["metadata", "keep"], ["metadata", "keep"]], [["metadata", "everything"]], [["metadata"]], [["metadata", "keep", "2"]]]) {
+      const res = await h.fetch(putMeta(CAMERA, extra))
+      expect(res.status, JSON.stringify(extra)).toBe(400)
+      expect(await body(res)).toEqual({ error: "invalid metadata tag" })
+    }
+    expect(h.mem.snapshot()).toEqual([])
+  })
+
+  test("the tenant is passed to the policy", async () => {
+    const seen: string[] = []
+    const h = harness({ metadataAllowed: (tenant) => (seen.push(tenant), "strip") })
+    await h.fetch(putMeta(CAMERA, [["metadata", "keep"]]))
+    expect(seen).toEqual([HOST])
   })
 })
