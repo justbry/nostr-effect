@@ -5,10 +5,12 @@
  *   `ALPH`, `ANIM`, `ANMF`), clears the VP8X ICC, EXIF and XMP flags, keeps
  *   only `ALPH`/`VP8 `/`VP8L` inside each ANMF frame, and rewrites the lengths
  *   and the RIFF size.
- * - `keep` keeps every chunk and blanks location in `EXIF` and XMP chunks
- *   (`XMP `, and the `XMP\0` and `_PMX` some writers use; top level and
- *   inside frames) in place; one that is malformed or cannot be
- *   blanked is dropped and its VP8X flag cleared when no such chunk remains.
+ * - `keep` keeps an allow-list: the image chunks, `ICCP`, and `EXIF` and
+ *   `XMP ` with location blanked in place (top level; inside an ANMF frame
+ *   only `ALPH`, `VP8 `, `VP8L`, `EXIF` and `XMP `). A metadata chunk that is
+ *   malformed or cannot be blanked is dropped, and so is every other chunk
+ *   (`C2PA`, `XMP\0`, `_PMX`, `exif`, `LIST`, ...); the VP8X EXIF/XMP flag is
+ *   cleared when no such chunk remains.
  * - `keep-gps` changes nothing.
  *
  * All modes drop bytes past the RIFF size.
@@ -21,6 +23,8 @@ import { concat, type SanitizedImage } from "./jpeg.js"
 
 const TOP_IMAGE = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"])
 const FRAME_IMAGE = new Set(["ALPH", "VP8 ", "VP8L"])
+/** What `keep` keeps as is; EXIF and XMP are cleaned. */
+const TOP_KEEP = new Set([...TOP_IMAGE, "ICCP"])
 
 interface Chunk {
   readonly kind: string
@@ -60,21 +64,31 @@ const riff = (list: ReadonlyArray<Chunk>): Uint8Array => {
 }
 
 /** The metadata block a chunk type holds, if any (shared with ../validate/webp.ts). */
-export const webpMetaBlock = (kind: string): BlockKind | undefined =>
-  kind === "EXIF" ? "exif" : kind === "XMP " || kind === "XMP\0" || kind === "_PMX" ? "xmp" : undefined
+export const webpMetaBlock = (kind: string): BlockKind | undefined => (kind === "EXIF" ? "exif" : kind === "XMP " ? "xmp" : undefined)
 
-/** A clean metadata chunk, or undefined to drop it. */
-const cleanMeta = (c: Chunk): Chunk | undefined => {
-  const block = webpMetaBlock(c.kind)
-  if (block === undefined) return c
-  const clean = blankBlock(block, c.data)
+/**
+ * What `keep` does with a chunk (shared with ../validate/webp.ts): `keep`
+ * it, clean its `block`, or `drop` it. `frame`: inside an ANMF frame.
+ */
+export const webpKeepChunk = (kind: string, frame: boolean): "keep" | "drop" | BlockKind => {
+  const block = webpMetaBlock(kind)
+  if (block !== undefined) return block
+  return (frame ? FRAME_IMAGE : TOP_KEEP).has(kind) ? "keep" : "drop"
+}
+
+/** A clean chunk under `keep`, or undefined to drop it. */
+const cleanMeta = (c: Chunk, frame: boolean): Chunk | undefined => {
+  const keep = webpKeepChunk(c.kind, frame)
+  if (keep === "keep") return c
+  if (keep === "drop") return undefined
+  const clean = blankBlock(keep, c.data)
   return clean === undefined ? undefined : { kind: c.kind, data: clean }
 }
 
 const cleanFrame = (frame: Chunk, mode: MetadataMode): Chunk => {
   if (frame.data.length < 16) throw invalidImage()
   const inner = chunks(frame.data, 16)
-  const kept = mode === "strip" ? inner.filter((c) => FRAME_IMAGE.has(c.kind)) : inner.flatMap((c) => cleanMeta(c) ?? [])
+  const kept = mode === "strip" ? inner.filter((c) => FRAME_IMAGE.has(c.kind)) : inner.flatMap((c) => cleanMeta(c, true) ?? [])
   return { kind: "ANMF", data: concat([frame.data.subarray(0, 16), ...kept.map(encode)]) }
 }
 
@@ -101,7 +115,7 @@ export const sanitizeWebp = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
         return c.kind === "ANMF" ? cleanFrame(c, mode) : c
       })
   } else {
-    out = list.flatMap((c) => (c.kind === "ANMF" ? [cleanFrame(c, mode)] : (cleanMeta(c) ?? [])))
+    out = list.flatMap((c) => (c.kind === "ANMF" ? [cleanFrame(c, mode)] : (cleanMeta(c, false) ?? [])))
     // A dropped EXIF or XMP chunk takes its VP8X flag with it when no other remains.
     const gone = (block: BlockKind): boolean =>
       list.some((c) => webpMetaBlock(c.kind) === block) && !out.some((c) => webpMetaBlock(c.kind) === block)

@@ -6,12 +6,21 @@
  */
 import { ascii, be16, be32, byteAt, startsWith } from "../validate/bytes.js"
 import { type Box, KEEP_HANDLERS, LOCATION_KEY, readBoxes, scanMetadata, trackHandler } from "../validate/mp4.js"
-import { XMP_EXT_SIG, XMP_SIG, PHOTOSHOP_SIG } from "../sanitize/exif.js"
-import { assembleExt, extChunk, type ExtChunk } from "../sanitize/jpeg.js"
-import { hexBlock, pngText } from "../sanitize/png.js"
-import { GIF_XMP_APP, skipSubBlocks } from "../sanitize/gif.js"
+import { blockHasLocation, type BlockKind, commentHasLocation, keepSegment, thumbHasLocation } from "../sanitize/exif.js"
+import { assembleExt, extChunk, extValid, type ExtChunk } from "../sanitize/jpeg.js"
+import { hexBlock, pngKeepChunk, pngText } from "../sanitize/png.js"
+import { GIF_KEEP_APPS, GIF_XMP_APP, gifTextHasLocation, gifXmpHasLocation, skipSubBlocks } from "../sanitize/gif.js"
+import { webpKeepChunk } from "../sanitize/webp.js"
 import { makeReader, type ReadBlock } from "./blocks.js"
-import { add, type Ctx, isoCoordinate, type MetadataCategory, text } from "./items.js"
+import { add, checked, type Ctx, isoCoordinate, type MetadataCategory, text } from "./items.js"
+
+/** Read a metadata block, then check it as the relay's `keep` check does. */
+const readChecked = (ctx: Ctx, kind: BlockKind, data: Uint8Array, source: string, depth: number): void =>
+  checked(ctx, source, () => read(ctx, kind, data, source, depth), () => blockHasLocation(kind, data))
+
+/** A carrier `keep` refuses and drops unread: it may hold location. */
+const unchecked = (ctx: Ctx, source: string, what: string): void =>
+  add(ctx, "location", source, "Metadata that may hold location (not checked)", what)
 
 // =============================================================================
 // JPEG
@@ -57,21 +66,24 @@ const jpegSegments = (ctx: Ctx, b: Uint8Array, source: string, depth: number): v
       return
     }
     const p = b.subarray(i + 2, end)
+    const seg = keepSegment(marker, p)
     if (marker === 0xda) inScan = true
-    else if (marker === 0xe1 && ascii(p, 0, 5) === "Exif\0") read(ctx, "exif", p, `${prefix}EXIF`, depth)
-    else if (marker === 0xe1 && ascii(p, 0, XMP_SIG.length) === XMP_SIG) read(ctx, "xmp", p.subarray(XMP_SIG.length), `${prefix}XMP`, depth)
-    else if (marker === 0xe1 && ascii(p, 0, XMP_EXT_SIG.length) === XMP_EXT_SIG) {
+    else if (seg.kind === "block") {
+      const label = seg.block === "exif" ? "EXIF" : seg.block === "xmp" ? "XMP" : "Photoshop"
+      readChecked(ctx, seg.block, p.subarray(seg.at), `${prefix}${label}`, depth)
+    } else if (seg.kind === "ext") {
       const chunk = extChunk(b, i + 2, end)
       if (chunk !== undefined) ext.push(chunk)
+      else unchecked(ctx, `${prefix}Extended XMP`, "malformed chunk")
     } else if (marker === 0xe2 && ascii(p, 0, 12) === "ICC_PROFILE\0") icc.push(p.subarray(14))
     else if (marker === 0xe2 && ascii(p, 0, 4) === "MPF\0") add(ctx, "other", `${prefix}JPEG`, "Extra pictures (MPF: depth or HDR maps)")
-    else if (marker === 0xed && ascii(p, 0, PHOTOSHOP_SIG.length) === PHOTOSHOP_SIG) read(ctx, "photoshop", p.subarray(PHOTOSHOP_SIG.length), `${prefix}Photoshop`, depth)
-    else if (marker === 0xfe) add(ctx, "description", `${prefix}JPEG`, "Comment", text(p))
-    else if (marker === 0xe0 && ascii(p, 0, 5) === "JFXX\0") add(ctx, "thumbnail", `${prefix}JFIF`, "Thumbnail", `${p.length} bytes`)
-    else if (marker >= 0xe1 && marker <= 0xef && marker !== 0xee) {
-      const sig = text(p.subarray(0, 32)).split("\0")[0] ?? ""
-      add(ctx, "other", `${prefix}JPEG`, `APP${marker - 0xe0} segment`, sig)
-    }
+    else if (seg.kind === "comment") add(ctx, commentHasLocation(p) ? "location" : "description", `${prefix}JPEG`, "Comment", text(p))
+    else if (seg.kind === "thumb") {
+      add(ctx, "thumbnail", `${prefix}JFIF`, "Thumbnail", `${p.length} bytes`)
+      const has = thumbHasLocation(p.subarray(seg.at))
+      if (has !== false) add(ctx, "location", `${prefix}JFIF`, has ? "Location in the thumbnail" : "Metadata that may hold location (not checked)")
+    } else if (marker === 0xe0 && ascii(p, 0, 5) === "JFXX\0") add(ctx, "thumbnail", `${prefix}JFIF`, "Thumbnail", `${p.length} bytes`)
+    else if (seg.kind === "unknown") unchecked(ctx, `${prefix}JPEG`, seg.what)
     i = end
   }
   if (icc.length > 0) {
@@ -84,7 +96,8 @@ const jpegSegments = (ctx: Ctx, b: Uint8Array, source: string, depth: number): v
     read(ctx, "icc", all, `${prefix}JPEG`, depth)
   }
   if (ext.length > 0) {
-    for (const packet of assembleExt(b, ext).values()) read(ctx, "xmp", packet, `${prefix}Extended XMP`, depth)
+    if (!extValid(ext)) unchecked(ctx, `${prefix}Extended XMP`, "packets that cannot be reassembled")
+    else for (const packet of assembleExt(b, ext).values()) readChecked(ctx, "xmp", packet, `${prefix}Extended XMP`, depth)
   }
 }
 
@@ -117,17 +130,21 @@ const png = (ctx: Ctx, b: Uint8Array): void => {
       return
     }
     const data = b.subarray(start, end)
-    if (kind === "eXIf") read(ctx, "exif", data, "EXIF", 0)
-    else if (kind === "iCCP") add(ctx, "colour-profile", "PNG", "Colour profile", text(data))
+    const keep = pngKeepChunk(kind, data)
+    if (keep.kind === "block") readChecked(ctx, keep.block, data, "EXIF", 0)
+    else if (keep.kind === "drop") {
+      if (kind === "iCCP" || kind === "sPLT") add(ctx, "location", "PNG", kind === "iCCP" ? "Colour profile" : "Palette", text(data))
+      else unchecked(ctx, "PNG", kind)
+    } else if (kind === "iCCP") add(ctx, "colour-profile", "PNG", "Colour profile", text(data))
     else if (kind === "tIME" && len === 7) {
       const two = (k: number): string => String(byteAt(data, k)).padStart(2, "0")
       add(ctx, "date", "PNG", "Date modified", `${be16(data, 0)}-${two(2)}-${two(3)} ${two(4)}:${two(5)}:${two(6)}`)
-    } else if (kind === "tEXt" || kind === "zTXt" || kind === "iTXt") {
+    } else if (keep.kind === "text") {
       const carrier = pngText(kind, data)
       const nul = data.indexOf(0)
       const key = nul > 0 ? ascii(data, 0, nul) : ""
-      if (carrier.kind === "plain") read(ctx, carrier.block, data.subarray(carrier.start, carrier.end), "PNG XMP", 0)
-      else if (carrier.kind === "hex") read(ctx, carrier.block, hexBlock(data, carrier), `PNG ${key}`, 0)
+      if (carrier.kind === "plain") readChecked(ctx, carrier.block, data.subarray(carrier.start, carrier.end), "PNG XMP", 0)
+      else if (carrier.kind === "hex") readChecked(ctx, carrier.block, hexBlock(data, carrier), `PNG ${key}`, 0)
       else if (carrier.kind === "opaque") add(ctx, "location", "PNG text", "Compressed metadata this reader cannot check", key)
       else {
         let value: string | undefined
@@ -138,7 +155,8 @@ const png = (ctx: Ctx, b: Uint8Array): void => {
           if (translated >= 0) value = text(data.subarray(translated + 1))
         } else value = "(compressed)"
         const known = PNG_TEXT[key.toLowerCase()]
-        add(ctx, known?.[0] ?? "other", "PNG text", known?.[1] ?? key, value)
+        const category = carrier.kind === "location" ? "location" : (known?.[0] ?? "other")
+        add(ctx, category, "PNG text", known?.[1] ?? key, value)
       }
     } else if (kind === "IEND") return
     i = end + 4
@@ -161,10 +179,12 @@ const webpChunks = (ctx: Ctx, b: Uint8Array, from: number, to: number, frame: bo
       return
     }
     const data = b.subarray(start, end)
-    if (kind === "EXIF") read(ctx, "exif", data, frame ? "WebP frame EXIF" : "EXIF", 0)
-    else if (kind === "XMP ") read(ctx, "xmp", data, frame ? "WebP frame XMP" : "XMP", 0)
-    else if (kind === "ICCP") read(ctx, "icc", data, "WebP", 0)
+    const keep = webpKeepChunk(kind, frame)
+    if (kind === "EXIF") readChecked(ctx, "exif", data, frame ? "WebP frame EXIF" : "EXIF", 0)
+    else if (kind === "XMP ") readChecked(ctx, "xmp", data, frame ? "WebP frame XMP" : "XMP", 0)
+    else if (kind === "ICCP" && !frame) read(ctx, "icc", data, "WebP", 0)
     else if (kind === "ANMF" && !frame && len >= 16) webpChunks(ctx, b, start + 16, end, true)
+    else if (keep === "drop") unchecked(ctx, frame ? "WebP frame" : "WebP", kind)
     i = end + (len & 1)
   }
 }
@@ -195,11 +215,14 @@ const gif = (ctx: Ctx, b: Uint8Array): void => {
           out += ascii(b, k + 1, k + 1 + n)
           k += 1 + n
         }
-        add(ctx, "description", "GIF", "Comment", out)
+        add(ctx, gifTextHasLocation(b, body, end) ? "location" : "description", "GIF", "Comment", out)
+      } else if (label === 0x01) {
+        if (gifTextHasLocation(b, body, end)) add(ctx, "location", "GIF", "Plain text")
       } else if (label === 0xff && byteAt(b, body) === 11) {
         const app = ascii(b, body + 1, body + 12)
-        if (app === GIF_XMP_APP) read(ctx, "xmp", b.subarray(body + 12, end), "XMP", 0)
-        else if (app !== "NETSCAPE2.0" && app !== "ANIMEXTS1.0") add(ctx, "other", "GIF", "Application data", app)
+        const data = body + 12
+        if (app === GIF_XMP_APP) checked(ctx, "XMP", () => read(ctx, "xmp", b.subarray(data, end), "XMP", 0), () => gifXmpHasLocation(b, data, end))
+        else if (!GIF_KEEP_APPS.has(app)) unchecked(ctx, "GIF", app)
       }
       i = end
     } else {

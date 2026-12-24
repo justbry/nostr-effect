@@ -1,16 +1,18 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
-import { blockHasLocation } from "../sanitize/exif.js"
-import { assembleExt, extChunk, extValid, hidesMetadata, segmentBlock, type ExtChunk } from "../sanitize/jpeg.js"
+import { blockHasLocation, commentHasLocation, keepSegment, thumbHasLocation } from "../sanitize/exif.js"
+import { assembleExt, extChunk, extValid, type ExtChunk } from "../sanitize/jpeg.js"
 import { xmpHasLocation } from "../sanitize/xmp.js"
 import { ascii, be16, byteAt, startsWith } from "./bytes.js"
 
 /**
  * JPEG. `strip`: only canonical JFIF/Adobe colour headers; no EXIF, XMP,
- * comments or trailing bytes. `keep` and `keep-gps`: any APPn and COM segment
- * (still length-checked); `keep` refuses location in EXIF, XMP, extended XMP
- * and Photoshop/IPTC segments, and refuses (metadata forbidden) a malformed
- * one or an unrecognised segment that carries an EXIF/XMP signature. Bytes after EOI are refused in every mode.
+ * comments or trailing bytes. `keep-gps`: any APPn and COM segment (still
+ * length-checked). `keep`: only the allow-list of `keepSegment`
+ * (../sanitize/exif.ts); it refuses location in EXIF, XMP, extended XMP,
+ * Photoshop/IPTC, a comment or a JFXX thumbnail, and refuses (metadata
+ * forbidden) a malformed block or any APPn segment outside the allow-list.
+ * Bytes after EOI are refused in every mode.
  */
 export const validateJpeg = (bytes: Uint8Array, mode: MetadataMode = "strip"): void => {
   if (!startsWith(bytes, [0xff, 0xd8])) throw invalidImage()
@@ -45,16 +47,23 @@ export const validateJpeg = (bytes: Uint8Array, mode: MetadataMode = "strip"): v
     const end = i + len
     if (end > bytes.length) throw invalidImage()
     if (mode !== "strip") {
-      if (mode === "keep" && ((marker >= 0xe0 && marker <= 0xef) || marker === 0xfe)) {
-        const block = segmentBlock(marker, bytes.subarray(i + 2, end))
-        if (block === "ext") {
+      if (mode === "keep") {
+        const payload = bytes.subarray(i + 2, end)
+        const seg = keepSegment(marker, payload)
+        if (seg.kind === "ext") {
           const chunk = extChunk(bytes, i + 2, end)
           if (chunk === undefined) throw metadataForbidden()
           ext.push(chunk)
-        } else if (typeof block === "object") {
-          if (blockHasLocation(block.kind, bytes.subarray(i + 2 + block.at, end))) throw locationForbidden()
-        } else if (hidesMetadata(bytes.subarray(i + 2, end))) {
+        } else if (seg.kind === "block") {
+          if (blockHasLocation(seg.block, payload.subarray(seg.at))) throw locationForbidden()
+        } else if (seg.kind === "unknown") {
           throw metadataForbidden()
+        } else if (seg.kind === "comment") {
+          if (commentHasLocation(payload)) throw locationForbidden()
+        } else if (seg.kind === "thumb") {
+          const has = thumbHasLocation(payload.subarray(seg.at))
+          if (has === undefined) throw metadataForbidden()
+          if (has) throw locationForbidden()
         }
       }
     } else if (marker === 0xe0) {

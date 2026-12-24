@@ -173,10 +173,11 @@ describe("JPEG carriers", () => {
       '<rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="40,26.769N"/></rdf:RDF><?xpacket end="w"?>'
     )
     expectFixed("jpeg", jpegWith(F.jpegApp(0xe1, packet)), GPS_LATITUDE)
-    // Without location it is kept as is.
+    // Not the standard Adobe header: outside the keep allow-list, so refused and
+    // dropped even without location.
     const clean = jpegWith(F.jpegApp(0xe1, F.xmpPacket()))
-    expect(outcome(() => validateJpeg(clean, "keep"))).toBe("ok")
-    expect(sanitizeJpeg(clean, "keep").bytes).toEqual(clean)
+    expect(outcome(() => validateJpeg(clean, "keep"))).not.toBe("ok")
+    expect(sanitizeJpeg(clean, "keep").bytes).toEqual(jpegWith())
   })
 
   test("5: XMP-looking text in another segment fails closed", () => {

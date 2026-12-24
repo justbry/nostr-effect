@@ -10,8 +10,12 @@
  *
  * - `strip` drops comment, plain-text and unknown extensions, and every
  *   application extension but a canonical NETSCAPE2.0/ANIMEXTS1.0 loop block.
- * - `keep` keeps them and blanks location in an XMP extension; when blanking
- *   would change the sub-block walk or leaves location, the extension goes.
+ * - `keep` keeps an allow-list: the NETSCAPE2.0/ANIMEXTS1.0 loop extension,
+ *   the XMP extension with location blanked (when blanking would change the
+ *   sub-block walk or leaves location, the extension goes), and comment and
+ *   plain-text extensions whose text names no place or position
+ *   (`gifTextHasLocation`). Every other application extension (C2PA_GIF, an
+ *   XMP one under another name, ...) goes.
  * - `keep-gps` changes nothing but what every mode refuses.
  *
  * All modes drop unknown extension labels (refused in every mode) and bytes
@@ -21,9 +25,12 @@ import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, byteAt } from "../validate/bytes.js"
 import { concat, removeRanges, type SanitizedImage } from "./jpeg.js"
-import { blankXmpLocation, xmpHasLocation } from "./xmp.js"
+import { blankXmpLocation, textHasLocation, xmpHasLocation } from "./xmp.js"
 
 export const GIF_XMP_APP = "XMP DataXMP"
+
+/** Application extensions `keep` keeps (the XMP one cleaned). */
+export const GIF_KEEP_APPS = new Set(["NETSCAPE2.0", "ANIMEXTS1.0", GIF_XMP_APP])
 
 /** End (exclusive) of the sub-block chain starting at `at`; throws invalidImage when truncated. */
 export const skipSubBlocks = (bytes: Uint8Array, at: number): number => {
@@ -48,6 +55,14 @@ const deblock = (bytes: Uint8Array, at: number, end: number): Uint8Array => {
     i += 1 + len
   }
   return concat(parts)
+}
+
+/** Whether a comment or plain-text extension's sub-blocks `[at, end)` name a place or position. */
+export const gifTextHasLocation = (bytes: Uint8Array, at: number, end: number): boolean => {
+  const text = deblock(bytes, at, end)
+  let s = ""
+  for (let i = 0; i < text.length; i += 8192) s += String.fromCharCode(...text.subarray(i, i + 8192))
+  return textHasLocation(s)
 }
 
 const MAGIC_TRAILER = [0x01, ...Array.from({ length: 256 }, (_, k) => 0xff - k), 0x00]
@@ -132,9 +147,11 @@ export const sanitizeGif = (bytes: Uint8Array, mode: MetadataMode): SanitizedIma
           const clean = cleanGifXmp(bytes, body + 12, end)
           if (clean === undefined) drops.push([start, end])
           else edits.push([body + 12, clean])
+        } else if (mode === "keep" && !GIF_KEEP_APPS.has(app)) {
+          drops.push([start, end])
         }
       } else if ((label === 0xfe || label === 0x01) && mode !== "strip") {
-        // kept
+        if (mode === "keep" && gifTextHasLocation(bytes, body, end)) drops.push([start, end])
       } else {
         drops.push([start, end])
       }

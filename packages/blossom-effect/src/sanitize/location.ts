@@ -10,8 +10,11 @@
  *   blocks that hold them, and an embedded thumbnail that carries any of
  *   them (its EXIF block goes whole). Bytes after the image's end (a Motion
  *   Photo's video) go too.
- * - Everything else stays: camera, dates, software, author, colour profile,
- *   orientation. Blanking is in place, so the file keeps its layout.
+ * - Everything else the format's allow-list parses stays: camera, dates,
+ *   software, author, colour profile, orientation. Blanking is in place, so
+ *   the file keeps its layout. Metadata outside the allow-list (vendor APPn
+ *   segments, MPF, C2PA/JUMBF, unknown PNG and WebP chunks, compressed PNG
+ *   text) goes whole: it cannot be checked for location.
  * - The result is checked: it must pass the relay's own `keep` validator.
  *   A block that cannot be cleaned is dropped whole, never half-cleaned.
  *

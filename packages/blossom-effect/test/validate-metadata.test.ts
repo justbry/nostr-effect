@@ -34,7 +34,7 @@ const INVALID: [number, string] = [422, "invalid image"]
 describe("metadata corpus", () => {
   test.each(F.metadataCorpus())("%s: strip refuses, keep decides on location, keep-gps accepts", (_name, bytes, located) => {
     expect(outcome(() => image(bytes, "strip"))).toEqual(META)
-    expect(outcome(() => image(bytes, "keep"))).toEqual(located ? LOCATION : "ok")
+    expect(outcome(() => image(bytes, "keep"))).toEqual(located === "unchecked" ? META : located ? LOCATION : "ok")
     expect(outcome(() => image(bytes, "keep-gps"))).toBe("ok")
   })
 
@@ -160,13 +160,16 @@ describe("XMP, IPTC and PNG text", () => {
 })
 
 describe("refuse when unsure (keep)", () => {
-  test("an unrecognised APPn with a hidden EXIF or XMP signature is refused; a plain one is not", () => {
+  test("an APPn outside the keep allow-list is refused, signature or not; a plain comment is not", () => {
     const hidden = F.jpeg({ before: [F.jpegApp(0xe4, F.bytes("vendor\0", F.exifBlock(F.tiff({ gps: F.GPS_FIELDS }))))] })
     expect(outcome(() => image(hidden, "keep"))).toEqual(META)
     expect(outcome(() => image(hidden, "keep-gps"))).toBe("ok")
     const xmp = F.jpeg({ before: [F.jpegApp(0xe1, F.bytes("XMP\0", F.xmpPacket()))] })
     expect(outcome(() => image(xmp, "keep"))).toEqual(META)
-    const plain = F.jpeg({ before: [F.jpegApp(0xeb, "vendor data"), F.JPEG_COMMENT] })
+    const vendor = F.jpeg({ before: [F.jpegApp(0xeb, "vendor data")] })
+    expect(outcome(() => image(vendor, "keep"))).toEqual(META)
+    expect(outcome(() => image(vendor, "keep-gps"))).toBe("ok")
+    const plain = F.jpeg({ before: [F.JFIF_APP0, F.JPEG_ADOBE, F.JPEG_COMMENT] })
     expect(outcome(() => image(plain, "keep"))).toBe("ok")
   })
 

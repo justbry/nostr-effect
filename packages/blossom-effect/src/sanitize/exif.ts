@@ -10,11 +10,16 @@
  *   (0x8649) in any IFD that carries location; an embedded JPEG thumbnail
  *   (0x0201 offset, 0x0202 length) that carries location or metadata this
  *   check cannot read. The walk covers the IFD0 -> IFD1 chain and the Exif
- *   (0x8769), Interop (0xA005) and SubIFDs (0x014A) pointers. Both byte orders.
- *   A pointer (GPSInfo, Exif, Interop) that is not one LONG/IFD value, or a
- *   SubIFDs entry that is not LONG/IFD, is malformed: other readers honour the
- *   declared type and would find a different IFD than this walk.
- *   MakerNote (0x927C) is opaque vendor data and is accepted as is for now.
+ *   (0x8769), Interop (0xA005), GlobalParameters (0x0190) and SubIFDs
+ *   (0x014A) pointers. Both byte orders. A pointer (GPSInfo, Exif, Interop,
+ *   GlobalParameters) that is not one LONG/IFD value, a SubIFDs entry that is
+ *   not LONG/IFD, or a thumbnail offset/length that is not one LONG is
+ *   malformed: other readers honour the declared type and would find a
+ *   different IFD than this walk. So is a sub-directory exiftool reads that
+ *   this walk does not (UNCHECKED_TAGS: KodakIFD, KDC_IFD, ProfileIFD,
+ *   Hasselblad's nested EXIF 0xC51B, JUMBF 0xCD41, AFCP IPTC 0x8568, ...),
+ *   any other entry of type IFD, and a XiaomiSettings JSON (0x9999) that names
+ *   a place. MakerNote (0x927C) is opaque vendor data and is accepted as is.
  * - IPTC: a non-blank record-2 location dataset: 2:26/2:27 content location,
  *   2:90 City, 2:92 Sub-location, 2:95 Province/State, 2:100/2:101 Country.
  * - Photoshop: resource 0x0404 (IPTC), 0x0422 (EXIF) or 0x0424 (XMP) that does.
@@ -26,14 +31,15 @@
  * whole EXIF block is dropped instead.
  *
  * Every read is bounds-checked; every IFD walk is cycle-guarded and capped at
- * 16 IFDs; nesting is capped at depth 4; and one call scans at most 256 blocks
+ * 16 IFDs, and a pointer list that would queue more is malformed before it is
+ * queued (a SubIFDs entry of 200,000 values costs nothing); nesting is capped at depth 4; and one call scans at most 256 blocks
  * and 4x its input in bytes (each distinct range once, memoized), so a block
  * that points at itself many times cannot fan out. A block over budget is
  * malformed: refused under `keep`, dropped by the sanitizer.
  */
 import { metadataForbidden } from "../errors.js"
 import { ascii, be16, be32, byteAt, startsWith } from "../validate/bytes.js"
-import { blankXmpLocation, xmpHasLocation } from "./xmp.js"
+import { blankXmpLocation, textHasLocation, xmpHasLocation } from "./xmp.js"
 
 /**
  * A metadata block: `tiff` is a bare TIFF header and IFDs; `exif` is the same
@@ -53,55 +59,67 @@ export const XMP_SIG = "http://ns.adobe.com/xap/1.0/\0"
 export const XMP_EXT_SIG = "http://ns.adobe.com/xmp/extension/\0"
 export const PHOTOSHOP_SIG = "Photoshop 3.0\0"
 
-/** Whether `payload` starts with `Exif\0` in any letter case (as exiftool matches it). */
+/** Whether `payload` starts with `Exif\0` in any letter case (as exiftool matches it in PNG and WebP blocks). */
 const isExifSig = (payload: Uint8Array, at = 0): boolean => ascii(payload, at, at + 5).toLowerCase() === "exif\0"
 
-/** Starts of a bare XMP packet (no Adobe namespace header), lower case. */
-const BARE_XMP = ["<?xpacket", "<x:xmpmeta", "<rdf:rdf"]
-
 /**
- * The metadata block a JPEG segment payload carries and where it starts, or
- * "ext" for an extended-XMP chunk. An APP1 holding a bare XMP packet (no
- * Adobe header) is XMP from its first byte.
+ * What `keep` does with a JPEG segment: an allow-list. `plain` holds no
+ * metadata that can carry location (JFIF, JFXX palette/RGB thumbnail, ICC
+ * profile, Adobe colour); `block` is a metadata block parsed and cleaned
+ * (`Exif\0` APP1, standard Adobe XMP APP1, `Photoshop 3.0` APP13); `ext` an
+ * extended-XMP chunk; `comment` a COM segment (free text, scanned for
+ * location words); `thumb` a JFXX JPEG thumbnail (checked, never edited).
+ * Everything else (`unknown`: APP1 with another header, MPF, FPXR, GoPro
+ * APP6, Ducky APP12, JUMBF/C2PA APP11, an old Photoshop APP13, ...) is
+ * refused by the `keep` check and dropped by the sanitizer: it is not parsed,
+ * so it cannot be shown to be free of location. Markers that are not APPn or
+ * COM are image data (`plain`).
  */
-export const segmentBlock = (
-  marker: number,
-  payload: Uint8Array
-): { readonly kind: BlockKind; readonly at: number } | "ext" | undefined => {
-  if (marker === 0xe1) {
-    if (isExifSig(payload)) return { kind: "exif", at: 0 }
-    if (ascii(payload, 0, XMP_SIG.length) === XMP_SIG) return { kind: "xmp", at: XMP_SIG.length }
-    if (ascii(payload, 0, XMP_EXT_SIG.length) === XMP_EXT_SIG) return "ext"
-    const head = ascii(payload, 0, 16).toLowerCase()
-    if (BARE_XMP.some((sig) => head.startsWith(sig))) return { kind: "xmp", at: 0 }
-  } else if (marker === 0xed && ascii(payload, 0, PHOTOSHOP_SIG.length) === PHOTOSHOP_SIG) {
-    return { kind: "photoshop", at: PHOTOSHOP_SIG.length }
+export type KeepSegment =
+  | { readonly kind: "plain" }
+  | { readonly kind: "block"; readonly block: BlockKind; readonly at: number }
+  | { readonly kind: "ext" }
+  | { readonly kind: "comment" }
+  | { readonly kind: "thumb"; readonly at: number }
+  | { readonly kind: "unknown"; readonly what: string }
+
+const PLAIN: KeepSegment = { kind: "plain" }
+
+export const keepSegment = (marker: number, payload: Uint8Array): KeepSegment => {
+  if (marker === 0xfe) return { kind: "comment" }
+  if (marker < 0xe0 || marker > 0xef) return PLAIN
+  switch (marker) {
+    case 0xe0: {
+      const sig = ascii(payload, 0, 5)
+      if (sig === "JFIF\0") return PLAIN
+      if (sig === "JFXX\0") {
+        const code = byteAt(payload, 5)
+        if (code === 0x10) return { kind: "thumb", at: 6 }
+        if (code === 0x11 || code === 0x13) return PLAIN
+      }
+      break
+    }
+    case 0xe1:
+      if (ascii(payload, 0, 5) === "Exif\0") return { kind: "block", block: "exif", at: 0 }
+      if (ascii(payload, 0, XMP_SIG.length) === XMP_SIG) return { kind: "block", block: "xmp", at: XMP_SIG.length }
+      if (ascii(payload, 0, XMP_EXT_SIG.length) === XMP_EXT_SIG) return { kind: "ext" }
+      break
+    case 0xe2:
+      if (ascii(payload, 0, 12) === "ICC_PROFILE\0") return PLAIN
+      break
+    case 0xed:
+      if (ascii(payload, 0, PHOTOSHOP_SIG.length) === PHOTOSHOP_SIG) return { kind: "block", block: "photoshop", at: PHOTOSHOP_SIG.length }
+      break
+    case 0xee:
+      if (ascii(payload, 0, 5) === "Adobe") return PLAIN
+      break
   }
-  return undefined
+  const sig = ascii(payload, 0, Math.min(payload.length, 32)).split("\0")[0] ?? ""
+  return { kind: "unknown", what: `APP${marker - 0xe0} ${sig.replace(/[^\x20-\x7e]/g, "")}`.trim() }
 }
 
-/** Lower case: the check ignores letter case. */
-const HIDDEN_SIGNATURES = [
-  "exif\0",
-  "http://ns.adobe.com/xap/1.0/",
-  "http://ns.adobe.com/xmp/extension/",
-  "x:xmpmeta",
-  "<?xpacket",
-  "<rdf:rdf",
-  "<exif:",
-  PHOTOSHOP_SIG.toLowerCase(),
-]
-
-/**
- * Under `keep`, "refuse when unsure": a segment `segmentBlock` does not
- * recognise is accepted only when it carries no EXIF, XMP or Photoshop
- * signature anywhere, in any letter case (one that does could hide location
- * the check never sees).
- */
-export const hidesMetadata = (payload: Uint8Array): boolean => {
-  const text = ascii(payload, 0, payload.length).toLowerCase()
-  return HIDDEN_SIGNATURES.some((sig) => text.includes(sig))
-}
+/** Whether a COM segment's text names a place or a position. */
+export const commentHasLocation = (payload: Uint8Array): boolean => textHasLocation(ascii(payload, 0, payload.length))
 
 /** Bytes per value of each TIFF field type (1..13); unknown types are 0. */
 export const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
@@ -177,6 +195,21 @@ export const readIfd = (t: Tiff, off: number): { entries: Entry[]; next: number 
 /** A pointer entry holds IFD offsets: type LONG (4) or IFD (13). */
 const isPointerType = (e: Entry): boolean => e.type === 4 || e.type === 13
 
+/** Pointers to one IFD that the walk follows: Exif, Interop, GlobalParameters (GPSInfo is blanked, not walked). */
+const IFD_POINTERS = new Set([0x8769, 0xa005, 0x0190])
+
+/**
+ * Tags exiftool reads as a sub-directory that this walk does not parse
+ * (KodakIFD, KDC_IFD, ProfileIFD, Leaf, Hasselblad's nested EXIF, JUMBF,
+ * AFCP IPTC, DNG private and raw data, SEAL, image source data, ...). Under
+ * `keep` a block that has one is malformed: it could hold a GPS IFD or place
+ * names this check never sees. So is any other entry of type IFD (13).
+ */
+const UNCHECKED_TAGS = new Set([
+  0x4748, 0x8290, 0x8568, 0x8606, 0x888a, 0x935c, 0xc519, 0xc51b, 0xc634, 0xc68c, 0xc6f5, 0xc7d5, 0xcd41, 0xcd44, 0xcd47,
+  0xcea1, 0xfe00,
+])
+
 /**
  * `lenient` (orientation only) keeps the old reading of an oddly typed
  * pointer instead of calling the block malformed, so `strip` results do not
@@ -190,6 +223,12 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
   let orientation = 1
   const seen = new Set<number>()
   const queue: number[] = []
+  // Every queued IFD is visited, and a visit past MAX_IFDS or to an IFD seen
+  // before is malformed: so is a queue that would need one (in both modes).
+  const enqueue = (off: number): boolean => {
+    queue.push(off)
+    return seen.size + queue.length <= MAX_IFDS
+  }
   const first = u32(t, 4)
   if (first !== 0) queue.push(first)
   while (queue.length > 0) {
@@ -201,10 +240,15 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
     let thumbAt: number | undefined
     let thumbLen: number | undefined
     for (const e of ifd.entries) {
-      if (!lenient && (e.tag === 0x8825 || e.tag === 0x8769 || e.tag === 0xa005) && (!isPointerType(e) || e.count !== 1)) {
-        return undefined
+      if (!lenient) {
+        if ((e.tag === 0x8825 || IFD_POINTERS.has(e.tag)) && (!isPointerType(e) || e.count !== 1)) return undefined
+        if (e.tag === 0x014a && !isPointerType(e)) return undefined
+        if ((e.tag === 0x0201 || e.tag === 0x0202) && (e.type !== 4 || e.count !== 1)) return undefined
+        if (UNCHECKED_TAGS.has(e.tag)) return undefined
+        if (e.type === 13 && e.tag !== 0x8825 && e.tag !== 0x014a && !IFD_POINTERS.has(e.tag)) return undefined
+        // XiaomiSettings: JSON text, refused when it names a place or position.
+        if (e.tag === 0x9999 && textHasLocation(ascii(b, e.valueStart, e.valueEnd))) return undefined
       }
-      if (!lenient && e.tag === 0x014a && !isPointerType(e)) return undefined
       if (e.tag === 0x8825) {
         const gpsOff = u32(t, e.at + 8)
         const gps = readIfd(t, gpsOff)
@@ -213,9 +257,10 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
           fills.push([gpsOff, gpsOff + 2 + 12 * gps.entries.length, 0])
           for (const g of gps.entries) if (g.valueStart !== g.at + 8) fills.push([g.valueStart, g.valueEnd, 0])
         }
-      } else if (e.tag === 0x8769 || e.tag === 0xa005) {
-        queue.push(u32(t, e.at + 8))
+      } else if (e.tag === 0x8769 || e.tag === 0xa005 || (!lenient && e.tag === 0x0190)) {
+        if (!enqueue(u32(t, e.at + 8))) return undefined
       } else if (e.tag === 0x014a && (e.type === 4 || e.type === 13)) {
+        if (seen.size + queue.length + e.count > MAX_IFDS) return undefined
         for (let k = 0; k < e.count; k++) queue.push(u32(t, e.valueStart + 4 * k))
       } else if (off === first && e.tag === 0x0112 && e.type === 3 && e.count === 1) {
         const v = u16(t, e.at + 8)
@@ -234,18 +279,20 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
       if (thumbAt + thumbLen > b.length) return undefined
       nested.push({ kind: "thumb", start: thumbAt, end: thumbAt + thumbLen })
     }
-    if (ifd.next !== 0) queue.push(ifd.next)
+    if (ifd.next !== 0 && !enqueue(ifd.next)) return undefined
   }
   return { fills, nested, orientation }
 }
 
 /**
- * An embedded JPEG thumbnail: its metadata segments up to the first scan. An
- * extended-XMP chunk or an unrecognised segment with a metadata signature is
- * malformed here (refuse when unsure).
+ * An embedded JPEG thumbnail: its metadata segments up to the first scan,
+ * under the same allow-list as the image (`keepSegment`). An extended-XMP
+ * chunk, a JFXX thumbnail or a segment outside the allow-list is malformed
+ * here; a comment that names a place is location.
  */
 const scanThumb = (b: Uint8Array): Scan | undefined => {
   if (!startsWith(b, [0xff, 0xd8])) return undefined
+  const fills: Array<readonly [number, number, number]> = []
   const nested: Nested[] = []
   let i = 2
   for (;;) {
@@ -254,19 +301,18 @@ const scanThumb = (b: Uint8Array): Scan | undefined => {
     if (i >= b.length) return undefined
     const marker = byteAt(b, i)
     i++
-    if (marker === 0xd9 || marker === 0xda) return { fills: [], nested }
+    if (marker === 0xd9 || marker === 0xda) return { fills, nested }
     if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue
     if (i + 2 > b.length) return undefined
     const len = be16(b, i)
     const end = i + len
     if (len < 2 || end > b.length) return undefined
-    if ((marker >= 0xe0 && marker <= 0xef) || marker === 0xfe) {
-      const payload = b.subarray(i + 2, end)
-      const block = segmentBlock(marker, payload)
-      if (block === "ext") return undefined
-      if (typeof block === "object") nested.push({ kind: block.kind, start: i + 2 + block.at, end })
-      else if (hidesMetadata(payload)) return undefined
-    }
+    const payload = b.subarray(i + 2, end)
+    const seg = keepSegment(marker, payload)
+    if (seg.kind === "block") nested.push({ kind: seg.block, start: i + 2 + seg.at, end })
+    else if (seg.kind === "comment") {
+      if (commentHasLocation(payload)) fills.push([i + 2, end, 0x20])
+    } else if (seg.kind !== "plain") return undefined
     i = end
   }
 }
@@ -407,6 +453,13 @@ export const blockHasLocation = (kind: BlockKind, data: Uint8Array): boolean => 
   if (result === undefined) throw metadataForbidden()
   return result
 }
+
+/**
+ * Whether an embedded JPEG thumbnail (a JFXX APP0's) carries location: true,
+ * false, or undefined when it is malformed or holds metadata outside the
+ * allow-list.
+ */
+export const thumbHasLocation = (data: Uint8Array): boolean | undefined => has("thumb", data, 0, 0, budget(data.length))
 
 const blank = (kind: Kind, b: Uint8Array, abs: number, depth: number, ctx: Budget): Uint8Array | undefined => {
   const key = `${kind}:${abs}:${b.length}`

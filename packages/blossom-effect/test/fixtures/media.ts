@@ -480,8 +480,12 @@ export const gifXmp = (packet: Uint8Array): Uint8Array => {
 export const cameraGif = (opts: { gps?: boolean | undefined } = {}): Uint8Array =>
   gif({ ext: [GIF_NETSCAPE, GIF_COMMENT, gifXmp(xmpPacket({ gps: opts.gps })), bytes(GIF_GCE)] })
 
-/** Every metadata fixture, named, with whether it carries location. */
-export const metadataCorpus = (): Array<[string, Uint8Array, boolean]> => [
+/**
+ * Every metadata fixture, named, with whether it carries location: true,
+ * false, or "unchecked" for metadata `keep` refuses unread (outside its
+ * allow-list: MPF, an unknown chunk).
+ */
+export const metadataCorpus = (): Array<[string, Uint8Array, boolean | "unchecked"]> => [
   ["jpeg-camera-mm", cameraJpeg(), false],
   ["jpeg-camera-ii", cameraJpeg({ le: true }), false],
   ["jpeg-gps-mm", cameraJpeg({ gps: true }), true],
@@ -490,7 +494,7 @@ export const metadataCorpus = (): Array<[string, Uint8Array, boolean]> => [
   ["jpeg-exif-gps-only", jpeg({ before: [JFIF_APP0, jpegExif(tiff({ gps: GPS_FIELDS }))] }), true],
   ["jpeg-xmp-gps-only", jpeg({ before: [jpegXmp(xmpPacket({ gps: true }))] }), true],
   ["jpeg-iptc-city", jpeg({ before: [jpegPhotoshop([[0x0404, IPTC_CITY]])] }), true],
-  ["jpeg-mpf", jpeg({ before: [JFIF_APP0, JPEG_MPF, JFIF_BAD_THUMB] }), false],
+  ["jpeg-mpf", jpeg({ before: [JFIF_APP0, JPEG_MPF, JFIF_BAD_THUMB] }), "unchecked"],
   ["png-camera", cameraPng(), false],
   ["png-camera-mm", cameraPng({ le: false }), false],
   ["png-gps", cameraPng({ gps: true }), true],
@@ -499,13 +503,15 @@ export const metadataCorpus = (): Array<[string, Uint8Array, boolean]> => [
   ["png-raw-exif", png({ extra: [pngChunk("tEXt", rawProfile("exif", exifBlock(tiff())))] }), false],
   ["png-ztxt-xmp", png({ extra: [pngChunk("zTXt", bytes("XML:com.adobe.xmp\0\0", [0x78, 0x9c, 0x03, 0x00]))] }), true],
   ["png-itxt-compressed-xmp", png({ extra: [pngItxt("XML:com.adobe.xmp", bytes([0x78, 0x9c, 0x03, 0x00]), true)] }), true],
-  ["png-text-comment", png({ extra: [pngChunk("tEXt", bytes("Comment\0hello")), pngChunk("zTXt", bytes("Comment\0\0", [0x78, 0x9c, 0x03, 0x00]))] }), false],
+  ["png-text-comment", png({ extra: [pngChunk("tEXt", bytes("Comment\0hello"))] }), false],
+  // Compressed text cannot be read without an inflater: `keep` counts it as location.
+  ["png-ztxt-comment", png({ extra: [pngChunk("zTXt", bytes("Comment\0\0", [0x78, 0x9c, 0x03, 0x00]))] }), true],
   ["webp-camera", cameraWebp(), false],
   ["webp-gps", cameraWebp({ gps: true }), true],
   ["webp-gps-mm", cameraWebp({ le: false, gps: true }), true],
   ["webp-rotated", cameraWebp({ orientation: 3 }), false],
   ["webp-anim-xmp-gps", webpAnimated([vp8(), riffChunk("XMP ", xmpPacket({ gps: true }))]), true],
-  ["webp-unknown", webpExtended(0x10, [riffChunk("ZZZZ", [1, 2, 3])]), false],
+  ["webp-unknown", webpExtended(0x10, [riffChunk("ZZZZ", [1, 2, 3])]), "unchecked"],
   ["gif-camera", cameraGif(), false],
   ["gif-gps", cameraGif({ gps: true }), true],
   ["gif-plain-text", gif({ ext: [bytes([0x21, 0x01, 0x0c], new Uint8Array(12), [0x02, 0x41, 0x42, 0x00]), bytes(GIF_GCE)] }), false],

@@ -6,10 +6,13 @@
  *   COM, a non-canonical JFIF APP0 or Adobe APP14), the rule of
  *   buzz-school's `sanitizeJpeg`, walked like the validator so progressive
  *   scans and segments between scans are handled too.
- * - `keep` keeps every segment and blanks location in place: EXIF (GPS IFD),
- *   XMP and every extended-XMP packet, Photoshop/IPTC. A block that is
- *   malformed or cannot be blanked is dropped whole, and so is an unrecognised
- *   APPn/COM segment that carries an EXIF/XMP/Photoshop signature.
+ * - `keep` keeps the segments of an allow-list (`keepSegment` in ./exif.ts)
+ *   and blanks location in place: EXIF (GPS IFD), standard XMP and every
+ *   extended-XMP packet, Photoshop/IPTC. A block that is malformed or cannot
+ *   be blanked is dropped whole; so is every APPn segment outside the
+ *   allow-list (MPF, FPXR, GoPro, Ducky, JUMBF/C2PA, an APP1 with another
+ *   header, ...), a comment that names a place or position, and a JFXX
+ *   thumbnail that is not clean.
  * - `keep-gps` changes nothing.
  *
  * All modes drop bytes after EOI (they can hide data; every mode refuses them).
@@ -17,10 +20,10 @@
 import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, be16, be32, byteAt, startsWith } from "../validate/bytes.js"
-import { blankBlock, exifOrientation, hidesMetadata, segmentBlock, XMP_EXT_SIG } from "./exif.js"
+import { blankBlock, commentHasLocation, exifOrientation, keepSegment, thumbHasLocation, XMP_EXT_SIG } from "./exif.js"
 import { blankXmpLocation, xmpHasLocation } from "./xmp.js"
 
-export { hidesMetadata, PHOTOSHOP_SIG, segmentBlock, XMP_EXT_SIG, XMP_SIG } from "./exif.js"
+export { keepSegment, PHOTOSHOP_SIG, XMP_EXT_SIG, XMP_SIG } from "./exif.js"
 
 /** One extended-XMP chunk: GUID, full packet length, this chunk's offset, and its data (absolute in the file). */
 export interface ExtChunk {
@@ -148,23 +151,27 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
     if (end > bytes.length) throw invalidImage()
     const payloadStart = i + 2
     const payload = bytes.subarray(payloadStart, end)
-    const block = segmentBlock(marker, payload)
-    if (orientation === 0 && typeof block === "object" && block.kind === "exif" && ascii(payload, 0, 5) === "Exif\0") {
-      orientation = exifOrientation(payload)
-    }
+    if (orientation === 0 && marker === 0xe1 && ascii(payload, 0, 5) === "Exif\0") orientation = exifOrientation(payload)
     if (mode === "strip") {
       if (stripForbidden(marker, payload)) drops.push([segStart, end])
-    } else if (mode === "keep" && block === "ext") {
-      const chunk = extChunk(bytes, payloadStart, end)
-      if (chunk === undefined) drops.push([segStart, end])
-      else ext.push({ ...chunk, seg: [segStart, end] })
-    } else if (mode === "keep" && typeof block === "object") {
-      const data = payload.subarray(block.at)
-      const clean = blankBlock(block.kind, data)
-      if (clean === undefined) drops.push([segStart, end])
-      else if (clean !== data) edits.push([payloadStart + block.at, clean])
-    } else if (mode === "keep" && ((marker >= 0xe0 && marker <= 0xef) || marker === 0xfe) && hidesMetadata(payload)) {
-      drops.push([segStart, end])
+    } else if (mode === "keep") {
+      const seg = keepSegment(marker, payload)
+      if (seg.kind === "ext") {
+        const chunk = extChunk(bytes, payloadStart, end)
+        if (chunk === undefined) drops.push([segStart, end])
+        else ext.push({ ...chunk, seg: [segStart, end] })
+      } else if (seg.kind === "block") {
+        const data = payload.subarray(seg.at)
+        const clean = blankBlock(seg.block, data)
+        if (clean === undefined) drops.push([segStart, end])
+        else if (clean !== data) edits.push([payloadStart + seg.at, clean])
+      } else if (seg.kind === "unknown") {
+        drops.push([segStart, end])
+      } else if (seg.kind === "comment" && commentHasLocation(payload)) {
+        drops.push([segStart, end])
+      } else if (seg.kind === "thumb" && thumbHasLocation(payload.subarray(seg.at)) !== false) {
+        drops.push([segStart, end])
+      }
     }
     i = end
     inScan = marker === 0xda
