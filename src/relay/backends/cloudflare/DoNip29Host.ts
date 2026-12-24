@@ -91,6 +91,9 @@ const AUTH_KIND = 22242
  * relay signs 39005 itself; clients may never submit any of the three.
  */
 export const THREAD_SUMMARY_KIND = 39005
+
+/** Relay-signed system message (Buzz kind:40099), here the `message_deleted` tombstone. */
+const SYSTEM_MESSAGE_KIND = 40099
 const WINDOW_BOUNDS_KIND = 39006
 const THREAD_WINDOW_BOUNDS_KIND = 39007
 
@@ -1393,6 +1396,32 @@ export const createDoNip29Host = (
     return Effect.succeed(decision.admit ? Accept : Reject(decision.reason))
   }
 
+  /**
+   * Buzz leaves a relay-signed kind:40099 `message_deleted` tombstone in the
+   * channel after a 9005 removes an event, so a client that already holds the
+   * post learns what went and who removed it. Moderation metadata on the 9005
+   * (`action_id`, `reason_code`, `public_reason`) is copied through. It is a
+   * channel event (`h` tag), so a private channel keeps it member-only.
+   */
+  const emitRemovalNotice = (groupId: string, actor: string, targetId: string, source: NostrEvent): void => {
+    const content: Record<string, string> = { type: "message_deleted", actor, target_event_id: targetId }
+    for (const name of ["action_id", "reason_code", "public_reason"]) {
+      const value = tagValue(source, name)
+      if (value !== undefined && value !== "") content[name] = value
+    }
+    const notice = finalizeEvent(
+      {
+        kind: SYSTEM_MESSAGE_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [["h", groupId]],
+        content: JSON.stringify(content),
+      },
+      secretKey
+    ) as unknown as NostrEvent
+    const stored = run(eventStore.storeEvent(notice).pipe(Effect.catch(() => Effect.succeed(false))))
+    if (stored) pending.push(notice)
+  }
+
   const deleteTargets = (event: NostrEvent): void => {
     const groupId = getHTag(event)
     for (const tag of event.tags) {
@@ -1400,6 +1429,8 @@ export const createDoNip29Host = (
       const target = lookupEvent(tag[1])
       if (target === undefined || getHTag(target) !== groupId || PROTECTED_TARGET_KINDS.has(target.kind)) continue
       run(eventStore.deleteEvent(target.id).pipe(Effect.catch(() => Effect.succeed(false))))
+      // An already-deleted or unknown target is skipped above: no false audit record.
+      if (groupId !== undefined) emitRemovalNotice(groupId, event.pubkey, target.id, event)
     }
   }
 
