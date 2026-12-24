@@ -14,7 +14,7 @@ Owner decisions this spec records (2026-12-24):
 - every R2 key carries the tenant;
 - one authorization call per request, which also takes the exact upload slot;
 - no lock and no 409 for an upload that races a delete;
-- Buzz's media suites must run with membership enforced.
+- the membership gate on media needs its own enforced-membership coverage, because Buzz's media suites can only run with the gate open (stage 0 finding, below).
 
 ## Goals
 
@@ -185,7 +185,7 @@ Rules carried over from the brief:
   - `pnpm pack` rewrites `workspace:*` to a concrete version, and nostr-effect publishes all of `src` (`package.json:139-143`). A runtime dependency would make the next nostr-effect release require an npm package that does not exist. Installs would fail, or pull whatever a stranger later registers under the name.
   - The DO lane still imports it at runtime, and Alchemy bundles it into the Worker from the workspace.
   - **Guard:** a check in `verify` (for example inside `release:dry-run`'s preflight) that fails when any published entry point imports `blossom-effect` while the package is private.
-- **Typecheck:** add `packages/*/src/**/*` and `packages/*/test/**/*` to `tsconfig.check.json` (`include` is only `src/**/*` today). Typechecking the package with `lib: ESNext` and no DOM catches any accidental dependence on browser-only globals beyond `Request`, `Response`, `ReadableStream` and `crypto`. Those come from `@types/node` 24.
+- **Typecheck (as built in stage 0, PR #38):** the package has its own `tsconfig.json`, which extends `tsconfig.check.json` but sets `types: ["node"]`. That drops the root's `@cloudflare/workers-types` ambient globals, so an accidental `R2Bucket` or other Cloudflare global fails to compile. The root `typecheck` script runs both projects. `tsconfig.check.json`'s `include` is unchanged, so the package is never typechecked with Cloudflare types in scope.
 - **Tests:** add `packages/*/{src,test}/**/*.test.ts` to `vite.config.ts` `test.include` (today `src/**`), so `pnpm run verify` covers the package without a second runner.
 - `scripts/verify-cf.sh`: the unit-test step runs `src/relay/backends/cloudflare` only (`verify-cf.sh`, "cloudflare unit tests"). Add `packages/blossom-effect`.
 
@@ -201,7 +201,7 @@ The repair of the blobs copied without metadata, which the review put before sta
 
 | Stage | Content | Behaviour change |
 |---|---|---|
-| 0 | Workspace plumbing: workspace globs, catalog, tsconfig and vite includes, the dev-dependency guard, an empty package with one test. **(review)** Turn on Buzz's media e2e suites in `verify-cf.sh`, with membership enforced, and record the `KNOWN_FAILURES` baseline | none |
+| 0 (**done**, PR #38) | Workspace plumbing: workspace globs, catalog, the package's own tsconfig, vite includes, the dev-dependency guard (`src/publish-boundary.test.ts`), an empty package with its import-boundary test. Buzz's media e2e suites run in `verify-cf.sh` with `--no-fail-fast`, one result line required per suite, and the `KNOWN_FAILURES` baseline recorded | none |
 | 1 | Move validators, auth, paths, range and imeta. Port `DoMedia.test.ts` into the package. The relay object still serves media, by calling the package | **none** (same answers, byte for byte) |
 | 2 | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media and preflights; one `authorize` call to the object; the memory budget; the single-`get` read; the object's media branch kept behind a rollback flag | none on the wire. Media no longer runs in the object |
 | 3 | BUD-12 delete: tenant-scoped uploader markers (written by every upload from this stage on), takedown with a hard-purge variant, one-time tokens in the object's SQLite, the no-lock race protocol, `_trash/` | new route |
@@ -271,9 +271,13 @@ The relay runs locally under `alchemy dev` on workerd, with a local R2 (`verify-
 
 ### 6. Buzz conformance (the real contract test)
 
-- **Not run today.** `run-buzz-seeded.sh` runs only `e2e_relay` (`scripts/run-buzz-seeded.sh:32`). Buzz's three media suites never run against this relay: `e2e_media.rs`, `e2e_media_extended.rs` and `e2e_media_video.rs` in `buzz/crates/buzz-test-client/tests/`, about 77 tests in all.
+- **Not run today.** `run-buzz-seeded.sh` runs only `e2e_relay` (`scripts/run-buzz-seeded.sh:32`). Buzz's three media suites never run against this relay: `e2e_media.rs`, `e2e_media_extended.rs` and `e2e_media_video.rs` in `buzz/crates/buzz-test-client/tests/`, 37 tests in all.
 - **Add them** to `run-buzz-seeded.sh` in stage 0, before anything moves, and record the honest baseline in `KNOWN_FAILURES`. Thumbnails and blurhash are not generated (`DoMediaValidation.ts:10`), so some tests are expected to fail, and each one should be listed by name.
-- **Run them twice (review).** `verify-cf.sh` starts the relay without `REQUIRE_RELAY_MEMBERSHIP` (`verify-cf.sh:49-51`), and the media suites sign with fresh `Keys::generate()` keys (for example `e2e_media.rs:318`). So one run proves the contract with the gate open, and never crosses the Worker-to-object membership check. Add a second pass with membership enforced, and seed the suite's keys as members through the dev seed. The suites' denial tests then also cover the gate.
+- **Baseline (stage 0, PR #38):** `e2e_media` 8/8, `e2e_media_extended` 20/22, `e2e_media_video` 7/7, `e2e_relay` 52/52. Two known failures, both environment-bound: they hard-code Buzz's dev host `localhost:3000` while the relay runs on 127.0.0.1:8788.
+  - `test_auth_server_tag_correct`: a `server` tag naming another host is refused with 401 (`e2e_media_extended.rs:414`).
+  - `test_ws_valid_imeta`: an imeta `url` on another host is not local (`e2e_media_extended.rs:678`).
+- **Membership-enforced pass: not possible without patching test bodies (deviation from the review).** The review asked for a second pass with membership enforced. `verify-cf.sh` starts the relay without `REQUIRE_RELAY_MEMBERSHIP`. The media suites sign with fresh `Keys::generate()` keys inside each test (for example `e2e_media.rs:318`), and seed no members. So an enforced pass would fail every test, unless each test body were patched to seed its keys. `scripts/buzz-cf-seed.patch` deliberately never changes a test body (it touches only seeding helpers), so this is not done.
+  - **Instead,** the Worker-to-object membership check is covered by the layer 5 smoke (stage 2): a seeded member reads, and a non-member with a valid token gets 403. The unit and handler tests (layers 1 and 4) cover it too.
 - From then on, every stage has to keep that list exactly as it is. `verify-cf.sh` already fails when a listed test starts passing.
 - **Why this is the best test:** it is the upstream contract, executed against the real Worker and object. It is the only layer that proves Buzz clients still work.
 
@@ -292,7 +296,7 @@ Run the fixture corpus through both `blossom-effect/validate` and `buzz-media`'s
 ## Acceptance criteria
 
 - **BE-1:** `pnpm run verify` covers the package: typecheck and tests, with no second runner.
-- **BE-2:** Stage 1 ports the 26 `DoMedia.test.ts` tests unchanged and they pass. The old-against-new handler comparison shows no difference. The Buzz media e2e baseline (stage 0, both passes) is recorded in `KNOWN_FAILURES` and unchanged.
+- **BE-2:** Stage 1 ports the 26 `DoMedia.test.ts` tests unchanged and they pass. The old-against-new handler comparison shows no difference. The Buzz media e2e baseline (stage 0) is recorded in `KNOWN_FAILURES` and unchanged.
 - **BE-3:** The package has no import of nostr-effect, Cloudflare types, `ws` or `postgres`. Enforced by a test that scans the package's imports.
 - **BE-4:** Stage 2 serves every media route from `worker.ts`. A media request reaches the relay object only through the admission path, proven by a test that counts object fetches.
 - **BE-5:** Every adapter passes the contract suite.

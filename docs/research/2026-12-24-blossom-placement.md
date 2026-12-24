@@ -97,7 +97,7 @@ The review prefers no separate package: a `src/blossom/` directory with an impor
 7. **Admission caching.** No cache at first. A positive answer cached for N seconds means a ban takes up to N seconds to reach media. If the hop ever matters, cache positive answers only, never a 503, for at most 30 s, on the owner's word.
 8. **Cheaper reads (review).** When the URL carries an extension, one `get("<sha>.<ext>")` returns the bytes and the metadata together. That replaces today's `list`, `head` and `get` (`DoMedia.ts:437-471`). Keep `list` only for extensionless URLs.
 9. **CPU (review).** Hashing and validating 32 MiB in a Worker needs the Workers Paid plan's CPU budget. Confirm the account's plan, and the per-request CPU limit configured, before the move.
-10. Tests: move the media cases of `DoMedia.test.ts` to the Worker path, keep the imeta tests in the object, then run `scripts/verify-cf.sh`. It must also run the Buzz media e2e suites with membership enforced (spec, Testing, layer 6).
+10. Tests: move the media cases of `DoMedia.test.ts` to the Worker path, keep the imeta tests in the object, then run `scripts/verify-cf.sh`, which runs the Buzz media e2e suites since stage 0 (PR #38). Those suites can run only with membership off, so the membership gate on media is covered by the stage 2 smoke (spec, Testing, layers 5 and 6).
 
 What it buys:
 
