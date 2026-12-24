@@ -372,7 +372,7 @@ binding the relay boots normally and the media routes answer `501`.
 - `PUT /upload`, `PUT /media/upload` (legacy alias: images and video only): kind:24242 `t=upload`
   auth, mandatory `X-SHA-256` that the signed `x` tag names and the body must hash to, JSON
   descriptor (`url`, `sha256`, `size`, `type`, `uploaded`, plus `dim` and `duration` when known).
-- `GET|HEAD /media/<sha256>[.ext|.thumb.jpg]`: kind:24242 `t=get` auth (`x` or `server` scoped),
+- `GET|HEAD /media/<sha256>[.ext|.thumb.jpg]`: kind:24242 `t=get` auth (scoped by its `x` tags when it has any, else by its `server` tag),
   single `Range` support, `nosniff` + `CSP: default-src 'none'`, generic files as attachments.
 - `DELETE /<sha256>[.ext]`, `DELETE /media/<sha256>[.ext]` (BUD-12): kind:24242 `t=delete` auth with an `x` tag
   naming the blob, `204` on success. See **Delete** below.
@@ -397,7 +397,8 @@ its media routes 404.
 `_uploads/<sha256>/<tenant>/<pubkey>` (an empty R2 object) before the bytes. Who may delete is policy:
 
 - the uploader (a marker under this tenant) removes their own marker;
-- otherwise the owner or an admin of the tenant takes the blob down, removing every marker of this tenant;
+- otherwise the owner or an admin of the tenant takes the blob down, removing every marker of this tenant (only
+  `RELAY_OWNER_PUBKEY` is the owner here: a stored `owner` row, from an invite or the dev seed, counts as an admin);
 - a token with the signed tag `["purge", "true"]` (owner or admin only) is a hard purge: no `_trash/` copy, and an
   earlier trashed copy is removed too. The owner's purge removes every tenant's markers, because `RELAY_OWNER_PUBKEY`
   is deployment-wide; an admin's stays in its tenant;
@@ -407,10 +408,12 @@ The bytes are shared by every tenant, so they are removed only when no marker re
 delete moves them to `_trash/<sha256>.<ext>` (with their metadata plus `trashed`); **expiring `_trash/` needs an R2
 lifecycle rule on the bucket (for example 30 days), which is the owner's configuration and is not set by this repo.**
 Blobs uploaded before markers existed, or through the rollback path, have none: only a takedown removes them.
-Tokens are one-time: the object keeps each used delete token's id in `media_delete_tokens` until `created_at + 3600`.
-There is no lock: an upload racing a delete always wins (the upload writes its marker first and re-checks its bytes;
-the delete re-lists the markers after moving the bytes and puts them back if one appeared), and an upload never
-answers 409.
+Tokens are one-time: the object keeps each used delete token's id in `media_delete_tokens` until `created_at + 3600`
+plus a 120 s margin (`DELETE_TOKEN_MARGIN_SECS`), since the Worker checks the proof window against its own clock.
+There is no lock: an upload racing a delete always wins (the upload writes its marker first, re-checks its bytes,
+then re-checks its marker and writes it, and the bytes, again if a takedown removed them; every delete, a purge
+included, holds the bytes in memory, re-lists the markers after removing them and puts them back if one appeared),
+and an upload never answers 409.
 
 What delete does not do: it does not remove events that reference the blob (they show broken media; use NIP-09 or a
 9005 for that); it does not reach browser caches, which may keep a blob for a year (`Cache-Control: private,
@@ -433,7 +436,7 @@ path takes what phones record (stage 4d): QuickTime `.mov` (stored and served as
 codec (HEVC, ProRes, ...), more than one video or audio track, and `moov` after `mdat`; `keep-gps` also takes any box
 and any track. `strip` keeps Buzz's H.264/AAC fast-start rules. Reads are member-gated per community, not per file, so
 a photo kept with GPS is readable by every member. The rollback path (`MEDIA_VIA_OBJECT=true`) always strips. `imeta` may carry `ox`
-(NIP-94, the original's sha256), a fork addition. `blossom-effect/sanitize` makes a file pass for a mode before upload.
+(NIP-94, the original's sha256), a fork addition. `blossom-effect/sanitize` makes a file pass for a mode before upload. `blossom-effect/inspect` lists what metadata a file carries (camera, dates, software, author, colour profile, thumbnails, location, timed metadata tracks) for an upload screen, and `sanitize` returns a `report` of what it removed and kept.
 
 Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than
 Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored

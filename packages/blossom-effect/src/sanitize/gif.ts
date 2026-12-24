@@ -5,7 +5,8 @@
  * XMP is the application extension `XMP DataXMP`. Writers store the packet
  * raw, followed by a 258-byte "magic trailer" (0x01, 0xff..0x00, 0x00) that
  * makes any sub-block walk through the raw text land on the final 0x00. So the
- * packet is checked both as raw bytes and as the concatenated sub-block data.
+ * packet is checked both as raw bytes (the whole chain, whatever its trailer)
+ * and as the concatenated sub-block data.
  *
  * - `strip` drops comment, plain-text and unknown extensions, and every
  *   application extension but a canonical NETSCAPE2.0/ANIMEXTS1.0 loop block.
@@ -58,10 +59,11 @@ const hasMagicTrailer = (bytes: Uint8Array, at: number, end: number): boolean =>
 /**
  * Whether the XMP sub-block chain in `[at, end)` (end after the terminator)
  * carries location: the raw packet before the magic trailer when there is one,
- * and the concatenated sub-block data either way.
+ * else the raw chain as is (a reader may take the raw text whatever trailer
+ * follows), and the concatenated sub-block data either way.
  */
 export const gifXmpHasLocation = (bytes: Uint8Array, at: number, end: number): boolean =>
-  (hasMagicTrailer(bytes, at, end) && xmpHasLocation(bytes.subarray(at, end - MAGIC_TRAILER.length))) ||
+  xmpHasLocation(bytes.subarray(at, hasMagicTrailer(bytes, at, end) ? end - MAGIC_TRAILER.length : end)) ||
   xmpHasLocation(deblock(bytes, at, end))
 
 /**

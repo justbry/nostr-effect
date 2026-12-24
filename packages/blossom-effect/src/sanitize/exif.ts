@@ -11,6 +11,9 @@
  *   (0x0201 offset, 0x0202 length) that carries location or metadata this
  *   check cannot read. The walk covers the IFD0 -> IFD1 chain and the Exif
  *   (0x8769), Interop (0xA005) and SubIFDs (0x014A) pointers. Both byte orders.
+ *   A pointer (GPSInfo, Exif, Interop) that is not one LONG/IFD value, or a
+ *   SubIFDs entry that is not LONG/IFD, is malformed: other readers honour the
+ *   declared type and would find a different IFD than this walk.
  *   MakerNote (0x927C) is opaque vendor data and is accepted as is for now.
  * - IPTC: a non-blank record-2 location dataset: 2:26/2:27 content location,
  *   2:90 City, 2:92 Sub-location, 2:95 Province/State, 2:100/2:101 Country.
@@ -43,42 +46,65 @@ export type BlockKind = "tiff" | "exif" | "xmp" | "iptc" | "photoshop"
 type Kind = BlockKind | "thumb"
 
 const MAX_DEPTH = 4
-const MAX_IFDS = 16
+export const MAX_IFDS = 16
 const MAX_BLOCKS = 256
 
 export const XMP_SIG = "http://ns.adobe.com/xap/1.0/\0"
 export const XMP_EXT_SIG = "http://ns.adobe.com/xmp/extension/\0"
 export const PHOTOSHOP_SIG = "Photoshop 3.0\0"
 
-/** The metadata block a JPEG segment payload carries and where it starts, or "ext" for an extended-XMP chunk. */
+/** Whether `payload` starts with `Exif\0` in any letter case (as exiftool matches it). */
+const isExifSig = (payload: Uint8Array, at = 0): boolean => ascii(payload, at, at + 5).toLowerCase() === "exif\0"
+
+/** Starts of a bare XMP packet (no Adobe namespace header), lower case. */
+const BARE_XMP = ["<?xpacket", "<x:xmpmeta", "<rdf:rdf"]
+
+/**
+ * The metadata block a JPEG segment payload carries and where it starts, or
+ * "ext" for an extended-XMP chunk. An APP1 holding a bare XMP packet (no
+ * Adobe header) is XMP from its first byte.
+ */
 export const segmentBlock = (
   marker: number,
   payload: Uint8Array
 ): { readonly kind: BlockKind; readonly at: number } | "ext" | undefined => {
   if (marker === 0xe1) {
-    if (ascii(payload, 0, 5) === "Exif\0") return { kind: "exif", at: 0 }
+    if (isExifSig(payload)) return { kind: "exif", at: 0 }
     if (ascii(payload, 0, XMP_SIG.length) === XMP_SIG) return { kind: "xmp", at: XMP_SIG.length }
     if (ascii(payload, 0, XMP_EXT_SIG.length) === XMP_EXT_SIG) return "ext"
+    const head = ascii(payload, 0, 16).toLowerCase()
+    if (BARE_XMP.some((sig) => head.startsWith(sig))) return { kind: "xmp", at: 0 }
   } else if (marker === 0xed && ascii(payload, 0, PHOTOSHOP_SIG.length) === PHOTOSHOP_SIG) {
     return { kind: "photoshop", at: PHOTOSHOP_SIG.length }
   }
   return undefined
 }
 
-const HIDDEN_SIGNATURES = ["Exif\0", "http://ns.adobe.com/xap/1.0/", "http://ns.adobe.com/xmp/extension/", "x:xmpmeta", PHOTOSHOP_SIG]
+/** Lower case: the check ignores letter case. */
+const HIDDEN_SIGNATURES = [
+  "exif\0",
+  "http://ns.adobe.com/xap/1.0/",
+  "http://ns.adobe.com/xmp/extension/",
+  "x:xmpmeta",
+  "<?xpacket",
+  "<rdf:rdf",
+  "<exif:",
+  PHOTOSHOP_SIG.toLowerCase(),
+]
 
 /**
  * Under `keep`, "refuse when unsure": a segment `segmentBlock` does not
  * recognise is accepted only when it carries no EXIF, XMP or Photoshop
- * signature anywhere (one that does could hide location the check never sees).
+ * signature anywhere, in any letter case (one that does could hide location
+ * the check never sees).
  */
 export const hidesMetadata = (payload: Uint8Array): boolean => {
-  const text = ascii(payload, 0, payload.length)
+  const text = ascii(payload, 0, payload.length).toLowerCase()
   return HIDDEN_SIGNATURES.some((sig) => text.includes(sig))
 }
 
 /** Bytes per value of each TIFF field type (1..13); unknown types are 0. */
-const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
+export const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
 
 interface Nested {
   readonly kind: Kind
@@ -95,27 +121,27 @@ interface Scan {
 const EMPTY: Scan = { fills: [], nested: [] }
 
 /** Skip the `Exif\0` + pad prefix when present. */
-export const exifTiffStart = (data: Uint8Array): number => (ascii(data, 0, 5) === "Exif\0" ? 6 : 0)
+export const exifTiffStart = (data: Uint8Array): number => (isExifSig(data) ? 6 : 0)
 
-interface Tiff {
+export interface Tiff {
   readonly b: Uint8Array
   readonly le: boolean
 }
 
-const tiffHeader = (b: Uint8Array): Tiff | undefined => {
+export const tiffHeader = (b: Uint8Array): Tiff | undefined => {
   if (b.length < 8) return undefined
   if (startsWith(b, [0x49, 0x49, 0x2a, 0x00])) return { b, le: true }
   if (startsWith(b, [0x4d, 0x4d, 0x00, 0x2a])) return { b, le: false }
   return undefined
 }
 
-const u16 = (t: Tiff, at: number): number => (t.le ? byteAt(t.b, at) | (byteAt(t.b, at + 1) << 8) : be16(t.b, at))
-const u32 = (t: Tiff, at: number): number =>
+export const u16 = (t: Tiff, at: number): number => (t.le ? byteAt(t.b, at) | (byteAt(t.b, at + 1) << 8) : be16(t.b, at))
+export const u32 = (t: Tiff, at: number): number =>
   t.le
     ? (byteAt(t.b, at) | (byteAt(t.b, at + 1) << 8) | (byteAt(t.b, at + 2) << 16) | (byteAt(t.b, at + 3) << 24)) >>> 0
     : be32(t.b, at)
 
-interface Entry {
+export interface Entry {
   readonly at: number
   readonly tag: number
   readonly type: number
@@ -126,7 +152,7 @@ interface Entry {
 }
 
 /** The entries of the IFD at `off` and the next IFD's offset, or undefined when out of bounds. */
-const readIfd = (t: Tiff, off: number): { entries: Entry[]; next: number } | undefined => {
+export const readIfd = (t: Tiff, off: number): { entries: Entry[]; next: number } | undefined => {
   if (off < 8 || off + 2 > t.b.length) return undefined
   const count = u16(t, off)
   const tableEnd = off + 2 + 12 * count
@@ -148,7 +174,15 @@ const readIfd = (t: Tiff, off: number): { entries: Entry[]; next: number } | und
   return { entries, next }
 }
 
-const scanTiff = (b: Uint8Array): (Scan & { readonly orientation: number }) | undefined => {
+/** A pointer entry holds IFD offsets: type LONG (4) or IFD (13). */
+const isPointerType = (e: Entry): boolean => e.type === 4 || e.type === 13
+
+/**
+ * `lenient` (orientation only) keeps the old reading of an oddly typed
+ * pointer instead of calling the block malformed, so `strip` results do not
+ * depend on it.
+ */
+const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientation: number }) | undefined => {
   const t = tiffHeader(b)
   if (t === undefined) return undefined
   const fills: Array<readonly [number, number, number]> = []
@@ -167,6 +201,10 @@ const scanTiff = (b: Uint8Array): (Scan & { readonly orientation: number }) | un
     let thumbAt: number | undefined
     let thumbLen: number | undefined
     for (const e of ifd.entries) {
+      if (!lenient && (e.tag === 0x8825 || e.tag === 0x8769 || e.tag === 0xa005) && (!isPointerType(e) || e.count !== 1)) {
+        return undefined
+      }
+      if (!lenient && e.tag === 0x014a && !isPointerType(e)) return undefined
       if (e.tag === 0x8825) {
         const gpsOff = u32(t, e.at + 8)
         const gps = readIfd(t, gpsOff)
@@ -409,6 +447,10 @@ export const blankBlock = (kind: BlockKind, data: Uint8Array): Uint8Array | unde
   return has(kind, out, 0, 0, budget(out.length)) === false ? out : undefined
 }
 
-/** The EXIF orientation (tag 0x0112 in IFD0) of an `exif` block: 1..8, 1 when absent or malformed. */
+/**
+ * The EXIF orientation (tag 0x0112 in IFD0) of an `exif` block: 1..8, 1 when
+ * absent or malformed. Read as before the stage-4 review (exact `Exif\0`
+ * prefix, lenient pointers) so `strip` results do not change.
+ */
 export const exifOrientation = (data: Uint8Array): number =>
-  scanTiff(data.subarray(exifTiffStart(data)))?.orientation ?? 1
+  scanTiff(data.subarray(ascii(data, 0, 5) === "Exif\0" ? 6 : 0), true)?.orientation ?? 1

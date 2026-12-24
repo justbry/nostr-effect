@@ -20,6 +20,7 @@ import { sha256 } from "@noble/hashes/sha256"
 import { bytesToHex } from "@noble/hashes/utils"
 import { Effect } from "effect"
 import { MediaError } from "../errors.js"
+import { inspect, reportOf, type StripReport } from "../inspect/index.js"
 import type { MetadataMode } from "../metadata.js"
 import { validateGif } from "../validate/gif.js"
 import { validateJpeg } from "../validate/jpeg.js"
@@ -33,9 +34,21 @@ import { needsRotation } from "./orientation.js"
 import { sanitizePng } from "./png.js"
 import { sanitizeWebp } from "./webp.js"
 
+/**
+ * `report` (stage 4e) says what the sanitize removed and what the result still
+ * carries, item by item (../inspect/index.ts), for the upload screen to show:
+ * "Removed: GPS position. Kept: camera, date taken." A `needs-reencode` result
+ * reports every item as removed: the canvas re-encode drops all metadata.
+ */
 export type Sanitized =
-  | { readonly kind: "clean"; readonly bytes: Uint8Array; readonly mime: string; readonly originalSha256: string }
-  | { readonly kind: "needs-reencode"; readonly orientation: number; readonly mime: string; readonly originalSha256: string }
+  | { readonly kind: "clean"; readonly bytes: Uint8Array; readonly mime: string; readonly originalSha256: string; readonly report: StripReport }
+  | {
+      readonly kind: "needs-reencode"
+      readonly orientation: number
+      readonly mime: string
+      readonly originalSha256: string
+      readonly report: StripReport
+    }
 
 export interface SanitizeOptions {
   /** The metadata the result may keep; `strip` by default. */
@@ -49,21 +62,21 @@ const IMAGES: Record<string, readonly [(bytes: Uint8Array, mode: MetadataMode) =
   "image/gif": [sanitizeGif, validateGif],
 }
 
-const run = (bytes: Uint8Array, mode: MetadataMode, originalSha256: string): Sanitized => {
+type Result = { readonly kind: "clean"; readonly bytes: Uint8Array; readonly mime: string } | { readonly kind: "needs-reencode"; readonly orientation: number; readonly mime: string }
+
+const run = (bytes: Uint8Array, mode: MetadataMode): Result => {
   const head = bytes.subarray(0, 4096)
   if (sniff(head)?.mime === "video/mp4" || looksLikeIsoBmff(head)) {
-    return { kind: "clean", bytes: sanitizeMp4(bytes, mode), mime: "video/mp4", originalSha256 }
+    return { kind: "clean", bytes: sanitizeMp4(bytes, mode), mime: "video/mp4" }
   }
   const mime = sniff(bytes)?.mime ?? "application/octet-stream"
   const image = IMAGES[mime]
-  if (image === undefined) return { kind: "clean", bytes, mime, originalSha256 }
+  if (image === undefined) return { kind: "clean", bytes, mime }
   const [clean, validate] = image
   const out = clean(bytes, mode)
   validate(out.bytes, mode)
-  if (mode === "strip" && needsRotation(out.orientation)) {
-    return { kind: "needs-reencode", orientation: out.orientation, mime, originalSha256 }
-  }
-  return { kind: "clean", bytes: out.bytes, mime, originalSha256 }
+  if (mode === "strip" && needsRotation(out.orientation)) return { kind: "needs-reencode", orientation: out.orientation, mime }
+  return { kind: "clean", bytes: out.bytes, mime }
 }
 
 /**
@@ -71,10 +84,13 @@ const run = (bytes: Uint8Array, mode: MetadataMode, originalSha256: string): San
  * MediaError (an invalid image or video); anything else thrown is a defect.
  */
 export const sanitize = (bytes: Uint8Array, options: SanitizeOptions = {}): Effect.Effect<Sanitized, MediaError> =>
-  Effect.suspend(() => {
+  Effect.suspend((): Effect.Effect<Sanitized, MediaError> => {
     const originalSha256 = bytesToHex(sha256(bytes))
     try {
-      return Effect.succeed(run(bytes, options.mode ?? "strip", originalSha256))
+      const result = run(bytes, options.mode ?? "strip")
+      const before = inspect(bytes)
+      if (result.kind === "needs-reencode") return Effect.succeed({ ...result, originalSha256, report: { removed: before.items, kept: [] } })
+      return Effect.succeed({ ...result, originalSha256, report: reportOf(before, result.bytes === bytes ? before : inspect(result.bytes)) })
     } catch (error) {
       if (error instanceof MediaError) return Effect.fail(error)
       throw error
@@ -85,3 +101,4 @@ export { reencodeMime, reencodeUpright, REENCODE_QUALITY, type CanvasEnv, type D
 export { blankBlock, blockHasLocation, exifOrientation, type BlockKind } from "./exif.js"
 export { needsRotation, readOrientation } from "./orientation.js"
 export { blankXmpLocation, xmpHasLocation } from "./xmp.js"
+export { inspect, stripReport, type Inspection, type MetadataCategory, type MetadataItem, type StripReport } from "../inspect/index.js"

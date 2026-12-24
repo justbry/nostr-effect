@@ -1,7 +1,7 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { blockHasLocation } from "../sanitize/exif.js"
-import { hexBlock, pngText } from "../sanitize/png.js"
+import { hexBlock, PNG_BLOCK_CHUNKS, pngText } from "../sanitize/png.js"
 import { ascii, be32, byteAt, startsWith } from "./bytes.js"
 
 const PNG_SNAPSHOT_KEYWORDS = ["buzz_agent_snapshot", "buzz_team_snapshot"]
@@ -17,7 +17,8 @@ const PNG_RENDERING_CHUNKS = new Set([
 
 /** Under `keep`: whether an ancillary chunk carries location (../sanitize/png.ts). */
 const chunkHasLocation = (kind: string, data: Uint8Array): boolean => {
-  if (kind === "eXIf") return blockHasLocation("exif", data)
+  const block = PNG_BLOCK_CHUNKS.get(kind)
+  if (block !== undefined) return blockHasLocation(block, data)
   if (kind !== "tEXt" && kind !== "zTXt" && kind !== "iTXt") return false
   const text = pngText(kind, data)
   switch (text.kind) {
@@ -35,7 +36,7 @@ const chunkHasLocation = (kind: string, data: Uint8Array): boolean => {
 /**
  * PNG. `strip`: critical chunks and rendering chunks only, plus one Buzz
  * snapshot tEXt. `keep` and `keep-gps`: any chunk; `keep` refuses location in
- * eXIf and XMP / raw-profile text chunks, and a compressed one (zTXt, or
+ * eXIf / exIf / tXMP and XMP / raw-profile text chunks, and a compressed one (zTXt, or
  * compressed iTXt), which cannot be checked without an inflater. Every mode
  * requires IEND last with nothing after it.
  */

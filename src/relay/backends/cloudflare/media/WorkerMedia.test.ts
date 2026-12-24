@@ -125,8 +125,9 @@ describe("Worker media: exactly one object call per request, to the authorize pa
     expectCors(res)
     expect(await res.json()).toMatchObject({ sha256: await sha256(BODY), size: BODY.byteLength })
     expectOneAuthorize(w.seen, "upload", pk(memberSk))
-    // The uploader marker, then the blob if absent, then one head for a racing delete.
-    expect(w.bucket.calls).toEqual(["put", "head", "put", "head"])
+    // The uploader marker, then the blob if absent, then one head for a racing
+    // delete and one of the marker for a racing takedown.
+    expect(w.bucket.calls).toEqual(["put", "head", "put", "head", "head"])
   })
 
   test("the NIP-OA tag and the proof's created_at ride along", async () => {

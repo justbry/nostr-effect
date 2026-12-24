@@ -16,6 +16,8 @@
  *   A timed metadata track (Apple `mebx`, GPMF, `camm`: it can be a GPS log)
  *   becomes `free` and its samples in `mdat` are zeroed, so no coordinate
  *   survives as orphaned bytes. The other tracks' samples do not move.
+ *   An `hdlr` name holding a coordinate is zeroed; the box stays.
+ *   Fragmented video (`moof`, `mfra`, `sidx`, `styp`) is refused, not cut to its first fragment.
  * - `keep-gps`: the input, unchanged, once it validates.
  *
  * Structural problems (not fast-start, wrong codec, extra or metadata tracks,
@@ -40,7 +42,7 @@ const free = (out: Uint8Array, finding: Finding): void => {
  * missing, unreadable or points outside the file throws: a track whose
  * samples cannot be found is not stripped by guesswork.
  */
-const sampleRanges = (bytes: Uint8Array, trak: Box): Array<readonly [number, number]> => {
+export const sampleRanges = (bytes: Uint8Array, trak: Box): Array<readonly [number, number]> => {
   const mdia = child(bytes, trak, "mdia")
   const minf = mdia && child(bytes, mdia, "minf")
   const stbl = minf && child(bytes, minf, "stbl")
@@ -73,20 +75,30 @@ const sampleRanges = (bytes: Uint8Array, trak: Box): Array<readonly [number, num
   need(stsc, stsc.start, 8)
   const runs = be32(bytes, stsc.start + 4)
   need(stsc, stsc.start + 8, runs * 12)
-  const perChunk = (chunk: number): number => {
-    let n = 0
-    for (let r = 0; r < runs; r++) {
-      if (be32(bytes, stsc.start + 8 + r * 12) <= chunk + 1) n = be32(bytes, stsc.start + 12 + r * 12)
-      else break
-    }
-    return n
+  const firstChunk = (r: number): number => be32(bytes, stsc.start + 8 + r * 12)
+  // `first_chunk` (1-based) must rise strictly: one cursor then walks the runs alongside the chunks.
+  for (let r = 0, prev = 0; r < runs; r++) {
+    const first = firstChunk(r)
+    if (first <= prev) throw invalidVideo()
+    prev = first
   }
 
+  // Linear in the tables: chunks, runs and (with a size table) samples are each visited once;
+  // a fixed sample size is multiplied, not summed sample by sample.
   const ranges: Array<readonly [number, number]> = []
   let sample = 0
+  let run = -1
+  let perChunk = 0
   for (let c = 0; c < chunkCount && sample < sampleCount; c++) {
+    while (run + 1 < runs && firstChunk(run + 1) <= c + 1) {
+      run++
+      perChunk = be32(bytes, stsc.start + 12 + run * 12)
+    }
+    const take = Math.min(perChunk, sampleCount - sample)
     let len = 0
-    for (let k = perChunk(c); k > 0 && sample < sampleCount; k--, sample++) len += sizeOf(sample)
+    if (fixedSize !== 0) len = take * fixedSize
+    else for (let k = 0; k < take; k++) len += sizeOf(sample + k)
+    sample += take
     const at = chunkOffset(c)
     if (at + len > bytes.length) throw invalidVideo()
     ranges.push([at, at + len])
@@ -109,6 +121,11 @@ export const sanitizeMp4 = (bytes: Uint8Array, mode: MetadataMode): Uint8Array =
   // Tracks last: zeroing a whole `trak` after its inner findings leaves no stray `free` header inside it.
   const tracks = findings.filter((f) => f.box.kind === "trak")
   for (const finding of findings.filter((f) => f.box.kind !== "trak")) {
+    const blank = finding.blank
+    if (mode === "keep" && blank !== undefined) {
+      out.fill(0, blank.start, blank.end)
+      continue
+    }
     const xmp = finding.xmp
     if (mode === "keep" && xmp !== undefined) {
       const blanked = blankXmpLocation(out.subarray(xmp.start, xmp.end))

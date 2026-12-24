@@ -5,8 +5,9 @@
  *   `ALPH`, `ANIM`, `ANMF`), clears the VP8X ICC, EXIF and XMP flags, keeps
  *   only `ALPH`/`VP8 `/`VP8L` inside each ANMF frame, and rewrites the lengths
  *   and the RIFF size.
- * - `keep` keeps every chunk and blanks location in `EXIF` and `XMP ` chunks
- *   (top level and inside frames) in place; one that is malformed or cannot be
+ * - `keep` keeps every chunk and blanks location in `EXIF` and XMP chunks
+ *   (`XMP `, and the `XMP\0` and `_PMX` some writers use; top level and
+ *   inside frames) in place; one that is malformed or cannot be
  *   blanked is dropped and its VP8X flag cleared when no such chunk remains.
  * - `keep-gps` changes nothing.
  *
@@ -15,7 +16,7 @@
 import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, le32 } from "../validate/bytes.js"
-import { blankBlock, exifOrientation } from "./exif.js"
+import { blankBlock, exifOrientation, type BlockKind } from "./exif.js"
 import { concat, type SanitizedImage } from "./jpeg.js"
 
 const TOP_IMAGE = new Set(["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"])
@@ -58,10 +59,15 @@ const riff = (list: ReadonlyArray<Chunk>): Uint8Array => {
   return out
 }
 
+/** The metadata block a chunk type holds, if any (shared with ../validate/webp.ts). */
+export const webpMetaBlock = (kind: string): BlockKind | undefined =>
+  kind === "EXIF" ? "exif" : kind === "XMP " || kind === "XMP\0" || kind === "_PMX" ? "xmp" : undefined
+
 /** A clean metadata chunk, or undefined to drop it. */
 const cleanMeta = (c: Chunk): Chunk | undefined => {
-  if (c.kind !== "EXIF" && c.kind !== "XMP ") return c
-  const clean = blankBlock(c.kind === "EXIF" ? "exif" : "xmp", c.data)
+  const block = webpMetaBlock(c.kind)
+  if (block === undefined) return c
+  const clean = blankBlock(block, c.data)
   return clean === undefined ? undefined : { kind: c.kind, data: clean }
 }
 
@@ -97,8 +103,9 @@ export const sanitizeWebp = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
   } else {
     out = list.flatMap((c) => (c.kind === "ANMF" ? [cleanFrame(c, mode)] : (cleanMeta(c) ?? [])))
     // A dropped EXIF or XMP chunk takes its VP8X flag with it when no other remains.
-    const gone = (kind: string): boolean => list.some((c) => c.kind === kind) && !out.some((c) => c.kind === kind)
-    const clear = (gone("EXIF") ? 0x08 : 0) | (gone("XMP ") ? 0x04 : 0)
+    const gone = (block: BlockKind): boolean =>
+      list.some((c) => webpMetaBlock(c.kind) === block) && !out.some((c) => webpMetaBlock(c.kind) === block)
+    const clear = (gone("exif") ? 0x08 : 0) | (gone("xmp") ? 0x04 : 0)
     out = out.map((c) => {
       if (c.kind !== "VP8X" || c.data.length === 0 || clear === 0) return c
       const flags = (c.data[0] ?? 0) & ~clear

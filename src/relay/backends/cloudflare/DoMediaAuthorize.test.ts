@@ -8,6 +8,7 @@ import { makeRelay, makeWorld, type MadeRelay } from "../../../testing/do-relay.
 import { INTERNAL_HEADER, MEDIA_AUTHORIZE_PATH, MEDIA_GATE_HEADER } from "./RelayAuthority.js"
 import { KIND_BAN } from "./DoBans.js"
 import { UPLOAD_RATE_LIMIT } from "./DoMedia.js"
+import { DELETE_TOKEN_MARGIN_SECS } from "./NostrRelayDO.js"
 import { RELAY_CORS_HEADERS } from "./Cors.js"
 import worker from "./worker.js"
 
@@ -173,8 +174,24 @@ describe("media authorize: delete (BUD-12)", () => {
       status: 401,
       message: "delete token already used",
     })
-    // kept until created_at + 3600, the end of the proof window
-    expect(tokenRows(made)).toEqual([{ id, keep_until: createdAt + 3600 }])
+    // kept until created_at + 3600, the end of the proof window, plus the margin
+    expect(tokenRows(made)).toEqual([{ id, keep_until: createdAt + 3600 + DELETE_TOKEN_MARGIN_SECS }])
+  })
+
+  test("a token the Worker accepted at the window's edge cannot replay when this object's clock reads later", async () => {
+    const made = makeRelay()
+    const relay = made.relay as unknown as { consumeDeleteToken(id: string, createdAt: number, nowSec: number): boolean }
+    const id = "9".repeat(64)
+    const createdAt = 1_800_000_000
+    expect(relay.consumeDeleteToken(id, createdAt, createdAt + 10)).toBe(true)
+    // The Worker accepts until created_at + 3600 by its own clock; the object reads its clock after that.
+    for (const late of [3600, 3601, 3600 + DELETE_TOKEN_MARGIN_SECS]) {
+      expect(relay.consumeDeleteToken(id, createdAt, createdAt + late)).toBe(false)
+    }
+    // A token created 5 s in the future (the skew allowed) is kept as long past its own window.
+    const future = "8".repeat(64)
+    expect(relay.consumeDeleteToken(future, createdAt + 5, createdAt)).toBe(true)
+    expect(relay.consumeDeleteToken(future, createdAt + 5, createdAt + 5 + 3601)).toBe(false)
   })
 
   test("a far-future created_at cannot pin a row past now + 5 s + 3600 s", async () => {
@@ -182,8 +199,8 @@ describe("media authorize: delete (BUD-12)", () => {
     const at = now()
     await answer(made.relay, del(pk(memberSk), "b".repeat(64), at + 10 * 365 * 86400))
     const [row] = tokenRows(made) as Array<{ keep_until: number }>
-    expect(row!.keep_until).toBeGreaterThanOrEqual(at + 5 + 3600)
-    expect(row!.keep_until).toBeLessThanOrEqual(at + 5 + 3600 + 2)
+    expect(row!.keep_until).toBeGreaterThanOrEqual(at + 5 + 3600 + DELETE_TOKEN_MARGIN_SECS)
+    expect(row!.keep_until).toBeLessThanOrEqual(at + 5 + 3600 + DELETE_TOKEN_MARGIN_SECS + 2)
   })
 
   test("expired ids are pruned on the next delete question", async () => {
@@ -218,6 +235,18 @@ describe("media authorize: delete (BUD-12)", () => {
     expect(await answer(made.relay, del(pk(outsiderSk), "3".repeat(64)))).toEqual({ ok: true, role: "open" })
     // a get still answers "open" for everyone on an open relay, as before
     expect(await answer(made.relay, { verb: "get", pubkey: pk(ownerSk) })).toEqual({ ok: true, role: "open" })
+  })
+
+  test("only RELAY_OWNER_PUBKEY is the owner; a stored owner row answers admin", async () => {
+    for (const env of [ENFORCED, { RELAY_OWNER_PUBKEY: pk(ownerSk) }, {}]) {
+      const made = makeRelay(env)
+      made.sql.exec("INSERT INTO relay_members (pubkey, role, added_at) VALUES (?, 'owner', 0)", pk(adminSk))
+      expect(await answer(made.relay, del(pk(adminSk), "5".repeat(64)))).toEqual({ ok: true, role: "admin" })
+      if (env === ENFORCED) {
+        expect(await answer(made.relay, { verb: "upload", pubkey: pk(adminSk) })).toEqual({ ok: true, role: "admin" })
+        expect(await answer(made.relay, del(pk(ownerSk), "6".repeat(64)))).toEqual({ ok: true, role: "owner" })
+      }
+    }
   })
 
   test("a banned uploader cannot delete", async () => {

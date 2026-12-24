@@ -73,10 +73,15 @@ does not cover the lane.
 
 `packages/*` are pnpm workspace packages; shared versions come from the
 `catalog:` in `pnpm-workspace.yaml`. `packages/blossom-effect` is **private**
-(never published): the root lists it in `devDependencies`, and
+(never published to npm): the root lists it in `devDependencies`, and
 `src/publish-boundary.test.ts` fails if any exported entry point reaches it.
-Only the DO relay lane may import it. Plan:
-`docs/2026-12-24-blossom-effect-package.md` (on the docs PR until it merges).
+Inside this repo only the DO relay lane may import it. Outside it, the owner
+allowed (2026-12-24) consumers such as buzz-school to depend on a **git tag**
+of it, `blossom-effect-v<version>`, through a `file:` path to a checkout of
+that tag; its `package.json` therefore lists exact versions (equal to the
+catalog, checked by `test/location.test.ts`) instead of `catalog:`. How to
+cut and consume a tag: `packages/blossom-effect/README.md`. Plan:
+`docs/2026-12-24-blossom-effect-package.md`.
 
 ### No GitHub-hosted CI
 

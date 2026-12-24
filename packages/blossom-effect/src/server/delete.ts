@@ -4,10 +4,12 @@
  * upload always wins, because the uploader has the bytes in hand.
  *
  * - Upload: write the marker first, put the bytes if absent, then head again
- *   and put them again if they vanished ({@link storeWithMarker}).
+ *   and put them again if they vanished. Last, head its own marker: a takedown
+ *   that removed it meanwhile has it written again, and the bytes put again if
+ *   they went ({@link storeWithMarker}).
  * - Delete: remove markers, list what remains under any tenant, and move the
- *   bytes to `_trash/` only if none remain. Then list again and restore the
- *   bytes if a marker has appeared ({@link deleteBlob}).
+ *   bytes to `_trash/` (or, for a purge, drop them) only if none remain. Then
+ *   list again and put the bytes back if a marker has appeared ({@link deleteBlob}).
  *
  * Who may delete (server policy, BUD-12):
  *
@@ -72,8 +74,13 @@ export const writeMarker = (input: MarkerInput): Effect.Effect<void, StoreError,
 
 /**
  * Put the blob if absent, after its marker was written, then head again and
- * put it again if a racing delete moved it away in between. Returns the
- * stored metadata of an existing blob (the dedup short-circuit), else undefined.
+ * put it again if a racing delete moved it away in between. Then head the
+ * marker: a takedown that ran between the marker write and the put saw no
+ * bytes, removed the marker and answered "absent", and the put that followed
+ * would leave an ownerless blob its uploader cannot delete. So a missing marker
+ * is written again, and the bytes put again if that takedown moved them.
+ * Returns the stored metadata of an existing blob (the dedup short-circuit),
+ * else undefined.
  */
 export const storeWithMarker = (
   marker: MarkerInput,
@@ -83,12 +90,19 @@ export const storeWithMarker = (
 ): Effect.Effect<{ readonly existing?: Record<string, string> }, StoreError, BlobStore> =>
   Effect.gen(function* () {
     const store = yield* BlobStore
+    const markerKey = uploaderMarkerKey(marker.sha256, marker.tenant, marker.pubkey)
     yield* writeMarker(marker)
     const existing = yield* store.head(key)
-    if (existing?.meta?.mime !== undefined) return { existing: { ...existing.meta, size: String(existing.size) } }
-    yield* store.put(key, bytes, meta)
-    if ((yield* store.head(key)) === undefined) yield* store.put(key, bytes, meta)
-    return {}
+    const found = existing?.meta?.mime !== undefined
+    if (!found) {
+      yield* store.put(key, bytes, meta)
+      if ((yield* store.head(key)) === undefined) yield* store.put(key, bytes, meta)
+    }
+    if ((yield* store.head(markerKey)) === undefined) {
+      yield* writeMarker(marker)
+      if ((yield* store.head(key)) === undefined) yield* store.put(key, bytes, found ? { ...existing!.meta } : meta)
+    }
+    return found ? { existing: { ...existing!.meta, size: String(existing!.size) } } : {}
   })
 
 // =============================================================================
@@ -105,7 +119,7 @@ export interface DeleteInput {
   /** The token asked for a hard purge (signed `["purge", "true"]` tag). */
   readonly purge: boolean
   readonly nowSec: number
-  /** Per-isolate budget: a soft delete holds the blob's bytes while it moves them. */
+  /** Per-isolate budget: a delete holds the blob's bytes in memory while it removes them. */
   readonly budget?: UploadBudget
 }
 
@@ -187,12 +201,11 @@ export const deleteBlob = (input: DeleteInput): Effect.Effect<DeleteResult, Medi
     const mode = deleteMode({ purge: input.purge, role: input.role, mine })
     if (mode instanceof MediaError) return yield* Effect.fail(mode)
 
-    // A soft delete may move the bytes, so it holds their size of the budget
-    // before it writes anything: a 429 then leaves the blob untouched.
+    // Every delete may remove the bytes and then have to put them back, so it
+    // holds their size of the budget before it writes anything: a 429 then
+    // leaves the blob untouched.
     let cost = 0
-    if (mode === "uploader" || mode === "takedown") {
-      for (const key of blobKeys) cost += (yield* store.head(key))?.size ?? 0
-    }
+    for (const key of blobKeys) cost += (yield* store.head(key))?.size ?? 0
 
     return yield* reserving(
       input.budget,
@@ -205,34 +218,35 @@ export const deleteBlob = (input: DeleteInput): Effect.Effect<DeleteResult, Medi
 
         if (yield* anyMarker(store, input.sha256)) return { ...base, bytes: "kept" as const }
 
-        if (mode === "purge" || mode === "purge-global") {
-          for (const key of blobKeys) yield* store.delete(key)
-          for (const key of yield* store.list(`${TRASH_PREFIX}${input.sha256}.`, 10)) yield* store.delete(key)
-          return { ...base, bytes: blobKeys.length > 0 ? ("purged" as const) : ("absent" as const) }
-        }
+        const purge = mode === "purge" || mode === "purge-global"
 
-        // Soft delete: copy to _trash/ first, then remove the original, so a
-        // failure in between never loses the bytes.
+        // Hold the bytes in memory before removing them. A soft delete copies
+        // them to _trash/ first, so a failure in between never loses them; a
+        // purge drops them and any earlier trashed copy.
         const moved: Held[] = []
         for (const key of blobKeys) {
           const blob = yield* hold(store, key)
           if (blob === undefined) continue
-          yield* store.put(trashKey(key), blob.bytes, { ...blob.meta, trashed: String(input.nowSec) })
+          if (!purge) yield* store.put(trashKey(key), blob.bytes, { ...blob.meta, trashed: String(input.nowSec) })
           yield* store.delete(key)
           moved.push(blob)
         }
+        if (purge) {
+          for (const key of yield* store.list(`${TRASH_PREFIX}${input.sha256}.`, 10)) yield* store.delete(key)
+        }
         if (moved.length === 0) return { ...base, bytes: "absent" as const }
 
-        // An upload that wrote its marker after our first look wins: put the
+        // An upload that wrote its marker after our first look wins (a dedup
+        // upload already answered 200 on the bytes we just removed): put the
         // bytes back.
         if (yield* anyMarker(store, input.sha256)) {
           for (const blob of moved) {
             yield* store.put(blob.key, blob.bytes, blob.meta)
-            yield* store.delete(trashKey(blob.key))
+            if (!purge) yield* store.delete(trashKey(blob.key))
           }
           return { ...base, bytes: "restored" as const }
         }
-        return { ...base, bytes: "trashed" as const }
+        return { ...base, bytes: purge ? ("purged" as const) : ("trashed" as const) }
       })
     )
   })
