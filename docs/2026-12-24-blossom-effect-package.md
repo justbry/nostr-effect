@@ -202,11 +202,29 @@ The repair of the blobs copied without metadata, which the review put before sta
 | Stage | Content | Behaviour change |
 |---|---|---|
 | 0 (**done**, PR #38) | Workspace plumbing: workspace globs, catalog, the package's own tsconfig, vite includes, the dev-dependency guard (`src/publish-boundary.test.ts`), an empty package with its import-boundary test. Buzz's media e2e suites run in `verify-cf.sh` with `--no-fail-fast`, one result line required per suite, and the `KNOWN_FAILURES` baseline recorded | none |
-| 1 | Move validators, auth, paths, range and imeta. Port `DoMedia.test.ts` into the package. The relay object still serves media, by calling the package | **none** (same answers, byte for byte) |
-| 2 | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media and preflights; one `authorize` call to the object; the memory budget; the single-`get` read; the object's media branch kept behind a rollback flag | none on the wire. Media no longer runs in the object |
-| 3 | BUD-12 delete: tenant-scoped uploader markers (written by every upload from this stage on), takedown with a hard-purge variant, one-time tokens in the object's SQLite, the no-lock race protocol, `_trash/` | new route |
-| 4 | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP, the typed "needs re-encode" orientation result, and the optional canvas helper | client only |
+| 1 (**done**, PR #39) | Move validators, auth, paths, range and imeta. Port `DoMedia.test.ts` into the package. The relay object still serves media, by calling the package | **none** (same answers, byte for byte) |
+| 2 (**done**, PR #40) | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media and preflights; one `authorize` call to the object; the memory budget; the single-`get` read; the object's media branch kept behind a rollback flag | none on the wire. Media no longer runs in the object |
+| 3 (**done**, PR #41) | BUD-12 delete: tenant-scoped uploader markers (written by every upload from this stage on), takedown with a hard-purge variant, one-time tokens in the object's SQLite, the no-lock race protocol, `_trash/` | new route |
+| 4 | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP, the typed "needs re-encode" orientation result, and the optional canvas helper. **Also the metadata policy below:** the sanitizer's three modes, and on the relay the per-tenant setting, the signed keep tag, permissive validators and the server-side GPS check | client; on the relay, opt-in per tenant (unset = today's 422) |
 | 5 (optional) | BUD-05 `PUT /media` with server-side sanitizing; public marks; BUD-04 mirror | new routes, behind config |
+
+## Metadata policy (owner decision, 2026-12-24; built in stage 4)
+
+Uploaded photos keep their metadata (camera, time, colour profile and the rest), but GPS is stripped by default. A user can opt in to keep GPS, and a parent can still choose to strip everything. The preference lives in the app (buzz-school); the relay never learns it, it only enforces what a tenant allows.
+
+| Mode | Kept | Default |
+|---|---|---|
+| `strip` | nothing (today's behaviour) | no |
+| `keep` | everything except location | **yes** |
+| `keep-gps` | everything, location too | opt-in only |
+
+- **Client (`sanitize/`):** `sanitize(bytes, mime, { mode })`. `keep` removes the EXIF GPS IFD (the IFD0 `GPSInfo` pointer, tag 0x8825, and its IFD) in JPEG APP1, PNG `eXIf` and WebP `EXIF`, and the location fields of XMP (`exif:GPS*`, and the `photoshop`/`Iptc4xmpCore` location fields). The result also carries the original's sha256, for the event's `imeta` `ox` (NIP-94), so an original can be compared later. `strip` is today's full strip. Orientation handling is unchanged in every mode.
+- **Relay, per tenant:** a setting (for example `MEDIA_METADATA=strip|keep|keep-gps`) names the most a tenant allows. **Unset means today's behaviour, 422 `metadata forbidden`,** so Buzz's own media e2e and the `KNOWN_FAILURES` baseline stay as they are.
+- **Relay, per upload:** the signed kind 24242 upload token carries `["metadata", "keep"]` or `["metadata", "keep-gps"]`. Metadata is accepted only when the token asks and the tenant allows; otherwise 422 as today.
+- **The relay checks GPS itself and does not trust the client.** Under `keep` it refuses (422) a file that still has a GPS IFD or XMP location fields. A client that forgets to strip cannot leak a location by accident.
+- **Validators:** a permissive mode for JPEG, PNG, WebP and GIF that allows the metadata segments and chunks but still checks structure and the pixel-count bomb. MP4 can carry location too (`udta` `©xyz`, `meta`), so videos get the same three modes or stay `strip` only; decide when stage 4 starts.
+- **Privacy:** reads are member-gated per community, not per file, so a photo kept with GPS is readable by every member of the community. The `keep-gps` opt-in in the app must say so. A narrower audience needs the per-tenant sidecar read gate or a separate bucket (brief, section 3).
+- **Effort:** about 1 to 1.5 days on the relay, about half a day more on the sanitizer.
 
 ## Testing
 
