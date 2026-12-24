@@ -2,7 +2,7 @@
 
 Date: 2026-12-24. Status: research brief; nothing built or deployed. Production was touched only by unauthenticated public requests to `relay.b4uni.com` (results below). No upload, no write, no deploy, no secret.
 
-Scope: the Buzz-compatible Blossom surface of the Durable Object relay, `src/relay/backends/cloudflare/DoMedia.ts` and `DoMediaValidation.ts`, as pinned in production (`ae04727`, the same as fork `main` `472c575` for `src/relay/backends/cloudflare/`). It answers buzz-school PR #2012 (`docs/research/2026-12-24-blossom-picture-store.md`), which listed five limits: gated reads, no delete, metadata refused instead of stripped, blobs without `customMetadata` answering 404, and every media request running in the relay's one Durable Object.
+Scope: the Buzz-compatible Blossom surface of the Durable Object relay, `src/relay/backends/cloudflare/DoMedia.ts` and `DoMediaValidation.ts`, as pinned in production (`ae04727`, the same as fork `main` `472c575` for `src/relay/backends/cloudflare/`). It answers buzz-school PR #2012 (`docs/research/2026-12-24-blossom-picture-store.md`), which listed five limits: gated reads, no delete, metadata refused instead of stripped, blobs without `customMetadata` answering 404 (since repaired, section 3), and every media request running in the relay's one Durable Object.
 
 Upstream references: `~/repos/buzz` at `5dc693aea`; Blossom BUD-01, 02, 05, 11 and 12 (all `draft`, `github.com/hzrd149/blossom/buds/`).
 
@@ -14,9 +14,8 @@ Upstream references: `~/repos/buzz` at `5dc693aea`; Blossom BUD-01, 02, 05, 11 a
 - **Metadata: keep stripping in the client and keep refusing it in the relay on `PUT /upload`.** That is Buzz's deliberate design (#2006). Stripping on `/upload` would store bytes whose hash is not the one the client signed. If server-side stripping is wanted, add it as a separate BUD-05 `PUT /media` route that is clearly a transforming endpoint. Put the stripper (JPEG, PNG and WebP, including orientation detection) in one shared TypeScript module in nostr-effect that buzz-school also uses.
 - **Public reads: defer them.** If a consumer needs them, prefer a separate public bucket on a custom domain (review); per-tenant markers set only by the relay owner or admins, served from the front Worker with a short cache lifetime, are the alternative. Not presigned URLs. **Delete: add BUD-12 `DELETE /<sha256>` now**, for the relay owner or admins (takedown) and for the uploader. It needs an uploader record, which the relay does not write today.
 - **Effort:** move to the front Worker, about 3 to 4 days. Delete, about 2 days. Shared stripper with WebP, about 1.5 days. Public tier, about 1.5 days if wanted. Spend stays at about $0. Every deploy, the delete policy and any public tier are the owner's.
-- **(review) Do two things first, before any of the above.**
-  1. **Repair the 226 blobs without metadata now.** They are every blob the bucket holds, so every stored blob answers 404 today. That is the largest visible defect, and it does not depend on placement. A one-off rewrite run by the owner takes about an hour (section 3).
-  2. **Fix a tenant-scoped key scheme before the delete work writes its first key.** Keys written without a tenant cannot be taken back cheaply.
+- **(review) Fix a tenant-scoped key scheme before the delete work writes its first key.** Keys written without a tenant cannot be taken back cheaply.
+- **The blobs copied without metadata are already repaired** (buzz-school PRs #2015 and #2011; section 3). Nothing in this plan waits on them any more.
 - **(review) Keep the upload limiter exact** by taking the slot in the object, in the admission call the upload already makes. This replaces the earlier choice of a Workers Rate Limiting binding. Guard the Worker's memory with a budget of in-flight bytes.
 
 ## What the code does today
@@ -161,7 +160,7 @@ Answers to the owner's follow-up are in section 5.
   1. **Tenant in every key.** On every accepted upload, including the dedup short-circuit, write `_uploads/<tenant>/<sha256>/<pubkey>` (empty, or `{uploaded}`). That is Buzz's order (`upload_record.rs:10-14`) minus the event id. The earlier draft left the tenant out, which would let one tenant's admin take down bytes another tenant also holds.
   2. **Uploader delete** (signer has a marker for this tenant): remove that marker. Remove the bytes and `_public/<tenant>/<sha>` only when no marker remains under any tenant. The bytes are shared across tenants, as in Buzz.
   3. **Takedown** (signer is the relay owner or an admin of this tenant): remove this tenant's markers and public mark. Remove the bytes when no other tenant holds a marker. With one tenant in production that means the bytes go at once.
-  4. **Legacy blobs** with no markers, including the 226 copied blobs, can be deleted only by takedown.
+  4. **Legacy blobs** with no markers can be deleted only by takedown. That includes the 223 blobs re-uploaded in buzz-school PR #2015, because they were uploaded before uploader records existed.
   5. **Admission first**, so a banned uploader cannot delete.
 - **One authorization call (review).** A delete makes one internal call to the object, for example `/__internal/media/authorize-delete`, that answers admission, the signer's role and token consumption together.
 - **One-time delete tokens (review; idea from blossomflare, `src/worker/blobs.ts:300-308`).**
@@ -186,22 +185,16 @@ Answers to the owner's follow-up are in section 5.
 - **Prune** of unreferenced blobs is a later step. It needs the set of hashes the object's events reference, which an alarm could compute. BUD-12 `/list/<pubkey>` is "optional and unrecommended": skip it.
 - **Effort:** about 2 days, with tests. **Owner:** the deploy, the lifecycle rule, and the policy (may an uploader delete when others reference the blob? I recommend yes, because the bytes stay until the last uploader deletes).
 
-**The 226 blobs without metadata (revised by the review): split into a repair now and a key scheme before delete.**
+**The blobs copied without metadata.** **Done 2026-12-24.** The blobs copied without metadata were re-uploaded through the relay's own `/upload`, 223 of 223 (buzz-school PR #2015, "Announce and result: relay media re-uploaded after the relay move", merged 2026-12-24 07:52 UTC). The copy tool is fixed so it cannot recur: `relay-move copy-media` now copies through the relay's upload, so metadata is always written (buzz-school PR #2011, merged). The earlier figure of 226 came from the cutover record; #2015 counts 223.
 
-- **Repair now.** They are every blob the bucket holds (production facts: 226 blobs, about 3 MB, none with `customMetadata`), so every stored blob answers 404 today.
-  - A one-off rewrite run by the owner fixes them: `get`, sniff with the relay's own `sniff` and validators, then `put` with `customMetadata`.
-  - It takes about an hour for 3 MB. It is a production R2 write, so it needs the lock and the owner's word.
-  - **Check the keys first.** The relay finds a blob with the list prefix `<sha>.` (`DoMedia.ts:437`), so a bare `<sha>` key is never found, whatever its metadata. buzz-school's `copy-media.ts` writes `<sha256><ext>` (buzz-school `stacks/relay-do/README.md:110`), which must mean `<sha>.<ext>` with the dot.
-  - A blob the validators refuse (for example one carrying EXIF) should be reported, not repaired.
 - **Fix the tenant-scoped key scheme before the delete work.** The full per-tenant sidecar read gate (`_meta/<tenant>/<sha>.json`, Buzz's design) can wait. But the uploader and public markers must carry the tenant from the first key written (above). The sidecar gate changes the read path and imeta lookup, so it is a separate design (about 2 days).
 
 ## 4. Cost and effort
 
-Spend is about $0 for every option. There are 226 blobs, about 3 MB (buzz-school `docs/verification/production/2026-12-19-relay-cutover.md:57-63`), well inside R2's free tier (approximate list prices, verify before relying on them: 10 GB stored, 1 M class-A and 10 M class-B operations a month free; egress free). Option B lowers object duration, because uploads no longer keep the object awake. A gated read adds one internal admission request; a public read removes the object's part entirely.
+Spend is about $0 for every option. There are a few hundred blobs, about 3 MB (buzz-school `docs/verification/production/2026-12-19-relay-cutover.md:57-63`; 223 re-uploaded in buzz-school PR #2015), well inside R2's free tier (approximate list prices, verify before relying on them: 10 GB stored, 1 M class-A and 10 M class-B operations a month free; egress free). Option B lowers object duration, because uploads no longer keep the object awake. A gated read adds one internal admission request; a public read removes the object's part entirely.
 
 | Work | Effort | Repository | Owner's part |
 |---|---|---|---|
-| Repair the 226 blobs (review: do first) | about 1 hour, plus a key check | buzz-school script, or a one-off | the production R2 write, under the lock |
 | B: media in the front Worker | 3 to 4 days | nostr-effect, as the `blossom-effect` package | deploy through buzz-school `stacks/relay-do`; confirm the plan's CPU budget; the admission cache TTL |
 | BUD-12 delete with uploader records, one-time tokens, hard purge | about 2.5 days | nostr-effect | deploy; the `_trash/` lifecycle rule; the delete policy; where the records live |
 | Shared stripper (JPEG, PNG, WebP, orientation) | about 1.5 days | nostr-effect, consumed by buzz-school | npm release (`pnpm run release`, needs the publish token) |
@@ -417,7 +410,7 @@ These are public and immutable: they appear on signed-out pages and in shared li
 5. **Delete (changed):** BUD-12 with tenant-scoped uploader records, one-time tokens in the object's SQLite, and the no-lock race protocol. Takedown by the owner or admins, with a hard-purge variant. A 30-day `_trash/` for everything else. The owner decides the lifecycle rule, the policy, and whether the records live in R2 markers (my lean) or in the object's SQLite.
 6. **BUD-05 `PUT /media`:** only if a client cannot strip. Whether upstream Buzz would take it is unknown.
 7. **ICC (changed):** keep refusing, and drop the allowlist idea.
-8. **The 226 blobs (changed):** repair them now with a one-off rewrite run by the owner, after checking their keys. The per-tenant sidecar read gate can wait, but every new key carries the tenant from the start.
+8. **The blobs without metadata: done** (buzz-school PRs #2015 and #2011). The per-tenant sidecar read gate can wait, but every new key carries the tenant from the start.
 9. **Orientation (review):** the stripper returns "needs re-encode" rather than refusing outright, and the package ships an optional canvas re-encode helper.
 10. **Presigned and capability URLs (section 6):**
     - no redirect to presigned R2 (S);

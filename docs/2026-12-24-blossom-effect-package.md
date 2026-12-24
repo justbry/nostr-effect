@@ -197,7 +197,7 @@ Rules carried over from the brief:
 
 ## Stages (one PR each, each green on `verify` and `verify-cf`)
 
-Before stage 0, outside the package (review): **repair the 226 metadata-less blobs** (brief, section 3) with a one-off owner-run rewrite, after checking their keys are `<sha>.<ext>`. It is a production R2 write, so it is the owner's.
+The repair of the blobs copied without metadata, which the review put before stage 0, is **done**: 223 of 223 were re-uploaded through the relay's `/upload` (buzz-school PR #2015, merged 2026-12-24), and `relay-move copy-media` now copies through the same upload (buzz-school PR #2011). No stage waits on it.
 
 | Stage | Content | Behaviour change |
 |---|---|---|
