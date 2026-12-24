@@ -6,9 +6,19 @@
   "type": "module",
   "license": "CC0-1.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./errors": "./src/errors.ts",
+    "./validate": "./src/validate/index.ts",
+    "./auth": "./src/auth/token.ts",
+    "./paths": "./src/paths.ts",
+    "./range": "./src/range.ts",
+    "./body": "./src/body.ts",
+    "./descriptor": "./src/descriptor.ts",
+    "./imeta": "./src/imeta.ts"
   },
   "dependencies": {
+    "@noble/curves": "catalog:",
+    "@noble/hashes": "catalog:",
     "effect": "catalog:"
   }
 }

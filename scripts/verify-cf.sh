@@ -17,6 +17,8 @@ PORT="${PORT:-8788}"
 ALCHEMY_BIN="${ALCHEMY_BIN:-./node_modules/.bin/alchemy}"
 LOG="$(mktemp -t verify-cf-relay.XXXXXX)"
 E2E_LOG="$(mktemp -t verify-cf-e2e.XXXXXX)"
+# The patched Buzz copy is several GB; it is removed on exit, pass or fail.
+BUZZ_COPY="$(mktemp -d -t verify-cf-buzz.XXXXXX)"
 RELAY_PID=""
 
 cleanup() {
@@ -25,6 +27,7 @@ cleanup() {
   local pids
   pids="$(lsof -ti "tcp:$PORT" -sTCP:LISTEN 2>/dev/null || true)"
   [ -n "$pids" ] && kill $pids 2>/dev/null
+  rm -rf "$BUZZ_COPY"
   return 0
 }
 trap cleanup EXIT
@@ -67,7 +70,7 @@ curl -sf "http://127.0.0.1:$PORT/info" >/dev/null || { echo "cf-verify FAILED: r
 export BUZZ_E2E_SUITES="${BUZZ_E2E_SUITES:-e2e_relay e2e_media e2e_media_extended e2e_media_video}"
 echo "== Buzz e2e ($BUZZ_E2E_SUITES), log: $E2E_LOG"
 (
-  BUZZ_SCRATCH="$(mktemp -d -t verify-cf-buzz.XXXXXX)" perl -e 'alarm 560; exec @ARGV' \
+  BUZZ_SCRATCH="$BUZZ_COPY" perl -e 'alarm 560; exec @ARGV' \
     bash scripts/run-buzz-seeded.sh "$BUZZ_REPO" "ws://127.0.0.1:$PORT"
 ) >"$E2E_LOG" 2>&1
 E2E_STATUS=$?

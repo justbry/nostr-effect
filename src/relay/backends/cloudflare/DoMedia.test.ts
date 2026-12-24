@@ -1,12 +1,7 @@
 import { describe, test, expect } from "vite-plus/test"
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "../../../wrappers/pure.js"
 import {
-  MediaError,
-  extractBlossomAuth,
   handleMediaRequest,
-  parseByteRange,
-  validateImetaTags,
-  verifyBlossomAuthEvent,
   type MediaBucket,
   UploadLimiter,
   UPLOAD_MAX_IN_FLIGHT,
@@ -88,47 +83,6 @@ const JPEG = Uint8Array.from([
   0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01,
   0x00, 0x00, 0x3f, 0x00, 0x7b, 0xff, 0xd9,
 ])
-
-describe("verifyBlossomAuthEvent", () => {
-  const ok = (e: Event) => verifyBlossomAuthEvent(e, "upload", HOST, NOW)
-  const x = "a".repeat(64)
-
-  test("accepts a signed, fresh upload proof", () => {
-    expect(() => ok(sign(uploadTags(x)))).not.toThrow()
-  })
-
-  test.each([
-    ["wrong kind", () => sign(uploadTags(x), { kind: 1 })],
-    ["empty content", () => sign(uploadTags(x), { content: "  " })],
-    ["missing t tag", () => sign(uploadTags(x).filter((t) => t[0] !== "t"))],
-    ["wrong verb", () => sign(uploadTags(x).map((t) => (t[0] === "t" ? ["t", "get"] : t)))],
-    ["missing expiration", () => sign(uploadTags(x).filter((t) => t[0] !== "expiration"))],
-    ["expired", () => sign(uploadTags(x).map((t) => (t[0] === "expiration" ? ["expiration", String(NOW - 1)] : t)))],
-    ["stale created_at", () => sign(uploadTags(x), { created_at: NOW - 3601 })],
-    ["future created_at", () => sign(uploadTags(x), { created_at: NOW + 60 })],
-    ["server mismatch", () => sign(uploadTags(x).map((t) => (t[0] === "server" ? ["server", "evil.example"] : t)))],
-    ["tampered signature", () => ({ ...JSON.parse(JSON.stringify(sign(uploadTags(x)))), content: "tampered" }) as Event],
-  ])("rejects %s with 401", (_name, make) => {
-    expect(() => ok(make())).toThrow(MediaError)
-    try {
-      ok(make())
-    } catch (e) {
-      expect((e as MediaError).status).toBe(401)
-    }
-  })
-
-  test("a server tag is optional but binds when present", () => {
-    expect(() => ok(sign(uploadTags(x).filter((t) => t[0] !== "server")))).not.toThrow()
-  })
-})
-
-describe("extractBlossomAuth", () => {
-  test("rejects a missing header, another scheme and bad base64", () => {
-    expect(() => extractBlossomAuth(null)).toThrow(MediaError)
-    expect(() => extractBlossomAuth("Bearer abc")).toThrow(MediaError)
-    expect(() => extractBlossomAuth("Nostr !!!")).toThrow(MediaError)
-  })
-})
 
 describe("PUT /upload", () => {
   test("stores a JPEG and answers a Buzz BlobDescriptor", async () => {
@@ -271,29 +225,6 @@ describe("GET /media", () => {
     expect((await read(bucket, `/media/${"0".repeat(64)}.jpg`, sign(getTags("0".repeat(64))))).status).toBe(404)
     await upload(bucket, JPEG, sign(uploadTags(sha)), sha)
     expect((await read(bucket, `/media/${sha}.thumb.jpg`, sign(getTags(sha)))).status).toBe(200)
-  })
-})
-
-describe("validateImetaTags", () => {
-  const sha = "a".repeat(64)
-  const bases = [`http://${HOST}/media`]
-  const tag = (...parts: string[]): string[][] => [["imeta", ...parts]]
-
-  test("accepts a local blob and rejects external, incomplete and mismatched tags", () => {
-    const good = tag(`url http://${HOST}/media/${sha}.jpg`, "m image/jpeg", `x ${sha}`, "size 347")
-    expect(validateImetaTags(good, bases)).toBeUndefined()
-    expect(validateImetaTags(tag(`url https://evil.com/media/${sha}.jpg`, "m image/jpeg", `x ${sha}`, "size 1"), bases)).toMatch(/local/)
-    expect(validateImetaTags(tag(`url http://${HOST}/media/${sha}.jpg`), bases)).toMatch(/must include/)
-    expect(validateImetaTags(tag(`url http://${HOST}/media/${sha}.png`, "m image/jpeg", `x ${sha}`, "size 1"), bases)).toMatch(/extension/)
-  })
-})
-
-describe("parseByteRange", () => {
-  test("parses closed, open and suffix ranges", () => {
-    expect(parseByteRange("bytes=0-99", 1000)).toEqual([0, 99])
-    expect(parseByteRange("bytes=-100", 1000)).toEqual([900, 999])
-    expect(parseByteRange("bytes=10-", 1000)?.[0]).toBe(10)
-    expect(parseByteRange("bytes=9-3", 1000)).toBeUndefined()
   })
 })
 
