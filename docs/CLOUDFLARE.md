@@ -417,6 +417,20 @@ What delete does not do: it does not remove events that reference the blob (they
 max-age=31536000, immutable`); reads are not checked against markers, so a blob another tenant still holds stays
 readable by hash on every tenant; neither the markers nor the bytes are in the nightly backup.
 
+**Metadata (stage 4).** By default every image and video carrying metadata is refused, `422 metadata forbidden`
+(Buzz's rule). `MEDIA_METADATA` lets a host keep it: `strip` (default), `keep` (everything but location) or
+`keep-gps`; one value for every host, or `relay.b4uni.com=keep,*=strip` per tenant key (an entry that does not parse is
+ignored; a host no entry names gets `strip`). An upload asks for a mode with the signed tag `["metadata", "keep"]` or
+`["metadata", "keep-gps"]` in its kind 24242 token. The mode used is the one asked for when the host allows that much,
+else `strip`; a repeated or unknown `metadata` tag is `400 invalid metadata tag`. Under `keep` the relay looks for
+location itself and refuses `422 location metadata forbidden`: the EXIF GPS IFD, XMP location properties (every packet,
+extended XMP reassembled), IPTC and Photoshop place names, MP4 `©xyz`, `loci`, Apple `com.apple.quicktime.location.*`
+items and unknown `uuid` boxes; metadata it cannot parse or verify (malformed EXIF, compressed PNG XMP, unknown MP4
+`udta`/`meta` children) is refused too. In every mode bytes after an image's end marker (Google Motion Photos) and
+timed-metadata or GPMF tracks in MP4 are refused. Reads are member-gated per community, not per file, so a photo kept
+with GPS is readable by every member. The rollback path (`MEDIA_VIA_OBJECT=true`) always strips. `imeta` may carry `ox`
+(NIP-94, the original's sha256), a fork addition. `blossom-effect/sanitize` makes a file pass for a mode before upload.
+
 Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than
 Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored
 original, and the descriptor omits `thumb`); uploader markers keep the key and time but no event id (Buzz's

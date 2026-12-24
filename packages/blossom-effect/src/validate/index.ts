@@ -11,12 +11,13 @@
  */
 
 import { MediaError } from "../errors.js"
+import type { MetadataMode } from "../metadata.js"
 import { validateFileContent } from "./file.js"
 import { validateImage } from "./image.js"
 import { validateMp4 } from "./mp4.js"
 import { looksLikeIsoBmff, sniff, type Sniffed } from "./sniff.js"
 
-export { invalidImage, MediaError, metadataForbidden, unauthorized } from "../errors.js"
+export { invalidImage, locationForbidden, MediaError, metadataForbidden, unauthorized } from "../errors.js"
 export { BUZZ_LIMITS, DEFAULT_MAX_UPLOAD_BYTES, isSafeExt, serveInline, validateFileContent } from "./file.js"
 export { validateImage } from "./image.js"
 export { validateMp4, type VideoMeta } from "./mp4.js"
@@ -27,8 +28,12 @@ export interface Classified {
   readonly extra: Record<string, string>
 }
 
-/** Pick the video, image or generic-file pipeline from the bytes, never the header. */
-export const classify = (bytes: Uint8Array, legacyRoute: boolean, maxBytes: number): Classified => {
+/**
+ * Pick the video, image or generic-file pipeline from the bytes, never the
+ * header. `mode` is the metadata the upload may keep (../metadata.ts); the
+ * default, `strip`, is Buzz's rule.
+ */
+export const classify = (bytes: Uint8Array, legacyRoute: boolean, maxBytes: number, mode: MetadataMode = "strip"): Classified => {
   const kind = sniff(bytes.subarray(0, 4096))
   if (kind?.mime === "video/mp4" || looksLikeIsoBmff(bytes.subarray(0, 4096))) {
     const meta = validateMp4(bytes, maxBytes)
@@ -39,7 +44,7 @@ export const classify = (bytes: Uint8Array, legacyRoute: boolean, maxBytes: numb
   }
   const full = sniff(bytes)
   if (full !== undefined && full.mime.startsWith("image/") && ["image/jpeg", "image/png", "image/gif", "image/webp"].includes(full.mime)) {
-    const { sniffed, dim } = validateImage(bytes, full, maxBytes)
+    const { sniffed, dim } = validateImage(bytes, full, maxBytes, mode)
     return { sniffed, extra: { dim } }
   }
   if (legacyRoute) throw new MediaError(415, `disallowed content type: ${full?.mime ?? "application/octet-stream"}`)

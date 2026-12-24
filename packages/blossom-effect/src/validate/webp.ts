@@ -1,7 +1,17 @@
-import { invalidImage, metadataForbidden } from "../errors.js"
+import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
+import type { MetadataMode } from "../metadata.js"
+import { blockHasLocation } from "../sanitize/exif.js"
 import { ascii, byteAt, le32 } from "./bytes.js"
 
-const validateWebpFrame = (payload: Uint8Array): void => {
+/** Under `keep`: an EXIF or XMP chunk that carries location. */
+const checkLocation = (kind: string, data: Uint8Array, mode: MetadataMode): void => {
+  if (mode !== "keep") return
+  if ((kind === "EXIF" && blockHasLocation("exif", data)) || (kind === "XMP " && blockHasLocation("xmp", data))) {
+    throw locationForbidden()
+  }
+}
+
+const validateWebpFrame = (payload: Uint8Array, mode: MetadataMode = "strip"): void => {
   if (payload.length < 16) throw invalidImage()
   let i = 16
   let sawAlpha = false
@@ -17,13 +27,19 @@ const validateWebpFrame = (payload: Uint8Array): void => {
     else if (kind === "VP8 " && !sawImage) sawImage = true
     else if (kind === "VP8L" && !sawAlpha && !sawImage) sawImage = true
     else if (kind === "ALPH" || kind === "VP8 " || kind === "VP8L") throw invalidImage()
+    else if (mode !== "strip") checkLocation(kind, payload.subarray(next - len - (len & 1), next - (len & 1)), mode)
     else throw metadataForbidden()
   }
   if (!sawImage) throw invalidImage()
 }
 
-/** WebP: image, alpha and animation chunks only; no ICC, EXIF or XMP. */
-export const validateWebp = (bytes: Uint8Array): void => {
+/**
+ * WebP. `strip`: image, alpha and animation chunks only; no ICC, EXIF or XMP.
+ * `keep` and `keep-gps`: any chunk and VP8X flag; `keep` refuses location in
+ * EXIF and XMP chunks (top level and in frames). The RIFF size must match in
+ * every mode.
+ */
+export const validateWebp = (bytes: Uint8Array, mode: MetadataMode = "strip"): void => {
   if (bytes.length < 12 || ascii(bytes, 0, 4) !== "RIFF" || ascii(bytes, 8, 12) !== "WEBP") throw invalidImage()
   if (le32(bytes, 4) + 8 !== bytes.length) throw metadataForbidden()
   let i = 12
@@ -35,6 +51,11 @@ export const validateWebp = (bytes: Uint8Array): void => {
     const next = start + len + (len & 1)
     if (next > bytes.length) throw invalidImage()
     i = next
+    if (mode !== "strip") {
+      if (kind === "ANMF") validateWebpFrame(bytes.subarray(start, start + len), mode)
+      else checkLocation(kind, bytes.subarray(start, start + len), mode)
+      continue
+    }
     if (!["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF"].includes(kind)) throw metadataForbidden()
     if (kind === "VP8X") {
       if ((byteAt(bytes, start) & (0x20 | 0x08 | 0x04)) !== 0) throw metadataForbidden()

@@ -299,3 +299,214 @@ export const corpus = (): Array<[string, Uint8Array]> => [
   ["text", TEXT],
   ["empty", new Uint8Array(0)],
 ]
+
+// =============================================================================
+// Metadata (stage 4): EXIF/TIFF, XMP, IPTC and the containers that carry them
+// =============================================================================
+
+/** One TIFF field; `encode` writes its value bytes in the block's byte order. */
+export interface TiffField {
+  readonly tag: number
+  readonly type: number
+  readonly count: number
+  readonly encode: (le: boolean) => number[]
+}
+
+const w16 = (le: boolean, n: number): number[] => (le ? u16le(n) : u16be(n))
+const w32 = (le: boolean, n: number): number[] => (le ? u32le(n) : u32be(n))
+
+export const tiffAscii = (tag: number, s: string): TiffField => ({
+  tag,
+  type: 2,
+  count: s.length + 1,
+  encode: () => [...latin1(s), 0],
+})
+export const tiffShort = (tag: number, v: number): TiffField => ({ tag, type: 3, count: 1, encode: (le) => w16(le, v) })
+export const tiffRational = (tag: number, values: ReadonlyArray<readonly [number, number]>): TiffField => ({
+  tag,
+  type: 5,
+  count: values.length,
+  encode: (le) => values.flatMap(([n, d]) => [...w32(le, n), ...w32(le, d)]),
+})
+export const tiffUndefined = (tag: number, data: Uint8Array): TiffField => ({ tag, type: 7, count: data.length, encode: () => [...data] })
+
+/** A GPS IFD body: latitude 40°26'46.14"N, longitude 79°58'56.4"W. */
+export const GPS_FIELDS: TiffField[] = [
+  tiffAscii(0x0001, "N"),
+  tiffRational(0x0002, [[40, 1], [26, 1], [4614, 100]]),
+  tiffAscii(0x0003, "W"),
+  tiffRational(0x0004, [[79, 1], [58, 1], [5640, 100]]),
+]
+
+export const CAMERA_FIELDS = (orientation = 1): TiffField[] => [
+  tiffAscii(0x010f, "Canon"),
+  tiffAscii(0x0110, "EOS R5"),
+  tiffShort(0x0112, orientation),
+]
+
+/**
+ * A TIFF block: header, IFD0 (plus a GPSInfo pointer when `gps` is given),
+ * the GPS IFD, then the out-of-line values.
+ */
+export const tiff = (opts: { le?: boolean | undefined; ifd0?: TiffField[] | undefined; gps?: TiffField[] | undefined } = {}): Uint8Array => {
+  const le = opts.le ?? false
+  const ifd0 = opts.ifd0 ?? CAMERA_FIELDS()
+  const gps = opts.gps
+  const n0 = ifd0.length + (gps === undefined ? 0 : 1)
+  const ifd0At = 8
+  const gpsAt = ifd0At + 2 + 12 * n0 + 4
+  const dataAt = gpsAt + (gps === undefined ? 0 : 2 + 12 * gps.length + 4)
+  const data: number[] = []
+  const table = (fields: ReadonlyArray<TiffField>, extra: number[][] = []): number[] => {
+    const out: number[] = [...w16(le, fields.length + extra.length)]
+    for (const f of fields) {
+      const value = f.encode(le)
+      out.push(...w16(le, f.tag), ...w16(le, f.type), ...w32(le, f.count))
+      if (value.length <= 4) out.push(...value, ...new Array<number>(4 - value.length).fill(0))
+      else {
+        out.push(...w32(le, dataAt + data.length))
+        data.push(...value, ...(value.length & 1 ? [0] : []))
+      }
+    }
+    for (const e of extra) out.push(...e)
+    out.push(0, 0, 0, 0)
+    return out
+  }
+  const gpsPointer = gps === undefined ? [] : [[...w16(le, 0x8825), ...w16(le, 4), ...w32(le, 1), ...w32(le, gpsAt)]]
+  // Out-of-line values follow both tables: IFD0's first, then the GPS IFD's.
+  const t0 = table(ifd0, gpsPointer)
+  const tg = gps === undefined ? [] : table(gps)
+  return bytes(le ? [0x49, 0x49, 0x2a, 0] : [0x4d, 0x4d, 0, 0x2a], w32(le, ifd0At), t0, tg, data)
+}
+
+export const exifBlock = (t: Uint8Array): Uint8Array => bytes("Exif\0\0", t)
+
+/** An XMP packet with the camera make, and optionally GPS (attribute form) and a city (element form). */
+export const xmpPacket = (opts: { gps?: boolean | undefined; city?: boolean | undefined; pad?: number | undefined } = {}): Uint8Array =>
+  bytes(
+    '<?xpacket begin="\xef\xbb\xbf" id="W5M0MpCehiHzreSzNTczkc9d"?>',
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
+    '<rdf:Description rdf:about="" tiff:Make="Canon"',
+    opts.gps ? ' exif:GPSLatitude="40,26.769N" exif:GPSLongitude="79,58.94W"' : "",
+    ">",
+    opts.city ? "<photoshop:City>Pittsburgh</photoshop:City>" : "",
+    "<dc:format>image/jpeg</dc:format></rdf:Description></rdf:RDF></x:xmpmeta>",
+    " ".repeat(opts.pad ?? 0),
+    '<?xpacket end="w"?>'
+  )
+
+/** IPTC-IIM datasets `[record, dataset, value]`. */
+export const iptc = (datasets: ReadonlyArray<readonly [number, number, string]>): Uint8Array =>
+  bytes(...datasets.map(([r, d, v]) => bytes([0x1c, r, d], u16be(v.length), v)))
+
+export const IPTC_CITY = iptc([[2, 5, "Title"], [2, 90, "Pittsburgh"], [2, 101, "USA"]])
+export const IPTC_PLAIN = iptc([[2, 5, "Title"], [2, 120, "A caption"]])
+
+/** Photoshop image resources: one 8BIM block per `[id, data]`. */
+export const photoshop = (resources: ReadonlyArray<readonly [number, Uint8Array]>): Uint8Array =>
+  bytes(
+    "Photoshop 3.0\0",
+    ...resources.map(([id, data]) => bytes("8BIM", u16be(id), [0, 0], u32be(data.length), data, data.length & 1 ? [0] : []))
+  )
+
+export const jpegApp = (marker: number, payload: Uint8Array | string): Uint8Array => jpegSegment(marker, payload)
+export const jpegExif = (t: Uint8Array): Uint8Array => jpegSegment(0xe1, exifBlock(t))
+export const jpegXmp = (packet: Uint8Array): Uint8Array => jpegSegment(0xe1, bytes("http://ns.adobe.com/xap/1.0/\0", packet))
+/** An extended-XMP APP1 chunk: GUID, full length, offset, data. */
+export const jpegXmpExt = (guid: string, full: number, offset: number, data: Uint8Array): Uint8Array =>
+  jpegSegment(0xe1, bytes("http://ns.adobe.com/xmp/extension/\0", guid.padEnd(32, "0").slice(0, 32), u32be(full), u32be(offset), data))
+export const JPEG_ICC = jpegSegment(0xe2, bytes("ICC_PROFILE\0", [1, 1], new Uint8Array(16)))
+export const JPEG_MPF = jpegSegment(0xe2, bytes("MPF\0", [0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]))
+export const jpegPhotoshop = (resources: ReadonlyArray<readonly [number, Uint8Array]>): Uint8Array =>
+  jpegSegment(0xed, photoshop(resources))
+
+/** A camera JPEG: JFIF, EXIF (optionally with GPS), XMP, ICC, IPTC and a comment. */
+export const cameraJpeg = (opts: { le?: boolean; gps?: boolean; orientation?: number } = {}): Uint8Array =>
+  jpeg({
+    before: [
+      JFIF_APP0,
+      jpegExif(tiff({ le: opts.le, ifd0: CAMERA_FIELDS(opts.orientation), gps: opts.gps ? GPS_FIELDS : undefined })),
+      jpegXmp(xmpPacket({ gps: opts.gps, city: opts.gps })),
+      JPEG_ICC,
+      jpegPhotoshop([[0x0404, opts.gps ? IPTC_CITY : IPTC_PLAIN]]),
+      JPEG_COMMENT,
+    ],
+  })
+
+/** Hex-encode a block the way ImageMagick writes a PNG raw profile. */
+export const rawProfile = (type: string, data: Uint8Array): Uint8Array => {
+  const hex = Array.from(data, (b) => b.toString(16).padStart(2, "0")).join("")
+  const lines = hex.match(/.{1,72}/g) ?? []
+  return bytes(`Raw profile type ${type}\0\n${type}\n${String(data.length).padStart(8, " ")}\n${lines.join("\n")}\n`)
+}
+
+export const pngItxt = (key: string, text: Uint8Array | string, compressed = false): Uint8Array =>
+  pngChunk("iTXt", bytes(key, [0, compressed ? 1 : 0, 0], "", [0], "", [0], text))
+
+export const PNG_ICCP = pngChunk("iCCP", bytes("icc\0", [0], [0x78, 0x9c, 0x03, 0x00]))
+export const PNG_PHYS = pngChunk("pHYs", bytes(u32be(2835), u32be(2835), [1]))
+export const PNG_TIME = pngChunk("tIME", bytes(u16be(2026), [12, 24, 8, 0, 0]))
+
+/** A camera PNG: eXIf (optionally with GPS), iCCP, pHYs, iTXt XMP, tIME. */
+export const cameraPng = (opts: { le?: boolean; gps?: boolean; orientation?: number } = {}): Uint8Array =>
+  png({
+    extra: [
+      PNG_ICCP,
+      PNG_PHYS,
+      pngChunk("eXIf", tiff({ le: opts.le ?? true, ifd0: CAMERA_FIELDS(opts.orientation), gps: opts.gps ? GPS_FIELDS : undefined })),
+      pngItxt("XML:com.adobe.xmp", xmpPacket({ gps: opts.gps })),
+      PNG_TIME,
+    ],
+  })
+
+/** A camera WebP: VP8X with ICC, EXIF and XMP flags and chunks. */
+export const cameraWebp = (opts: { le?: boolean; gps?: boolean; orientation?: number } = {}): Uint8Array =>
+  riff([
+    vp8x(0x20 | 0x10 | 0x08 | 0x04, 2, 3),
+    riffChunk("ICCP", new Uint8Array(12)),
+    riffChunk("ALPH", [0]),
+    vp8(2, 3),
+    riffChunk("EXIF", tiff({ le: opts.le ?? true, ifd0: CAMERA_FIELDS(opts.orientation), gps: opts.gps ? GPS_FIELDS : undefined })),
+    riffChunk("XMP ", xmpPacket({ gps: opts.gps })),
+  ])
+
+/** The XMP application extension as writers store it: the raw packet and the 258-byte magic trailer. */
+export const gifXmp = (packet: Uint8Array): Uint8Array => {
+  const trailer = [0x01, ...Array.from({ length: 256 }, (_, k) => 0xff - k), 0x00]
+  return bytes([0x21, 0xff, 0x0b], "XMP DataXMP", packet, trailer)
+}
+
+/** A GIF with a comment, a loop block and XMP (optionally with GPS). */
+export const cameraGif = (opts: { gps?: boolean | undefined } = {}): Uint8Array =>
+  gif({ ext: [GIF_NETSCAPE, GIF_COMMENT, gifXmp(xmpPacket({ gps: opts.gps })), bytes(GIF_GCE)] })
+
+/** Every metadata fixture, named, with whether it carries location. */
+export const metadataCorpus = (): Array<[string, Uint8Array, boolean]> => [
+  ["jpeg-camera-mm", cameraJpeg(), false],
+  ["jpeg-camera-ii", cameraJpeg({ le: true }), false],
+  ["jpeg-gps-mm", cameraJpeg({ gps: true }), true],
+  ["jpeg-gps-ii", cameraJpeg({ le: true, gps: true }), true],
+  ["jpeg-rotated", cameraJpeg({ orientation: 6 }), false],
+  ["jpeg-exif-gps-only", jpeg({ before: [JFIF_APP0, jpegExif(tiff({ gps: GPS_FIELDS }))] }), true],
+  ["jpeg-xmp-gps-only", jpeg({ before: [jpegXmp(xmpPacket({ gps: true }))] }), true],
+  ["jpeg-iptc-city", jpeg({ before: [jpegPhotoshop([[0x0404, IPTC_CITY]])] }), true],
+  ["jpeg-mpf", jpeg({ before: [JFIF_APP0, JPEG_MPF, JFIF_BAD_THUMB] }), false],
+  ["png-camera", cameraPng(), false],
+  ["png-camera-mm", cameraPng({ le: false }), false],
+  ["png-gps", cameraPng({ gps: true }), true],
+  ["png-rotated", cameraPng({ orientation: 8 }), false],
+  ["png-raw-exif-gps", png({ extra: [pngChunk("tEXt", rawProfile("exif", exifBlock(tiff({ gps: GPS_FIELDS }))))] }), true],
+  ["png-raw-exif", png({ extra: [pngChunk("tEXt", rawProfile("exif", exifBlock(tiff())))] }), false],
+  ["png-ztxt-xmp", png({ extra: [pngChunk("zTXt", bytes("XML:com.adobe.xmp\0\0", [0x78, 0x9c, 0x03, 0x00]))] }), true],
+  ["png-itxt-compressed-xmp", png({ extra: [pngItxt("XML:com.adobe.xmp", bytes([0x78, 0x9c, 0x03, 0x00]), true)] }), true],
+  ["png-text-comment", png({ extra: [pngChunk("tEXt", bytes("Comment\0hello")), pngChunk("zTXt", bytes("Comment\0\0", [0x78, 0x9c, 0x03, 0x00]))] }), false],
+  ["webp-camera", cameraWebp(), false],
+  ["webp-gps", cameraWebp({ gps: true }), true],
+  ["webp-gps-mm", cameraWebp({ le: false, gps: true }), true],
+  ["webp-rotated", cameraWebp({ orientation: 3 }), false],
+  ["webp-anim-xmp-gps", webpAnimated([vp8(), riffChunk("XMP ", xmpPacket({ gps: true }))]), true],
+  ["webp-unknown", webpExtended(0x10, [riffChunk("ZZZZ", [1, 2, 3])]), false],
+  ["gif-camera", cameraGif(), false],
+  ["gif-gps", cameraGif({ gps: true }), true],
+  ["gif-plain-text", gif({ ext: [bytes([0x21, 0x01, 0x0c], new Uint8Array(12), [0x02, 0x41, 0x42, 0x00]), bytes(GIF_GCE)] }), false],
+]

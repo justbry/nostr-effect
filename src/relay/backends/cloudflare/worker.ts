@@ -16,6 +16,7 @@ import { toFetchHandler } from "blossom-effect/server/fetch"
 import { BlobIndexFromStore } from "blossom-effect/store/index"
 import { mediaMaxBytesOf, type MediaBucket } from "./DoMedia.js"
 import { RELAY_CORS_HEADERS } from "./Cors.js"
+import { metadataPolicyOf } from "./media/metadataPolicy.js"
 import { R2BlobStoreLive } from "./media/R2Adapter.js"
 import { WorkerHooksLive } from "./media/hooks.js"
 
@@ -59,6 +60,7 @@ const mediaHandlerFor = (env: Env): ((request: Request) => Promise<Response>) =>
         extraHeaders: { ...RELAY_CORS_HEADERS },
         tenant: (url) => tenantKeyFromUrl(url.href),
         budget: budgetFor(env),
+        metadataAllowed: metadataPolicyOf(env.MEDIA_METADATA),
         unconfigured: bucket === undefined,
       },
       Layer.mergeAll(storage, WorkerHooksLive(env))

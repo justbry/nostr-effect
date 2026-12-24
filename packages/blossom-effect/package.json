@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./errors": "./src/errors.ts",
+    "./metadata": "./src/metadata.ts",
     "./validate": "./src/validate/index.ts",
     "./auth": "./src/auth/token.ts",
     "./paths": "./src/paths.ts",
@@ -24,7 +25,8 @@
     "./store/index": "./src/store/BlobIndex.ts",
     "./store/keys": "./src/store/keys.ts",
     "./store/memory": "./src/store/memory.ts",
-    "./testing": "./src/store/contract.ts"
+    "./testing": "./src/store/contract.ts",
+    "./sanitize": "./src/sanitize/index.ts"
   },
   "dependencies": {
     "@noble/curves": "catalog:",

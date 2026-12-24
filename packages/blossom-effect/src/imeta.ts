@@ -21,10 +21,14 @@ export interface ImetaBucket {
 }
 
 export const ALLOWED_IMETA_KEYS = new Set([
-  "url", "m", "x", "size", "dim", "blurhash", "alt", "thumb", "fallback", "duration", "bitrate", "image", "filename",
+  "url", "m", "x", "ox", "size", "dim", "blurhash", "alt", "thumb", "fallback", "duration", "bitrate", "image", "filename",
 ])
+/**
+ * `ox` (NIP-94: sha256 of the original before transformations) is a fork
+ * addition (stage 4), optional; Buzz's list has no `ox`.
+ */
 export const SINGLETON_IMETA_KEYS = new Set([
-  "url", "m", "x", "size", "dim", "blurhash", "thumb", "alt", "duration", "bitrate", "image", "filename",
+  "url", "m", "x", "ox", "size", "dim", "blurhash", "thumb", "alt", "duration", "bitrate", "image", "filename",
 ])
 export const MEDIA_MIMES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4"])
 export const MIME_EXT: Record<string, string> = {
@@ -75,6 +79,9 @@ export const validateImetaTags = (tags: ReadonlyArray<readonly string[]>, bases:
           if (!hasHex64(value)) return "imeta x must be a 64-char lowercase hex SHA-256"
           x = value
           hasX = true
+          break
+        case "ox":
+          if (!hasHex64(value)) return "imeta ox must be a 64-char lowercase hex SHA-256"
           break
         case "size":
           if (!/^\d+$/.test(value) || Number(value) <= 0) return "imeta size must be a positive integer"
