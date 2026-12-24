@@ -11,11 +11,16 @@
  *   passes, the handler answers its own local error. This keeps the stage 1
  *   order, where the object's gate came before every media check.
  * - `pubkey` set: gate, then admission (membership and bans), then, for
- *   `verb: "upload"`, one slot of the per-key upload rate limit.
+ *   `verb: "upload"`, one slot of the per-key upload rate limit; for
+ *   `verb: "delete"`, consumption of the one-time token `tokenId`.
+ *
+ * `Authorized.role` is the signer's relay role. For `delete` it is the role
+ * even on an open relay (the owner and stored admins), because takedown
+ * depends on it.
  */
 import { Context, Data, type Effect } from "effect"
 
-export type Verb = "get" | "upload"
+export type Verb = "get" | "upload" | "delete"
 
 export interface Attestation {
   /** The request's NIP-OA tag (`X-Auth-Tag` header), if any. */
@@ -30,6 +35,11 @@ export interface AuthorizeInput {
   readonly verb: Verb
   readonly pubkey?: string
   readonly attestation?: Attestation
+  /**
+   * `verb: "delete"` only: the id of the signed kind 24242 token. The host
+   * consumes it (BUD-12 delete tokens are one-time) and refuses a reused id.
+   */
+  readonly tokenId?: string
 }
 
 export interface Authorized {

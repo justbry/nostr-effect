@@ -33,6 +33,10 @@ export const fakeBucket = (): FakeMediaBucket => {
       const data = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
       store.set(key, { data: data.slice(), meta: { ...options?.customMetadata } })
     },
+    delete: async (key) => {
+      calls.push("delete")
+      store.delete(key)
+    },
     list: async (options) => {
       calls.push("list")
       return {

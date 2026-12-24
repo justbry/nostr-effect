@@ -27,13 +27,14 @@ describe("R2 adapter", () => {
     const fail = async (): Promise<never> => {
       throw boom
     }
-    const bucket: MediaBucket = { head: fail, get: fail, put: fail, list: fail }
+    const bucket: MediaBucket = { head: fail, get: fail, put: fail, delete: fail, list: fail }
     const store = makeR2BlobStore(bucket)
     for (const effect of [
       store.head("k"),
       store.get("k"),
       store.get("k", { offset: 0, length: 1 }),
       store.put("k", new Uint8Array(1), {}),
+      store.delete("k"),
       store.list("k", 1),
     ] as const) {
       const error = await Effect.runPromise(Effect.flip(effect as Effect.Effect<unknown, StoreError>))

@@ -122,6 +122,9 @@ const fakeBucket = (): FakeBucket => {
       const o = store.get(key)
       return o ? { key, size: o.data.byteLength, customMetadata: { ...o.meta } } : null
     },
+    delete: async (key) => {
+      store.delete(key)
+    },
     get: async (key, options) => {
       const o = store.get(key)
       if (!o) return null

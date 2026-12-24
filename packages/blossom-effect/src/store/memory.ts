@@ -43,6 +43,10 @@ export const makeMemoryStore = (): MemoryStore => {
         return { key, size: o.bytes.byteLength, meta: { ...o.meta }, body: new Blob([data.slice()]).stream() }
       }),
     put: (key, bytes, meta) => Effect.sync(() => seed(key, bytes, meta)),
+    delete: (key) =>
+      Effect.sync(() => {
+        entries.delete(key)
+      }),
     list: (prefix, limit) =>
       Effect.sync(() =>
         [...entries.keys()]

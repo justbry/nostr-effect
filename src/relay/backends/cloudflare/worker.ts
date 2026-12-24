@@ -10,7 +10,7 @@ import { isInternalPath, stripInternal } from "./RelayAuthority.js"
 import { stubFor } from "./Namespace.js"
 import { handleImportDoor, isImportPath } from "./DoImport.js"
 import { Layer } from "effect"
-import { isMediaRoute, UnconfiguredStorage } from "blossom-effect/server"
+import { isBlossomRoute, UnconfiguredStorage } from "blossom-effect/server"
 import { DEFAULT_UPLOAD_BUDGET_BYTES, UploadBudget } from "blossom-effect/server/budget"
 import { toFetchHandler } from "blossom-effect/server/fetch"
 import { BlobIndexFromStore } from "blossom-effect/store/index"
@@ -79,10 +79,11 @@ export default {
    * (`/__import/*`, token-gated, DoImport.ts) and, on a tenant host, the git
    * gateway (`/git/*`, forwarded through the optional `GIT` service binding).
    *
-   * Blossom media (GET/HEAD/PUT of the media routes) of a tenant host is served
-   * here, from R2, so uploads never run inside the relay object; the object is
-   * asked exactly one authorize question per request. `MEDIA_VIA_OBJECT=true`
-   * forwards media to the object instead, as before (rollback).
+   * Blossom media (GET/HEAD/PUT of the media routes, and BUD-12 DELETE) of a
+   * tenant host is served here, from R2, so uploads never run inside the relay
+   * object; the object is asked exactly one authorize question per request.
+   * `MEDIA_VIA_OBJECT=true` forwards media to the object instead, as before
+   * (rollback; the object has no delete, so a DELETE there is not served).
    */
   async fetch(request: Request, env: Env): Promise<Response> {
     // Internal calls (the RelayAuthority entrypoint) never come in by HTTP.
@@ -117,7 +118,7 @@ export default {
       forwarded = new Request(forwarded, { headers })
     }
     // Unmapped hosts never reach media: only their NIP-11 got this far.
-    if (tenant !== UNMAPPED_TENANT && env.MEDIA_VIA_OBJECT !== "true" && isMediaRoute(request.method, pathname)) {
+    if (tenant !== UNMAPPED_TENANT && env.MEDIA_VIA_OBJECT !== "true" && isBlossomRoute(request.method, pathname)) {
       return mediaHandlerFor(env)(forwarded)
     }
     return stubFor(env, tenant).fetch(forwarded)

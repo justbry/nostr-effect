@@ -4,7 +4,8 @@
  * `authorize` is exactly one internal POST to the tenant's object
  * ({@link MEDIA_AUTHORIZE_PATH}, answered by `NostrRelayDO`). Wire protocol:
  *
- *   request  `{verb: "get"|"upload", pubkey?, authTag?, authCreatedAt?}`
+ *   request  `{verb: "get"|"upload"|"delete", pubkey?, authTag?, authCreatedAt?, tokenId?}`
+ *            (`tokenId` with `verb: "delete"` and a pubkey: the object consumes it)
  *   gate     any status, `X-Media-Gate: refused`: the object's own refusal
  *            (503 import in progress, 404 tenant not bindable), sent on as is
  *   200      `{ok: true, role}` | `{ok: false, kind: "denied", status, message}`
@@ -30,10 +31,12 @@ import { INTERNAL_HEADER, MEDIA_AUTHORIZE_PATH, MEDIA_GATE_HEADER } from "../Rel
 
 /** The request body of {@link MEDIA_AUTHORIZE_PATH}. */
 export interface MediaAuthorizeBody {
-  readonly verb: "get" | "upload"
+  readonly verb: "get" | "upload" | "delete"
   readonly pubkey?: string
   readonly authTag?: string
   readonly authCreatedAt?: number
+  /** `verb: "delete"`: the one-time token's event id. */
+  readonly tokenId?: string
 }
 
 /** The object's 200 answers. */
@@ -53,6 +56,7 @@ const bodyOf = (input: AuthorizeInput): MediaAuthorizeBody => ({
         ...(input.attestation.tag === null ? {} : { authTag: input.attestation.tag }),
         authCreatedAt: input.attestation.createdAt,
       }),
+  ...(input.tokenId === undefined ? {} : { tokenId: input.tokenId }),
 })
 
 /** `response` without the gate marker. */

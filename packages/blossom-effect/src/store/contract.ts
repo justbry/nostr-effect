@@ -110,6 +110,19 @@ export const describeBlobStoreContract = (name: string, makeLayer: () => Layer.L
       expect(out.none).toEqual([])
     })
 
+    test("delete removes the object and its listing; a missing key deletes fine", async () => {
+      const out = await run((s) =>
+        Effect.gen(function* () {
+          yield* s.put("k1", DATA, META)
+          yield* s.put("k2", DATA, META)
+          yield* s.delete("k1")
+          yield* s.delete("never-there")
+          return { head: yield* s.head("k1"), got: yield* s.get("k1"), listed: yield* s.list("k", 10) }
+        })
+      )
+      expect(out).toEqual({ head: undefined, got: undefined, listed: ["k2"] })
+    })
+
     test("an empty object round-trips", async () => {
       const got = await run((s) => Effect.andThen(s.put("empty", new Uint8Array(0), { mime: "a/b" }), s.get("empty")))
       expect(got?.size).toBe(0)

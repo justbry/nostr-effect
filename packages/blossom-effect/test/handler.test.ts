@@ -13,7 +13,7 @@ import { BlobStore, StoreError } from "../src/store/BlobStore.js"
 import { makeMemoryStore, type MemoryStore } from "../src/store/memory.js"
 import { DEFAULT_UPLOAD_BUDGET_BYTES as DEFAULT_LIMIT, UploadBudget } from "../src/server/budget.js"
 import { toFetchHandler } from "../src/server/fetch.js"
-import { UnconfiguredStorage, makeHandler, type HandlerOptions } from "../src/server/handler.js"
+import { UnconfiguredStorage, isBlossomRoute, isDeleteRoute, makeHandler, type HandlerOptions } from "../src/server/handler.js"
 import {
   Denied,
   GateResponse,
@@ -114,7 +114,13 @@ const harness = (
             f(...a)
           )
       const s: BlobStore = { ...inner, ...opts.storeOverride }
-      return { head: wrap("head", s.head), get: wrap("get", s.get), put: wrap("put", s.put), list: wrap("list", s.list) }
+      return {
+        head: wrap("head", s.head),
+        get: wrap("get", s.get),
+        put: wrap("put", s.put),
+        delete: wrap("delete", s.delete),
+        list: wrap("list", s.list),
+      }
     })
   ).pipe(Layer.provide(mem.layer))
   const hooks = Layer.succeed(Hooks, {
@@ -429,9 +435,12 @@ describe("upload and read round trip", () => {
     const up = await h.fetch(putReq(PNG, {}, "/media/upload"))
     expect(up.status).toBe(200)
     expect(await body(up)).toEqual({ url: `${BASE}/media/${PNG_SHA}.png`, sha256: PNG_SHA, size: PNG.length, type: "image/png", uploaded: NOW, dim: "3x2" })
-    expect(h.log.filter((e) => typeof e === "string")).toEqual([`head ${PNG_SHA}.png`, `put ${PNG_SHA}.png`])
+    // Stage 3: the uploader marker first, then the bytes, then one head to catch a racing delete.
+    const marker = `_uploads/${PNG_SHA}/${HOST}/${PUBKEY}`
+    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`, `put ${PNG_SHA}.png`, `head ${PNG_SHA}.png`])
     expect(h.mem.snapshot()).toEqual([
       { key: `${PNG_SHA}.png`, bytes: PNG, meta: { mime: "image/png", ext: "png", size: String(PNG.length), uploaded: String(NOW), dim: "3x2" } },
+      { key: marker, bytes: new Uint8Array(0), meta: { uploaded: String(NOW) } },
     ])
 
     const get = await h.fetch(authedGet(PNG_SHA))
@@ -470,12 +479,13 @@ describe("upload and read round trip", () => {
     expect(mismatch.status).toBe(404)
     expect(await body(mismatch)).toEqual({ error: "not found" })
 
-    // Dedup: a later upload of the same bytes answers the stored descriptor and writes nothing.
+    // Dedup: a later upload of the same bytes answers the stored descriptor and
+    // writes only the uploader's marker again.
     h.now = NOW + 100
     h.log.length = 0
     const again = await h.fetch(putReq(PNG))
     expect(((await body(again)) as { uploaded: number }).uploaded).toBe(NOW)
-    expect(h.log.filter((e) => typeof e === "string")).toEqual([`head ${PNG_SHA}.png`])
+    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`])
   })
 
   test("a non-image thumb is 404; a PDF is served as an attachment", async () => {
@@ -508,5 +518,336 @@ describe("upload and read round trip", () => {
     const res = await h.fetch(authedGet(JPEG_SHA))
     expect(res.status).toBe(500)
     expect(await body(res)).toEqual({ error: "internal error" })
+  })
+})
+
+// =============================================================================
+// Delete (BUD-12, stage 3)
+// =============================================================================
+
+const OTHER_HOST = "other.test"
+const SK2 = Uint8Array.from({ length: 32 }, (_, i) => (i === 0 ? 2 : i === 31 ? 9 : 0))
+const PUBKEY2 = bytesToHex(schnorr.getPublicKey(SK2))
+
+const signed = (sk: Uint8Array, tags: string[][], created_at = NOW - 10): { header: string; id: string } => {
+  const pubkey = bytesToHex(schnorr.getPublicKey(sk))
+  const content = "delete proof"
+  const id = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([0, pubkey, created_at, 24242, tags, content]))))
+  const event = { id, pubkey, created_at, kind: 24242, tags, content, sig: bytesToHex(schnorr.sign(id, sk)) }
+  return { header: `Nostr ${btoa(JSON.stringify(event)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`, id }
+}
+const delTok = (sha: string, opts: { sk?: Uint8Array; extra?: string[][] } = {}) =>
+  signed(opts.sk ?? SK, [["t", "delete"], ["x", sha], exp, ...(opts.extra ?? [])])
+const delReq = (path: string, header?: string, host = HOST): Request =>
+  new Request(`https://${host}${path}`, { method: "DELETE", headers: header === undefined ? {} : { authorization: header } })
+const putAs = (bytes: Uint8Array, sk: Uint8Array, host = HOST): Request => {
+  const sha = shaOf(bytes)
+  return new Request(`https://${host}/upload`, {
+    method: "PUT",
+    headers: { authorization: signed(sk, [["t", "upload"], ["x", sha], exp]).header, "x-sha-256": sha },
+    body: bytes,
+  })
+}
+const markerOf = (sha: string, host: string, pubkey: string): string => `_uploads/${sha}/${host}/${pubkey}`
+const keysOf = (h: Harness): string[] => h.mem.snapshot().map((e) => e.key)
+/** Scripted roles by pubkey; anyone else is a member. */
+const roles =
+  (byPubkey: Record<string, Authorized["role"]>): Script =>
+  (input) =>
+    Effect.succeed({ role: (input.pubkey !== undefined ? byPubkey[input.pubkey] : undefined) ?? "member" })
+
+describe("delete: routes", () => {
+  test("DELETE /<sha>[.ext] and /media/<sha>[.ext] are delete routes; GET/PUT and other paths are not", () => {
+    expect(isDeleteRoute("DELETE", `/${PNG_SHA}`)).toBe(true)
+    expect(isDeleteRoute("DELETE", `/${PNG_SHA}.png`)).toBe(true)
+    expect(isDeleteRoute("DELETE", `/media/${PNG_SHA}.png`)).toBe(true)
+    expect(isDeleteRoute("DELETE", "/upload")).toBe(false)
+    expect(isDeleteRoute("DELETE", `/${PNG_SHA}x`)).toBe(false)
+    expect(isDeleteRoute("GET", `/${PNG_SHA}`)).toBe(false)
+    expect(isBlossomRoute("GET", `/${PNG_SHA}`)).toBe(false)
+    expect(isBlossomRoute("DELETE", `/${PNG_SHA}`)).toBe(true)
+    expect(isBlossomRoute("PUT", "/upload")).toBe(true)
+  })
+})
+
+describe("delete: policy", () => {
+  test("the uploader deletes: marker gone, bytes moved to _trash/ with their metadata, GET is 404", async () => {
+    const h = harness()
+    expect((await h.fetch(putAs(PNG, SK))).status).toBe(200)
+    const tok = delTok(PNG_SHA)
+    h.log.length = 0
+    h.now = NOW + 5
+    const res = await h.fetch(delReq(`/${PNG_SHA}`, tok.header))
+    expect(res.status).toBe(204)
+    expect(await res.text()).toBe("")
+    expect(headersOf(res)).toEqual({ "access-control-allow-origin": "*" })
+    expect(h.authorizeCalls()).toEqual([
+      { tenant: HOST, verb: "delete", pubkey: PUBKEY, attestation: { tag: null, createdAt: NOW - 10 }, tokenId: tok.id },
+    ])
+    expect(h.mem.snapshot()).toEqual([
+      {
+        key: `_trash/${PNG_SHA}.png`,
+        bytes: PNG,
+        meta: { mime: "image/png", ext: "png", size: String(PNG.length), uploaded: String(NOW), dim: "3x2", trashed: String(NOW + 5) },
+      },
+    ])
+    expect((await h.fetch(authedGet(PNG_SHA))).status).toBe(404)
+  })
+
+  test("/media/<sha>.<ext> deletes too; a wrong ext or a thumb path is 404 and changes nothing", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    const before = h.mem.snapshot()
+    expect((await h.fetch(delReq(`/media/${PNG_SHA}.jpg`, delTok(PNG_SHA).header))).status).toBe(404)
+    expect((await h.fetch(delReq(`/media/${PNG_SHA}.thumb.jpg`, delTok(PNG_SHA).header))).status).toBe(404)
+    expect(h.mem.snapshot()).toEqual(before)
+    expect((await h.fetch(delReq(`/media/${PNG_SHA}.png`, delTok(PNG_SHA).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+
+  test("a blob nobody stored is 404", async () => {
+    const h = harness()
+    const res = await h.fetch(delReq(`/${OTHER}`, delTok(OTHER).header))
+    expect(res.status).toBe(404)
+    expect(await body(res)).toEqual({ error: "not found" })
+  })
+
+  test("two uploaders: the first delete keeps the bytes, the second trashes them", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK2))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, HOST, PUBKEY2)])
+    expect((await h.fetch(authedGet(PNG_SHA))).status).toBe(200)
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2 }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+
+  test("a member who did not upload is refused 403 and nothing changes", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    const before = h.mem.snapshot()
+    const res = await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2 }).header))
+    expect(res.status).toBe(403)
+    expect(await body(res)).toEqual({ error: "not allowed by server policy" })
+    expect(h.mem.snapshot()).toEqual(before)
+  })
+
+  test("a blob from before markers existed: a member is refused, an admin takes it down", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "admin" }) })
+    h.mem.seed(`${PNG_SHA}.png`, PNG, { mime: "image/png", ext: "png" })
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(403)
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2 }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+
+  test("a blob without metadata is still taken down (it is listed, not resolved through the index)", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "owner" }) })
+    h.mem.seed(`${PNG_SHA}.png`, PNG, {})
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2 }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+
+  test("takedown removes every marker of this tenant, not another tenant's; shared bytes stay", async () => {
+    const SK3 = Uint8Array.from({ length: 32 }, (_, i) => (i === 0 ? 3 : 0))
+    const PUBKEY3 = bytesToHex(schnorr.getPublicKey(SK3))
+    const h = harness({ script: roles({ [PUBKEY3]: "admin" }) })
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK2))
+    await h.fetch(putAs(PNG, SK, OTHER_HOST))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK3 }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, OTHER_HOST, PUBKEY)])
+    // The other tenant's uploader deletes last: now the bytes go.
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header, OTHER_HOST))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+
+  test("an uploader's delete in one tenant does not touch the bytes another tenant holds", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK2, OTHER_HOST))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, OTHER_HOST, PUBKEY2)])
+  })
+
+  test("an admin who uploaded deletes only their own marker unless they purge", async () => {
+    const h = harness({ script: roles({ [PUBKEY]: "admin" }) })
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK2))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, HOST, PUBKEY2)])
+  })
+})
+
+describe("delete: hard purge", () => {
+  const purge = [["purge", "true"]]
+
+  test("a member's purge is refused even for their own upload", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    const before = h.mem.snapshot()
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { extra: purge }).header))).status).toBe(403)
+    expect(h.mem.snapshot()).toEqual(before)
+  })
+
+  test("an admin's purge skips _trash/ and removes an earlier trashed copy", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "admin" }) })
+    await h.fetch(putAs(PNG, SK))
+    h.mem.seed(`_trash/${PNG_SHA}.png`, PNG, { mime: "image/png" })
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2, extra: purge }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([])
+  })
+
+  test("an admin's purge stays in this tenant: another tenant's marker keeps the bytes", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "admin" }) })
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK, OTHER_HOST))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2, extra: purge }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, OTHER_HOST, PUBKEY)])
+  })
+
+  test("the owner's purge is global: every tenant's markers and the bytes go", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "owner" }) })
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(PNG, SK, OTHER_HOST))
+    await h.fetch(putAs(JPEG, SK))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2, extra: purge }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${JPEG_SHA}.jpg`, markerOf(JPEG_SHA, HOST, PUBKEY)])
+  })
+
+  test("only the signed tag purges: [\"purge\", \"false\"] is a plain takedown", async () => {
+    const h = harness({ script: roles({ [PUBKEY2]: "admin" }) })
+    await h.fetch(putAs(PNG, SK))
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA, { sk: SK2, extra: [["purge", "false"]] }).header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`_trash/${PNG_SHA}.png`])
+  })
+})
+
+describe("delete: tokens and authorize", () => {
+  test("local failures authorize gate-only, never consume the token, and answer 401/403/404", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    const before = h.mem.snapshot()
+    const cases: Array<[Request, number]> = [
+      [delReq(`/${PNG_SHA}`), 401],
+      [delReq(`/${PNG_SHA}`, upTok(PNG_SHA)), 401],
+      [delReq(`/${PNG_SHA}`, signed(SK, [["t", "delete"], ["x", PNG_SHA]]).header), 401],
+      [delReq(`/${PNG_SHA}`, signed(SK, [["t", "delete"], ["x", PNG_SHA], exp], NOW - 4000).header), 401],
+      [delReq(`/${PNG_SHA}`, delTok(OTHER).header), 403],
+      [delReq(`/${PNG_SHA}`, signed(SK, [["t", "delete"], exp]).header), 403],
+      [delReq(`/media/${PNG_SHA}.thumb.jpg`, delTok(PNG_SHA).header), 404],
+    ]
+    for (const [request, status] of cases) {
+      h.log.length = 0
+      const res = await h.fetch(request)
+      expect(res.status, `${request.url} ${status}`).toBe(status)
+      expect(h.authorizeCalls()).toEqual([{ tenant: HOST, verb: "delete" }])
+    }
+    expect(h.mem.snapshot()).toEqual(before)
+  })
+
+  test("several x tags delete only the URL's blob", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(putAs(JPEG, SK))
+    const tok = signed(SK, [["t", "delete"], ["x", JPEG_SHA], ["x", PNG_SHA], exp])
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, tok.header))).status).toBe(204)
+    expect(keysOf(h)).toEqual([`${JPEG_SHA}.jpg`, `_trash/${PNG_SHA}.png`, markerOf(JPEG_SHA, HOST, PUBKEY)])
+  })
+
+  test("the host's refusals map as for other verbs: a reused token (Denied 401) and a ban (Denied 403)", async () => {
+    for (const [status, message] of [[401, "delete token already used"], [403, "relay membership required"]] as const) {
+      const h = harness({ script: (input) => (input.pubkey === undefined ? allow(input) : Effect.fail(new Denied({ status, message }))) })
+      await h.fetch(putAs(PNG, SK))
+      const before = h.mem.snapshot()
+      const res = await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))
+      expect(res.status).toBe(status)
+      expect(await body(res)).toEqual({ error: message })
+      expect(h.mem.snapshot()).toEqual(before)
+    }
+  })
+
+  test("the gate's refusal is answered verbatim", async () => {
+    const h = harness({ script: () => Effect.fail(new GateResponse({ response: new Response("importing", { status: 503 }) })) })
+    const res = await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))
+    expect(res.status).toBe(503)
+    expect(await res.text()).toBe("importing")
+  })
+
+  test("unconfigured storage answers 501 after a gate-only authorize", async () => {
+    const h = harness({ unconfigured: true })
+    const res = await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))
+    expect(res.status).toBe(501)
+    expect(h.authorizeCalls()).toEqual([{ tenant: HOST, verb: "delete" }])
+  })
+})
+
+describe("delete: races and budget (no lock)", () => {
+  test("an upload whose marker lands while the bytes move to _trash/ wins: the bytes are restored", async () => {
+    let racing = false
+    const mem = { current: undefined as MemoryStore | undefined }
+    const h = harness({
+      storeOverride: {
+        delete: (key) =>
+          Effect.sync(() => {
+            const store = mem.current!
+            store.entries.delete(key)
+            // The racing upload writes its marker just after the original is removed.
+            if (racing && key === `${PNG_SHA}.png`) store.seed(markerOf(PNG_SHA, HOST, PUBKEY2), new Uint8Array(0), {})
+          }),
+      },
+    })
+    mem.current = h.mem
+    await h.fetch(putAs(PNG, SK))
+    racing = true
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
+    racing = false
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, HOST, PUBKEY2)])
+    expect(h.mem.entries.get(`${PNG_SHA}.png`)?.bytes).toEqual(PNG)
+    expect((await h.fetch(authedGet(PNG_SHA))).status).toBe(200)
+  })
+
+  test("an upload whose bytes vanish right after its put puts them again", async () => {
+    let vanish = true
+    const mem = { current: undefined as MemoryStore | undefined }
+    const h = harness({
+      storeOverride: {
+        put: (key, bytes, meta) =>
+          Effect.sync(() => {
+            mem.current!.seed(key, bytes, meta)
+            // A racing delete's move removes the blob right after the first put.
+            if (vanish && key === `${PNG_SHA}.png`) {
+              vanish = false
+              mem.current!.entries.delete(key)
+            }
+          }),
+      },
+    })
+    mem.current = h.mem
+    expect((await h.fetch(putAs(PNG, SK))).status).toBe(200)
+    expect(keysOf(h)).toEqual([`${PNG_SHA}.png`, markerOf(PNG_SHA, HOST, PUBKEY)])
+  })
+
+  test("a re-upload after a delete stores the bytes again", async () => {
+    const h = harness()
+    await h.fetch(putAs(PNG, SK))
+    await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))
+    expect((await h.fetch(putAs(PNG, SK))).status).toBe(200)
+    expect((await h.fetch(authedGet(PNG_SHA))).status).toBe(200)
+  })
+
+  test("a soft delete needs the blob's size of the budget; a 429 changes nothing", async () => {
+    const budget = new UploadBudget(2 * MAX_BYTES)
+    const h = harness({ budget })
+    expect((await h.fetch(putAs(PNG, SK))).status).toBe(200)
+    const release = budget.tryTake(2 * MAX_BYTES - PNG.length + 1)!
+    const before = h.mem.snapshot()
+    const refused = await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))
+    expect(refused.status).toBe(429)
+    expect(refused.headers.get("retry-after")).toBe("2")
+    expect(h.mem.snapshot()).toEqual(before)
+    release()
+    expect((await h.fetch(delReq(`/${PNG_SHA}`, delTok(PNG_SHA).header))).status).toBe(204)
+    expect(budget.inFlight).toBe(0)
   })
 })

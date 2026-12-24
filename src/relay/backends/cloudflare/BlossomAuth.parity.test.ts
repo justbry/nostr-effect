@@ -15,7 +15,6 @@ import {
   extractBlossomAuth as newExtract,
   verifyBlossomAuthEvent as newVerify,
   verifyEventSignature,
-  type AuthVerb,
   type BlossomAuthEvent,
 } from "blossom-effect/auth"
 import { MediaError as NewMediaError } from "blossom-effect/errors"
@@ -225,7 +224,8 @@ const nostrEffectVerify = (event: unknown): boolean | "threw" => {
 
 const hasTagsArray = (e: unknown): boolean => typeof e === "object" && e !== null && Array.isArray((e as { tags?: unknown }).tags)
 
-const VERBS: AuthVerb[] = ["upload", "get"]
+// The legacy verifier knows only upload and get; delete is new in stage 3.
+const VERBS: Array<"upload" | "get"> = ["upload", "get"]
 const HOSTS = [HOST, "https://Relay.Test:443/", "other.example"]
 const NOWS = [NOW - 6, NOW, NOW + 1, NOW + 55, NOW + 3600, NOW + 3601]
 

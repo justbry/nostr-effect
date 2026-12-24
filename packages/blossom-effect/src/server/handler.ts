@@ -16,21 +16,32 @@
  *
  * The per-key "2 uploads in flight" cap is gone; an optional per-isolate
  * `UploadBudget` of in-flight bytes replaces it.
+ *
+ * Stage 3 adds BUD-12 delete (./delete.ts): every accepted upload writes an
+ * uploader marker before the bytes, and `DELETE /<sha256>[.ext]` or
+ * `/media/<sha256>[.ext]` removes markers and, when none remain, moves the
+ * bytes to `_trash/` (or purges them). Its authorize call also consumes the
+ * one-time token.
  */
 import { Effect, Layer } from "effect"
 import { extractBlossomAuth, verifyBlossomAuthEvent, verifyGetScope, type BlossomAuthEvent } from "../auth/token.js"
 import { readBounded, sha256Hex } from "../body.js"
 import { blobHeaders, descriptorFrom, type BlobDescriptor } from "../descriptor.js"
 import { MediaError, RateLimitedError, tooLarge, unauthorized } from "../errors.js"
-import { hasHex64, parseMediaPath } from "../paths.js"
+import { hasHex64, isDeleteRoute, isMediaRoute, parseDeletePath, parseMediaPath } from "../paths.js"
 import { MAX_RANGE_CHUNK, parseByteRange } from "../range.js"
 import { BlobIndex } from "../store/BlobIndex.js"
 import { BlobStore, StoreError } from "../store/BlobStore.js"
 import { classify } from "../validate/index.js"
 import { budgetRefusal, uploadCost, type UploadBudget } from "./budget.js"
-import { GateResponse, Hooks, type AuthorizeError, type Verb } from "./Hooks.js"
+import { deleteBlob, storeWithMarker } from "./delete.js"
+import { GateResponse, Hooks, type AuthorizeError, type Authorized, type Verb } from "./Hooks.js"
 
-export { isMediaRoute } from "../paths.js"
+export { isDeleteRoute, isMediaRoute } from "../paths.js"
+
+/** Whether the handler serves this request: the media routes or a BUD-12 delete. */
+export const isBlossomRoute = (method: string, pathname: string): boolean =>
+  isMediaRoute(method, pathname) || isDeleteRoute(method, pathname)
 
 export interface HandlerOptions {
   /** Largest upload body buffered, in bytes. */
@@ -117,15 +128,16 @@ const admit = (
   verb: Verb,
   request: Request,
   auth: BlossomAuthEvent
-): Effect.Effect<void, MediaError | GateResponse> =>
+): Effect.Effect<Authorized, MediaError | GateResponse> =>
   hooks
     .authorize({
       tenant,
       verb,
       pubkey: auth.pubkey,
       attestation: { tag: request.headers.get("x-auth-tag"), createdAt: auth.created_at },
+      ...(verb === "delete" ? { tokenId: auth.id } : {}),
     })
-    .pipe(Effect.asVoid, Effect.mapError(refusal))
+    .pipe(Effect.mapError(refusal))
 
 const answer = (error: Failure, isHead: boolean, extra: Record<string, string>): Response => {
   if (error instanceof GateResponse) return error.response
@@ -147,10 +159,10 @@ const storeUpload = (
   url: URL,
   opts: HandlerOptions,
   auth: BlossomAuthEvent,
+  tenant: string,
   nowSec: number
 ): Effect.Effect<BlobDescriptor, MediaError | StoreError, BlobStore> =>
   Effect.gen(function* () {
-    const store = yield* BlobStore
     // BUD-11: X-SHA-256 is mandatory and must be named by the signed `x` tag.
     const claimed = request.headers.get("x-sha-256") ?? undefined
     if (!hasHex64(claimed)) return yield* Effect.fail(unauthorized())
@@ -167,10 +179,6 @@ const storeUpload = (
 
     const { sniffed, extra } = yield* attempt(() => classify(bytes, url.pathname === "/media/upload", opts.maxBytes))
     const key = `${actual}.${sniffed.ext}`
-    const existing = yield* store.head(key)
-    if (existing?.meta?.mime !== undefined) {
-      return descriptorFrom(url, actual, sniffed.ext, { ...existing.meta, size: String(existing.size) })
-    }
     const meta: Record<string, string> = {
       mime: sniffed.mime,
       ext: sniffed.ext,
@@ -178,8 +186,10 @@ const storeUpload = (
       uploaded: String(nowSec),
       ...extra,
     }
-    yield* store.put(key, bytes, meta)
-    return descriptorFrom(url, actual, sniffed.ext, meta)
+    // Stage 3: the uploader marker goes first (see ./delete.ts), then the
+    // bytes if absent. An existing blob answers its stored descriptor.
+    const { existing } = yield* storeWithMarker({ sha256: actual, tenant, pubkey: auth.pubkey, nowSec }, key, bytes, meta)
+    return descriptorFrom(url, actual, sniffed.ext, existing ?? meta)
   })
 
 /** Hold `budget` bytes for the upload while `effect` runs; released on every exit. */
@@ -212,7 +222,7 @@ const handleUpload = (request: Request, url: URL, opts: HandlerOptions, hooks: H
     }
     yield* admit(hooks, tenant, "upload", request, auth)
     const cost = uploadCost(request.headers.get("content-length"), opts.maxBytes)
-    const descriptor = yield* withBudget(opts.budget, cost, storeUpload(request, url, opts, auth, nowSec))
+    const descriptor = yield* withBudget(opts.budget, cost, storeUpload(request, url, opts, auth, tenant, nowSec))
     return json(descriptor, 200, opts.extraHeaders)
   })
 
@@ -274,15 +284,54 @@ const handleRead = (request: Request, url: URL, opts: HandlerOptions, hooks: Hoo
   })
 
 // =============================================================================
+// Delete (BUD-12, stage 3)
+// =============================================================================
+
+const handleDelete = (request: Request, url: URL, opts: HandlerOptions, hooks: Hooks, tenant: string, nowSec: number) =>
+  Effect.gen(function* () {
+    // Every local check comes before the one authorize call, so a token that
+    // fails them is not consumed.
+    const checked = local(() => {
+      const path = parseDeletePath(url.pathname)
+      const auth = extractBlossomAuth(request.headers.get("authorization"))
+      verifyBlossomAuthEvent(auth, "delete", url.host, nowSec)
+      // BUD-12: an `x` tag must name this blob. Several `x` tags never delete several blobs.
+      if (!auth.tags.some((t) => t[0] === "x" && t[1] === path.sha256)) throw new MediaError(403, "insufficient scope")
+      return { path, auth }
+    })
+    if (checked instanceof MediaError) {
+      yield* gateOnly(hooks, tenant, "delete")
+      return yield* Effect.fail(checked)
+    }
+    const { path, auth } = checked
+    const { role } = yield* admit(hooks, tenant, "delete", request, auth)
+    yield* deleteBlob({
+      sha256: path.sha256,
+      ...(path.ext === undefined ? {} : { ext: path.ext }),
+      tenant,
+      pubkey: auth.pubkey,
+      role,
+      purge: auth.tags.some((t) => t[0] === "purge" && t[1] === "true"),
+      nowSec,
+      ...(opts.budget === undefined ? {} : { budget: opts.budget }),
+    })
+    return new Response(null, { status: 204, headers: opts.extraHeaders })
+  })
+
+// =============================================================================
 // Entry point
 // =============================================================================
 
-/** Build the media handler. Routes: PUT /upload, /media/upload; GET|HEAD /media/<sha256>[.ext|.thumb.jpg]. */
+/**
+ * Build the media handler. Routes: PUT /upload, /media/upload;
+ * GET|HEAD /media/<sha256>[.ext|.thumb.jpg]; DELETE /<sha256>[.ext],
+ * /media/<sha256>[.ext].
+ */
 export const makeHandler =
   (opts: HandlerOptions) =>
   (request: Request): Effect.Effect<Response, never, BlobStore | BlobIndex | Hooks> => {
     const isHead = request.method === "HEAD"
-    const verb: Verb = request.method === "PUT" ? "upload" : "get"
+    const verb: Verb = request.method === "PUT" ? "upload" : request.method === "DELETE" ? "delete" : "get"
     const program: Effect.Effect<Response, Failure, BlobStore | BlobIndex | Hooks> = Effect.gen(function* () {
       const url = new URL(request.url)
       const hooks = yield* Hooks
@@ -292,9 +341,9 @@ export const makeHandler =
         return json({ error: "media storage is not configured" }, 501, opts.extraHeaders)
       }
       const nowSec = yield* hooks.now
-      return verb === "upload"
-        ? yield* handleUpload(request, url, opts, hooks, tenant, nowSec)
-        : yield* handleRead(request, url, opts, hooks, tenant, nowSec)
+      if (verb === "upload") return yield* handleUpload(request, url, opts, hooks, tenant, nowSec)
+      if (verb === "delete") return yield* handleDelete(request, url, opts, hooks, tenant, nowSec)
+      return yield* handleRead(request, url, opts, hooks, tenant, nowSec)
     })
     return program.pipe(
       Effect.catch((error) => Effect.succeed(answer(error, isHead, opts.extraHeaders))),
@@ -306,6 +355,6 @@ const unbound = (): Effect.Effect<never> => Effect.die(new Error("media storage 
 
 /** BlobStore and BlobIndex for an `unconfigured` handler, which never calls them. */
 export const UnconfiguredStorage: Layer.Layer<BlobStore | BlobIndex> = Layer.mergeAll(
-  Layer.succeed(BlobStore, { head: unbound, get: unbound, put: unbound, list: unbound }),
+  Layer.succeed(BlobStore, { head: unbound, get: unbound, put: unbound, delete: unbound, list: unbound }),
   Layer.succeed(BlobIndex, { lookup: unbound })
 )

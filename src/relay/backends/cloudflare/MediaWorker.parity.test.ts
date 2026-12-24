@@ -21,6 +21,9 @@
  * 2. The per-key "2 uploads in flight" 429 no longer exists: a third
  *    concurrent upload by one key is legacy 429, new 200. The per-isolate
  *    UploadBudget replaces it (package tests cover it).
+ * 3. Stage 3: every accepted upload also writes an uploader marker under
+ *    `_uploads/` (BUD-12 delete). The stored contents are compared without
+ *    those keys; the package's handler tests assert the markers themselves.
  */
 import { sha256 } from "@noble/hashes/sha256"
 import { bytesToHex } from "@noble/hashes/utils"
@@ -161,8 +164,12 @@ const legacyContents = (bucket: FakeBucket): Contents =>
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, { data, meta }]) => ({ key, bytes: bytesToHex(data), meta: Object.entries(meta).sort() }))
 
+/** The new side's contents without its uploader markers (expected difference 3). */
 const memoryContents = (mem: MemoryStore): Contents =>
-  mem.snapshot().map(({ key, bytes, meta }) => ({ key, bytes: bytesToHex(bytes), meta: Object.entries(meta).sort() }))
+  mem
+    .snapshot()
+    .filter(({ key }) => !key.startsWith("_uploads/"))
+    .map(({ key, bytes, meta }) => ({ key, bytes: bytesToHex(bytes), meta: Object.entries(meta).sort() }))
 
 interface Snapshot {
   status: number

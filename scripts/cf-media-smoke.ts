@@ -150,6 +150,35 @@ const main = async (): Promise<void> => {
   check(refusedPut.status === 403, `PUT /upload by a banned key: want 403, got ${refusedPut.status} (${errorOf(refusedPut.body)})`)
   pass("valid token of a banned key -> 403 relay membership required (GET and PUT; 200 before the ban)")
 
+  // --- BUD-12 delete ----------------------------------------------------------
+  const bystander = newKey()
+  const notMine = await request(t, "DELETE", `/${sha}`, { authorization: blossomAuth(bystander, "delete", sha) })
+  check(notMine.status === 403, `DELETE by a key that did not upload: want 403, got ${notMine.status} (${errorOf(notMine.body)})`)
+  check(errorOf(notMine.body) === "not allowed by server policy", `DELETE by a non-uploader: error "${errorOf(notMine.body)}"`)
+  const delToken = blossomAuth(uploader, "delete", sha)
+  const deleted = await request(t, "DELETE", `/${sha}`, { authorization: delToken })
+  check(deleted.status === 204, `DELETE /<sha> by the uploader: want 204, got ${deleted.status} (${errorOf(deleted.body)})`)
+  const reused = await request(t, "DELETE", `/${sha}`, { authorization: delToken })
+  check(reused.status === 401, `DELETE with a used token: want 401, got ${reused.status} (${errorOf(reused.body)})`)
+  const gone = await request(t, "GET", path, { authorization: blossomAuth(uploader, "get", sha) })
+  check(gone.status === 404, `GET after DELETE: want 404, got ${gone.status}`)
+  pass("DELETE: non-uploader 403, uploader 204, reused token 401, then GET 404")
+
+  const reup = await request(t, "PUT", "/upload", { authorization: blossomAuth(uploader, "upload", sha), "x-sha-256": sha }, png)
+  check(reup.status === 200, `PUT /upload after DELETE: want 200, got ${reup.status} (${errorOf(reup.body)})`)
+  const back = await request(t, "GET", path, { authorization: blossomAuth(uploader, "get", sha) })
+  check(back.status === 200 && Buffer.compare(back.body, Buffer.from(png)) === 0, `GET after re-upload: want 200 and the same bytes, got ${back.status}`)
+  pass("re-upload after DELETE -> 200, served again")
+
+  const purgedGet = blossomAuth(uploader, "get", sha)
+  const memberPurge = await request(t, "DELETE", path, { authorization: blossomAuth(uploader, "delete", sha, [["purge", "true"]]) })
+  check(memberPurge.status === 403, `DELETE purge by a plain uploader: want 403, got ${memberPurge.status} (${errorOf(memberPurge.body)})`)
+  const takedown = await request(t, "DELETE", path, { authorization: blossomAuth(admin, "delete", sha, [["purge", "true"]]) })
+  check(takedown.status === 204, `DELETE purge by the admin: want 204, got ${takedown.status} (${errorOf(takedown.body)})`)
+  const purged = await request(t, "GET", path, { authorization: purgedGet })
+  check(purged.status === 404, `GET after the admin's purge: want 404, got ${purged.status}`)
+  pass("hard purge: uploader 403, admin 204 on /media/<sha>.png, then GET 404")
+
   // --- what the dev stage cannot exercise -----------------------------------
   skip("404 for a host outside ALLOWED_HOSTS",
     "alchemy.run.ts does not bind ALLOWED_HOSTS, so every host is a tenant here (unit test: media/WorkerMedia.test.ts)")
