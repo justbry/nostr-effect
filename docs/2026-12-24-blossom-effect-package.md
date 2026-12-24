@@ -1,6 +1,6 @@
 # `blossom-effect`: package layout spec
 
-Date: 2026-12-24. Status: draft spec; nothing built. Follows `docs/research/2026-12-24-blossom-placement.md` (the brief), which this spec amends: the brief's placement **B** (the relay Worker serves media, the relay object answers only admission) is kept, but the media code moves out of `src/relay/backends/cloudflare/` into a workspace package, `packages/blossom-effect`, built on Effect v4.
+Date: 2026-12-24. Status: stages 0–4 built (4a–4e, PRs #38–#46); `blossom-effect` 0.1.0 is cut as the git tag `blossom-effect-v0.1.0`, never published to npm. Follows `docs/research/2026-12-24-blossom-placement.md` (the brief), which this spec amends: the brief's placement **B** (the relay Worker serves media, the relay object answers only admission) is kept, but the media code moves out of `src/relay/backends/cloudflare/` into a workspace package, `packages/blossom-effect`, built on Effect v4.
 
 Owner decisions this spec records (2026-12-24):
 
@@ -29,7 +29,7 @@ Owner decisions this spec records (2026-12-24):
 - **No Cloudflare code in the package.** The repository's rule allows Cloudflare only in the Durable Object relay lane (`src/relay/backends/cloudflare/**`, `CLAUDE.md`). The R2 adapter therefore stays in that lane and implements the package's interfaces structurally, as `MediaBucket` does today (`DoMedia.ts:41-60`). The package needs no `@cloudflare/workers-types`.
 - **No Node storage adapter yet.** Whether the Node host serves media is still open (brief, open question). The interfaces are shaped so `node:fs` or Postgres adapters can be added later.
 - **No `@effect/platform` HTTP router.** The handler is `Request -> Effect<Response>` on web-standard types, so it runs unchanged in workerd, Node 24 and tests, without pulling a platform package into the Worker bundle.
-- **No npm publish yet** (see Packaging).
+- **No npm publish** (owner decision, 2026-12-24: consumers use a git tag, see Packaging).
 
 ## Layout
 
@@ -52,7 +52,7 @@ packages/blossom-effect/
     sanitize/
       jpeg.ts png.ts webp.ts gif.ts
       orientation.ts      EXIF orientation read
-      index.ts            sanitize(bytes, mime) -> Effect<Sanitized, MediaError>
+      index.ts            sanitize(bytes, { mode }) -> Effect<Sanitized, MediaError>
                           Sanitized = { bytes } | { needsReencode: orientation }   (review)
       canvas.ts           optional browser helper: decode, rotate, re-encode via canvas  (review)
     paths.ts              parseMediaPath, isLocalMediaUrl, mediaBases
@@ -100,8 +100,8 @@ These are source exports, like nostr-effect's own (`package.json` maps every sub
 
 ### Dependencies (exact versions, per `CLAUDE.md`)
 
-- `effect`: `catalog:`, with the root catalog pinned to `4.2.1`, so the package and the root never drift. `pnpm pack` rewrites `catalog:` (`CLAUDE.md`, Releasing).
-- `@noble/hashes` `1.7.1` and `@noble/curves` `1.8.1` (through `catalog:`): sha256 for the client and Schnorr verification. Verification today goes through nostr-effect's `verifyEvent` (`DoMedia.ts:19`). The package must not import nostr-effect, so it calls `@noble/curves` `schnorr.verify` itself (decided; the review agrees).
+- `effect`: exact `4.2.1`, equal to the root catalog. The package lists exact versions instead of `catalog:` so a `file:` consumer outside this workspace can install it; `test/location.test.ts` checks they stay equal to the catalog.
+- `@noble/hashes` `1.7.1` and `@noble/curves` `1.8.1` (exact, equal to the catalog): sha256 for the client and Schnorr verification. Verification today goes through nostr-effect's `verifyEvent` (`DoMedia.ts:19`). The package must not import nostr-effect, so it calls `@noble/curves` `schnorr.verify` itself (decided; the review agrees).
   - **(review)** The copy must also recompute the event id from the serialized event, and check every field's type, because `extractBlossomAuth` checks only that `tags` is an array (`DoMedia.ts:198-199`).
   - Test it with the BIP-340 vectors, and with a root-level differential test against nostr-effect's `verifyEvent` over valid and tampered events.
 - No runtime dependency on nostr-effect, `ws`, `postgres` or Cloudflare.
@@ -192,8 +192,7 @@ Rules carried over from the brief:
 ## Packaging
 
 - **Stage 1 to 3: `private: true`, a dev dependency of the root** (above). nostr-effect publishes `src/**` (`package.json` `files`). The DO lane files that import `blossom-effect` ship in the tarball, but no exported entry point reaches them, so consumers never resolve the import. Nothing in the published package may change that. The guard above enforces it.
-- **When the client moves** (stage 4), `./nipb7` would import `blossom-effect`, so `blossom-effect` must be on npm first. That means a second `pnpm run release`-style script, the same token handling and no provenance (`CLAUDE.md`, Releasing). **That is the owner's decision.** Until then, the client stays duplicated in nostr-effect.
-- **(review)** Check whether the npm name `blossom-effect` is free now, and if the owner intends to publish, reserve it before then. This has not been checked.
+- **Consumers (owner decision, 2026-12-24):** no npm publish. A release is a git tag `blossom-effect-v<version>` on justbry/nostr-effect; a consumer such as buzz-school checks the tag out and depends on it through a `file:` path (`packages/blossom-effect/README.md`). nostr-effect's own `./nipb7` keeps its duplicated client, since a published nostr-effect cannot depend on an unpublished package.
 
 ## Stages (one PR each, each green on `verify` and `verify-cf`)
 
@@ -205,7 +204,7 @@ The repair of the blobs copied without metadata, which the review put before sta
 | 1 (**done**, PR #39) | Move validators, auth, paths, range and imeta. Port `DoMedia.test.ts` into the package. The relay object still serves media, by calling the package | **none** (same answers, byte for byte) |
 | 2 (**done**, PR #40) | Brief placement B: `BlobStore`, `BlobIndex`, `Hooks` and the R2 adapter; `worker.ts` serves media and preflights; one `authorize` call to the object; the memory budget; the single-`get` read; the object's media branch kept behind a rollback flag | none on the wire. Media no longer runs in the object |
 | 3 (**done**, PR #41) | BUD-12 delete: tenant-scoped uploader markers (written by every upload from this stage on), takedown with a hard-purge variant, one-time tokens in the object's SQLite, the no-lock race protocol, `_trash/` | new route |
-| 4 | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP, the typed "needs re-encode" orientation result, and the optional canvas helper. **Also the metadata policy below:** the sanitizer's three modes, and on the relay the per-tenant setting, the signed keep tag, permissive validators and the server-side GPS check | client; on the relay, opt-in per tenant (unset = today's 422) |
+| 4 (**done**, PRs #43 4a, #44 4b, #42 4c, #45 4d, #46 4e) | Client: fix and move `BlossomService` (X-SHA-256, `/media/` paths, auth on HEAD, `server` tag, base64url, typed status errors, 429 retry, no silent unsigned requests), plus `sanitize/` with WebP, the typed "needs re-encode" orientation result, and the optional canvas helper. **Also the metadata policy below:** the sanitizer's three modes, and on the relay the per-tenant setting, the signed keep tag, permissive validators and the server-side GPS check. Built as 4a photos, 4b MP4 modes, 4c `BlossomClient`, 4d phone video under keep, 4e `inspect`, the strip report and the browser `blankLocation` | client; on the relay, opt-in per tenant (unset = today's 422) |
 | 5 (optional) | BUD-05 `PUT /media` with server-side sanitizing; public marks; BUD-04 mirror | new routes, behind config |
 
 ## Metadata policy (owner decision, 2026-12-24; built in stage 4)
@@ -218,11 +217,11 @@ Uploaded photos keep their metadata (camera, time, colour profile and the rest),
 | `keep` | everything except location | **yes** |
 | `keep-gps` | everything, location too | opt-in only |
 
-- **Client (`sanitize/`):** `sanitize(bytes, mime, { mode })`. `keep` removes the EXIF GPS IFD (the IFD0 `GPSInfo` pointer, tag 0x8825, and its IFD) in JPEG APP1, PNG `eXIf` and WebP `EXIF`, and the location fields of XMP (`exif:GPS*`, and the `photoshop`/`Iptc4xmpCore` location fields). The result also carries the original's sha256, for the event's `imeta` `ox` (NIP-94), so an original can be compared later. `strip` is today's full strip. Orientation handling is unchanged in every mode.
+- **Client (`sanitize/`):** `sanitize(bytes, { mode })`. `keep` removes the EXIF GPS IFD (the IFD0 `GPSInfo` pointer, tag 0x8825, and its IFD) in JPEG APP1, PNG `eXIf` and WebP `EXIF`, and the location fields of XMP (`exif:GPS*`, and the `photoshop`/`Iptc4xmpCore` location fields). The result also carries the original's sha256, for the event's `imeta` `ox` (NIP-94), so an original can be compared later. `strip` is today's full strip. Orientation handling is unchanged in every mode.
 - **Relay, per tenant:** a setting (for example `MEDIA_METADATA=strip|keep|keep-gps`) names the most a tenant allows. **Unset means today's behaviour, 422 `metadata forbidden`,** so Buzz's own media e2e and the `KNOWN_FAILURES` baseline stay as they are.
 - **Relay, per upload:** the signed kind 24242 upload token carries `["metadata", "keep"]` or `["metadata", "keep-gps"]`. Metadata is accepted only when the token asks and the tenant allows; otherwise 422 as today.
 - **The relay checks GPS itself and does not trust the client.** Under `keep` it refuses (422) a file that still has a GPS IFD or XMP location fields. A client that forgets to strip cannot leak a location by accident.
-- **Validators:** a permissive mode for JPEG, PNG, WebP and GIF that allows the metadata segments and chunks but still checks structure and the pixel-count bomb. MP4 can carry location too (`udta` `©xyz`, `meta`), so videos get the same three modes or stay `strip` only; decide when stage 4 starts.
+- **Validators:** a permissive mode for JPEG, PNG, WebP and GIF that allows the metadata segments and chunks but still checks structure and the pixel-count bomb. MP4 can carry location too (`udta` `©xyz`, `meta`), so videos get the same three modes (built in 4b and 4d: under `keep`, location atoms and timed-metadata or subtitle tracks are removed; fragmented MP4 is refused).
 - **Privacy:** reads are member-gated per community, not per file, so a photo kept with GPS is readable by every member of the community. The `keep-gps` opt-in in the app must say so. A narrower audience needs the per-tenant sidecar read gate or a separate bucket (brief, section 3).
 - **Effort:** about 1 to 1.5 days on the relay, about half a day more on the sanitizer.
 
@@ -341,7 +340,7 @@ Avoid its design flaw: only the first uploader of a blob is recorded (`coordinat
 ## Open questions (my recommendation)
 
 1. **Schnorr verification:** decided, in the package with `@noble/curves`, with id recomputation, field type checks, BIP-340 vectors and a differential test against `verifyEvent`.
-2. **Publishing `blossom-effect`:** needed only when the client moves (stage 4). It is the owner's decision, because it means a second release process with no provenance. Check whether the npm name is free.
+2. **Publishing `blossom-effect`:** decided (2026-12-24): never npm; git tags `blossom-effect-v<version>` consumed through `file:`.
 3. **Rate limiter after the move (changed):** the exact slot in the object through `authorize`, plus the per-isolate memory budget. The Workers Rate Limiting binding is the fallback.
 4. **Where uploader records live:** R2 markers (the default), or the object's SQLite. Owner's choice; see the brief.
 5. **`fast-check` for fuzzing:** optional. A seeded loop is enough to start.

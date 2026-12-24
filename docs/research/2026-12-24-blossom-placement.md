@@ -1,6 +1,6 @@
 # Where should the relay's Blossom media live?
 
-Date: 2026-12-24. Status: research brief; nothing built or deployed. Production was touched only by unauthenticated public requests to `relay.b4uni.com` (results below). No upload, no write, no deploy, no secret.
+Date: 2026-12-24. Status: research brief, written before any build (placement B since built as `packages/blossom-effect`, stages 0–4, see the spec); nothing deployed by it. Production was touched only by unauthenticated public requests to `relay.b4uni.com` (results below). No upload, no write, no deploy, no secret.
 
 Scope: the Buzz-compatible Blossom surface of the Durable Object relay, `src/relay/backends/cloudflare/DoMedia.ts` and `DoMediaValidation.ts`, as pinned in production (`ae04727`, the same as fork `main` `472c575` for `src/relay/backends/cloudflare/`). It answers buzz-school PR #2012 (`docs/research/2026-12-24-blossom-picture-store.md`), which listed five limits: gated reads, no delete, metadata refused instead of stripped, blobs without `customMetadata` answering 404 (since repaired, section 3), and every media request running in the relay's one Durable Object.
 
