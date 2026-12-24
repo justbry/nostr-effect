@@ -24,9 +24,11 @@ import {
   isMediaRoute,
   mediaBasesFromRelayUrls,
   createMediaImetaModule,
-  DEFAULT_MAX_UPLOAD_BYTES,
+  mediaMaxBytesOf,
+  RateLimitedError,
   type MediaBucket,
 } from "./DoMedia.js"
+import { RELAY_CORS_HEADERS } from "./Cors.js"
 import {
   createMembership,
   evaluateAdminEvent,
@@ -48,6 +50,8 @@ import {
   GIT_CALL_PATHS,
   INTERNAL_HEADER,
   LIST_BOUND_REPOS_PATH,
+  MEDIA_AUTHORIZE_PATH,
+  MEDIA_GATE_HEADER,
   PUBLISH_REF_STATE_PATH,
   REPO_ACCESS_PATH,
   REPO_CREATED_PATH,
@@ -141,6 +145,14 @@ export interface Env {
   MEDIA?: R2Bucket
   /** Largest media upload buffered, in bytes. Default 32 MiB. */
   MEDIA_MAX_BYTES?: string
+  /**
+   * Rollback switch: "true" serves media inside the relay object again (stage 1).
+   * Default: the Worker serves media and asks the object one authorize question
+   * per request (media/hooks.ts, MEDIA_AUTHORIZE_PATH).
+   */
+  MEDIA_VIA_OBJECT?: string
+  /** Bytes of upload bodies one Worker isolate buffers at once. Default: blossom-effect's DEFAULT_UPLOAD_BUDGET_BYTES. */
+  MEDIA_UPLOAD_BUDGET_BYTES?: string
   /** "true" limits the relay to its members (RELAY_OWNER_PUBKEY plus those it adds). Default off. */
   REQUIRE_RELAY_MEMBERSHIP?: string
   /** 64-hex owner of the relay; required when REQUIRE_RELAY_MEMBERSHIP is "true". */
@@ -228,6 +240,8 @@ export class NostrRelayDO implements DurableObject {
   private nip29: DoNip29Host
   private readonly media: MediaBucket | undefined
   private readonly mediaMaxBytes: number
+  /** MEDIA_VIA_OBJECT: this object serves the media routes itself (rollback). */
+  private readonly mediaViaObject: boolean
   /** Configured RELAY_URLS; only those naming this DO's tenant are honoured. */
   private readonly configuredRelayUrls: readonly string[]
   /** Tenant (request host) this DO serves; fixed by the first host-bound request. */
@@ -295,8 +309,8 @@ export class NostrRelayDO implements DurableObject {
     }
     this.operatorPubkey = env.RELAY_PUBKEY || undefined
     this.media = env.MEDIA as unknown as MediaBucket | undefined
-    const maxBytes = Number.parseInt(env.MEDIA_MAX_BYTES ?? "", 10)
-    this.mediaMaxBytes = maxBytes > 0 ? maxBytes : DEFAULT_MAX_UPLOAD_BYTES
+    this.mediaMaxBytes = mediaMaxBytesOf(env.MEDIA_MAX_BYTES)
+    this.mediaViaObject = env.MEDIA_VIA_OBJECT === "true"
 
     // Connection auth and subscriptions live in memory, which a hibernation
     // wake discards; keep them in SQLite and rebuild them for the sockets
@@ -1079,6 +1093,9 @@ export class NostrRelayDO implements DurableObject {
       if (this.importActive()) return this.importInProgressResponse()
       return this.handleAdmissionCall(request, url.pathname === REPO_ACCESS_PATH)
     }
+    if (request.method === "POST" && url.pathname === MEDIA_AUTHORIZE_PATH && request.headers.has(INTERNAL_HEADER)) {
+      return this.handleMediaAuthorize(request)
+    }
     if (request.method === "POST" && GIT_CALL_PATHS.has(url.pathname) && request.headers.has(INTERNAL_HEADER)) {
       // A git call can sign a kind 30618 event, which would change the digest the import closes on.
       if (this.importActive()) return this.importInProgressResponse()
@@ -1152,8 +1169,10 @@ export class NostrRelayDO implements DurableObject {
       })
     }
 
-    // Buzz-compatible Blossom media, stored in R2
+    // Buzz-compatible Blossom media, stored in R2. The Worker serves it and asks
+    // MEDIA_AUTHORIZE_PATH; this object serves it only under the rollback switch.
     if (isMediaRoute(request.method, url.pathname)) {
+      if (!this.mediaViaObject) return new Response("not found", { status: 404 })
       return handleMediaRequest(request, url, this.media, {
         maxBytes: this.mediaMaxBytes,
         extraHeaders: this.corsHeaders(),
@@ -1296,6 +1315,58 @@ export class NostrRelayDO implements DurableObject {
       }
     }
     return this.jsonResponse({ names, relays })
+  }
+
+  /**
+   * POST MEDIA_AUTHORIZE_PATH: the Worker's one question per media request,
+   * `{verb: "get"|"upload", pubkey?, authTag?, authCreatedAt?}`, answered in the
+   * order the public media route checks (see media/hooks.ts for the wire shapes):
+   * the gate (import in progress → 503, tenant not bindable → 404, both marked
+   * `X-Media-Gate: refused` and sent to the client as they are), the backup
+   * alarm, then for a pubkey admission (403 "relay membership required", the
+   * refusal media gives a non-member and a banned key alike) and, for an
+   * upload, one slot of the per-key rate limit.
+   */
+  private async handleMediaAuthorize(request: Request): Promise<Response> {
+    const refused = (response: Response): Response => {
+      response.headers.set(MEDIA_GATE_HEADER, "refused")
+      return response
+    }
+    if (this.importActive()) return refused(this.importInProgressResponse())
+    // The internal request is addressed to https://<tenant>: bind the key only, so
+    // no made-up authority joins the NIP-42 relay URLs.
+    if (!this.bindTenantKey(tenantKeyFromUrl(request.url))) {
+      return refused(new Response("not found", { status: 404 }))
+    }
+    await this.ensureBackupAlarm()
+    let body: { verb?: unknown; pubkey?: unknown; authTag?: unknown; authCreatedAt?: unknown }
+    try {
+      body = (await request.json()) as typeof body
+    } catch {
+      return this.jsonResponse({ error: "invalid JSON" }, 400)
+    }
+    const { verb, pubkey, authTag, authCreatedAt } = body
+    if (verb !== "get" && verb !== "upload") return this.jsonResponse({ error: "verb must be get or upload" }, 400)
+    if (pubkey === undefined) return this.jsonResponse({ ok: true, role: "open" })
+    if (typeof pubkey !== "string" || !/^[0-9a-f]{64}$/.test(pubkey)) {
+      return this.jsonResponse({ error: "pubkey must be 64 lowercase hex" }, 400)
+    }
+    const tag = typeof authTag === "string" ? authTag : null
+    const createdAt = typeof authCreatedAt === "number" ? authCreatedAt : undefined
+    const admitted = this.admission(pubkey, { tag, createdAt })
+    if (!admitted.ok) {
+      return this.jsonResponse({ ok: false, kind: "denied", status: 403, message: "relay membership required" })
+    }
+    if (verb === "upload") {
+      try {
+        this.uploadLimiter.take(pubkey, Math.floor(Date.now() / 1000))
+      } catch (error) {
+        if (!(error instanceof RateLimitedError)) throw error
+        return this.jsonResponse({ ok: false, kind: "rate", message: error.message, retryAfterSecs: error.retryAfterSecs })
+      }
+    }
+    const role = this.membership.enforced ? (this.membership.roleOf(pubkey) ?? "member") : "open"
+    return this.jsonResponse({ ok: true, role })
   }
 
   /** POST /__internal/admission: `{pubkey, authTag?, authCreatedAt?}` answers an {@link Admission}. */
@@ -2050,11 +2121,6 @@ export class NostrRelayDO implements DurableObject {
    * CORS headers for NIP-11 and the HTTP bridge
    */
   private corsHeaders(): Record<string, string> {
-    return {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Headers": "Accept, Content-Type, Authorization, X-Pubkey, X-Auth-Tag, X-SHA-256, Range",
-      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
-      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Retry-After",
-    }
+    return { ...RELAY_CORS_HEADERS }
   }
 }

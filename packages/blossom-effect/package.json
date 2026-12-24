@@ -14,7 +14,15 @@
     "./range": "./src/range.ts",
     "./body": "./src/body.ts",
     "./descriptor": "./src/descriptor.ts",
-    "./imeta": "./src/imeta.ts"
+    "./imeta": "./src/imeta.ts",
+    "./server": "./src/server/handler.ts",
+    "./server/fetch": "./src/server/fetch.ts",
+    "./server/hooks": "./src/server/Hooks.ts",
+    "./server/budget": "./src/server/budget.ts",
+    "./store": "./src/store/BlobStore.ts",
+    "./store/index": "./src/store/BlobIndex.ts",
+    "./store/memory": "./src/store/memory.ts",
+    "./testing": "./src/store/contract.ts"
   },
   "dependencies": {
     "@noble/curves": "catalog:",

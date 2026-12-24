@@ -2,7 +2,15 @@
 # Verify the Cloudflare Durable Object relay lane (fork only; see CLAUDE.md).
 #
 #   typecheck (root + blossom-effect) -> cloudflare, blossom-effect and publish-boundary
-#   unit tests -> `alchemy dev` on :8788 -> Buzz e2e (e2e_relay and the three media suites)
+#   unit tests -> `alchemy dev` on :8788 -> media smoke and load smoke against it
+#   -> Buzz e2e (e2e_relay and the three media suites)
+#
+# The two smoke steps prove the Worker's media path on workerd with local R2,
+# including its one authorize call to the relay object, which unit tests fake:
+# scripts/cf-media-smoke.ts (upload, GET, HEAD, ranges, 401, 403 for a banned
+# key) and scripts/cf-media-load.ts (BE-10: a WebSocket stays responsive while
+# 4 x 32 MiB uploads run; each ends 200 or 429). Each uses its own tenant host,
+# so the Buzz tenant is untouched, and they run before the slow Buzz build.
 #
 # BUZZ_REPO must point at a Buzz checkout; the e2e step is not optional, so an
 # unset BUZZ_REPO fails instead of quietly skipping the layer it protects.
@@ -63,6 +71,11 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 curl -sf "http://127.0.0.1:$PORT/info" >/dev/null || { echo "cf-verify FAILED: relay never came up"; tail -20 "$LOG"; exit 1; }
+
+echo "== media smoke"
+./node_modules/.bin/tsx scripts/cf-media-smoke.ts "http://127.0.0.1:$PORT" || exit 1
+echo "== media load smoke"
+./node_modules/.bin/tsx scripts/cf-media-load.ts "http://127.0.0.1:$PORT" || exit 1
 
 # The Buzz suites to run: the relay suite and the three Blossom media suites. The
 # media suites sign with fresh keys and seed no members, so this relay runs with

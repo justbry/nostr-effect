@@ -458,7 +458,8 @@ describe("media", () => {
     relay.fetch(new Request(`http://${HOST}/media/${sha}`, { method: "GET", headers: { authorization: proof(key) } }))
 
   test("a banned key gets the same 403 a non-member gets", async () => {
-    const { relay } = makeRelay({}, makeSql(), bucket)
+    // The object serves media only under the rollback switch; DoMediaAuthorize.test.ts covers the Worker path.
+    const { relay } = makeRelay({ MEDIA_VIA_OBJECT: "true" }, makeSql(), bucket)
     expect((await get(relay, outsiderSk)).status).toBe(404)
     await ban(relay, ownerSk, outsiderSk)
     const res = await get(relay, outsiderSk)

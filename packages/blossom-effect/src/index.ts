@@ -6,7 +6,11 @@
  * from src/relay/backends/cloudflare/DoMedia*.ts without changing behaviour
  * (one intended deviation: a malformed auth event is 401, not 500). The DO
  * relay lane imports them through the subpath exports; this entry re-exports
- * the public surface of every module. Stage 2 wraps them in Effect services.
+ * the public surface of every module. Stage 2 adds the Effect services: the
+ * BlobStore and BlobIndex storage ports, the Hooks host port, the upload budget
+ * and the host-agnostic handler (`makeHandler`, `toFetchHandler`). The BlobStore
+ * contract suite (`blossom-effect/testing`) is not re-exported here: it imports
+ * the test runner.
  *
  * Boundary (enforced by test/boundary.test.ts): no import of nostr-effect,
  * Cloudflare, ws, postgres or `node:` modules from src/. Hosts plug in through
@@ -74,3 +78,33 @@ export {
   type ImetaBucket,
   type ImetaObjectHead,
 } from "./imeta.js"
+export {
+  BlobStore,
+  StoreError,
+  type ByteRange,
+  type StoredBody,
+  type StoredHead,
+} from "./store/BlobStore.js"
+export { BlobIndex, BlobIndexFromStore, type IndexedBlob } from "./store/BlobIndex.js"
+export { makeMemoryStore, type MemoryEntry, type MemoryStore } from "./store/memory.js"
+export {
+  Denied,
+  GateResponse,
+  HostUnavailable,
+  Hooks,
+  RateLimited,
+  type Attestation,
+  type AuthorizeError,
+  type AuthorizeInput,
+  type Authorized,
+  type Verb,
+} from "./server/Hooks.js"
+export {
+  BUDGET_RETRY_AFTER_SECS,
+  DEFAULT_UPLOAD_BUDGET_BYTES,
+  UploadBudget,
+  budgetRefusal,
+  uploadCost,
+} from "./server/budget.js"
+export { UnconfiguredStorage, makeHandler, type HandlerOptions } from "./server/handler.js"
+export { toFetchHandler } from "./server/fetch.js"

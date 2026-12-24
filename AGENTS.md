@@ -63,7 +63,8 @@ actually covers the relay's production store. The pre-push hook runs
 For a change to the DO relay lane, `pnpm run verify` already runs its unit tests
 (`src/relay/backends/cloudflare/*.test.ts`). Also run
 `BUZZ_REPO=<path to the buzz checkout> scripts/verify-cf.sh` (or `just verify-cf`):
-frozen lockfile, typecheck, those tests, `alchemy dev`, then the Buzz e2e suites
+frozen lockfile, typecheck, those tests, `alchemy dev`, a media smoke and a
+media load smoke against it (`scripts/cf-media-smoke.ts`, `scripts/cf-media-load.ts`), then the Buzz e2e suites
 (`e2e_relay` and the three Blossom media suites, with an exact `KNOWN_FAILURES`
 list). It needs the `buzz` repository checked out; `pnpm run verify:postgres`
 does not cover the lane.
