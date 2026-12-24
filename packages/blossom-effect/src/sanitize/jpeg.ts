@@ -149,7 +149,7 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
     const payloadStart = i + 2
     const payload = bytes.subarray(payloadStart, end)
     const block = segmentBlock(marker, payload)
-    if (orientation === 0 && typeof block === "object" && block.kind === "exif") {
+    if (orientation === 0 && typeof block === "object" && block.kind === "exif" && ascii(payload, 0, 5) === "Exif\0") {
       orientation = exifOrientation(payload)
     }
     if (mode === "strip") {

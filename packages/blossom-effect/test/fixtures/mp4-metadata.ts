@@ -26,7 +26,7 @@ const tkhd = (width: number, height: number): Uint8Array => {
 
 const mdhd = (): Uint8Array => box("mdhd", FLAGS, u32be(0), u32be(0), u32be(1000), u32be(2500), [0x55, 0xc4, 0, 0])
 
-export const hdlr = (handler: string): Uint8Array => box("hdlr", FLAGS, u32be(0), handler, new Uint8Array(12), [0])
+export const hdlr = (handler: string, name = ""): Uint8Array => box("hdlr", FLAGS, u32be(0), handler, new Uint8Array(12), name, [0])
 
 const stsd = (codec: string): Uint8Array => box("stsd", FLAGS, u32be(1), u32be(16), codec, new Uint8Array(8))
 
@@ -41,14 +41,14 @@ const sampleTables = (wide: boolean, offset: number, size: number): Uint8Array[]
   chunkOffsets(wide, offset),
 ]
 
-const trak = (handler: string, codec: string, wide: boolean, offset: number, size: number, extra: Uint8Array[] = []): Uint8Array =>
+const trak = (handler: string, codec: string, wide: boolean, offset: number, size: number, extra: Uint8Array[] = [], name = ""): Uint8Array =>
   box(
     "trak",
     tkhd(320, 240),
     box(
       "mdia",
       mdhd(),
-      hdlr(handler),
+      hdlr(handler, name),
       box("minf", box("vmhd", new Uint8Array(12)), box("stbl", stsd(codec), box("stts", new Uint8Array(8)), ...sampleTables(wide, offset, size)))
     ),
     ...extra
@@ -72,6 +72,8 @@ export interface Mp4Opts {
   readonly tail?: Uint8Array[]
   /** Extra tracks (e.g. a GPMF `meta` track), each with its own sample in `mdat`. */
   readonly tracks?: ReadonlyArray<ExtraTrack>
+  /** The video track's `hdlr` name. */
+  readonly handlerName?: string
 }
 
 /** A timed metadata sample carrying a coordinate: what a sanitized track must not leave behind in `mdat`. */
@@ -91,7 +93,7 @@ export const mp4m = (opts: Mp4Opts = {}): Uint8Array => {
     return box(
       "moov",
       box("mvhd", new Uint8Array(100)),
-      trak("vide", "avc1", false, offset, MDAT_BODY.length, opts.videoTrak),
+      trak("vide", "avc1", false, offset, MDAT_BODY.length, opts.videoTrak, opts.handlerName),
       trak("soun", "mp4a", true, offset, MDAT_BODY.length),
       ...(opts.tracks ?? []).map((t, i) => {
         const sample = extras[i] ?? new Uint8Array()
@@ -189,7 +191,7 @@ export interface Case {
 
 const c = (name: string, input: Uint8Array, strip: Expect, keep: Expect, keepGps: Expect): Case => ({ name, bytes: input, strip, keep, keepGps })
 
-export const cases = (): Case[] => [
+const stageCases = (): Case[] => [
   c("clean", mp4m(), "ok", "ok", "ok"),
   c("ffmpeg empty udta", mp4m({ moov: [box("udta", EMPTY_UDTA_BODY)] }), "ok", "ok", "ok"),
   c("udta ©xyz ©too ©day", mp4m({ moov: [udtaGps()] }), "metadata", "location", "ok"),
@@ -230,5 +232,29 @@ export const cases = (): Case[] => [
   c("iphone structural boxes", mp4m({ videoTrak: [box("tapt", box("clef", new Uint8Array(12))), box("tref", box("cdsc", u32be(3)))] }), "metadata", "ok", "ok"),
 ]
 
+/** A DJI drone / dashcam subtitle sample: a 16-bit length, then the GPS log line. */
+export const SUBTITLE_SAMPLE = "\u0000\u0031HOME(-111.6585,40.2338) GPS(-111.6585,40.2338,16)"
+
+// Review regressions (stage 4e).
+const reviewCases = (): Case[] => [
+  // Subtitles are a GPS log on DJI drones and dashcams: timed text is location under keep, like timed metadata.
+  c("text subtitle track", mp4m({ tracks: [{ handler: "text", codec: "tx3g", sample: SUBTITLE_SAMPLE }] }), "metadata", "location", "ok"),
+  c("sbtl subtitle track", mp4m({ tracks: [{ handler: "sbtl", codec: "tx3g", sample: SUBTITLE_SAMPLE }] }), "metadata", "location", "ok"),
+  c("subt subtitle track", mp4m({ tracks: [{ handler: "subt", codec: "wvtt" }] }), "metadata", "location", "ok"),
+  c("clcp caption track", mp4m({ tracks: [{ handler: "clcp", codec: "c608" }] }), "metadata", "location", "ok"),
+  // The whole value is scanned, not its first 4096 bytes.
+  c("udta ©cmt coordinate past 4 KiB", mp4m({ moov: [box("udta", qtText("\u00a9cmt", `${"x".repeat(5000)} ${GPS_ISO6709}`), TOO)] }), "metadata", "location", "ok"),
+  // A UUID is not a coordinate.
+  c("udta ©cmt uuid", mp4m({ moov: [box("udta", qtText("\u00a9cmt", "urn:uuid:9f0c2a71-4821-4630-9b1e-0123456789ab"), TOO)] }), "metadata", "ok", "ok"),
+  // An `hdlr` name holding a coordinate (`ffmpeg -metadata:s:v handler_name=...`): strip, Buzz's rule, does not read names.
+  c("hdlr name coordinate", mp4m({ handlerName: GPS_ISO6709 }), "ok", "location", "ok"),
+  c("meta hdlr name coordinate", mp4m({ moov: [box("meta", FLAGS, hdlr("mdir", GPS_ISO6709), box("ilst"))] }), "metadata", "location", "ok"),
+]
+
+export const cases = (): Case[] => [...stageCases(), ...reviewCases()]
+
 /** Cases whose extra tracks only `keep` / `keep-gps` take: `strip` cannot fix them (one video, one audio track). */
-export const TRACK_CASES = new Set(["gpmf track", "apple mebx track", "camm track", "timecode track"])
+export const TRACK_CASES = new Set([
+  "gpmf track", "apple mebx track", "camm track", "timecode track",
+  "text subtitle track", "sbtl subtitle track", "subt subtitle track", "clcp caption track",
+])

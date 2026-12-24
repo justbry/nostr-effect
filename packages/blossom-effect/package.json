@@ -1,8 +1,8 @@
 {
   "name": "blossom-effect",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Blossom media server, client and media sanitizer on Effect v4. Buzz-compatible profile by default.",
+  "description": "Blossom media server, client and media sanitizer on Effect v4. Buzz-compatible profile by default. Private: consumed from this repo's tags, never published to npm.",
   "type": "module",
   "license": "CC0-1.0",
   "exports": {
@@ -27,12 +27,14 @@
     "./store/memory": "./src/store/memory.ts",
     "./testing": "./src/store/contract.ts",
     "./sanitize": "./src/sanitize/index.ts",
+    "./sanitize/location": "./src/sanitize/location.ts",
+    "./inspect": "./src/inspect/index.ts",
     "./client": "./src/client/BlossomClient.ts",
     "./client/server-list": "./src/client/serverList.ts"
   },
   "dependencies": {
-    "@noble/curves": "catalog:",
-    "@noble/hashes": "catalog:",
-    "effect": "catalog:"
+    "@noble/curves": "1.8.1",
+    "@noble/hashes": "1.7.1",
+    "effect": "4.2.1"
   }
 }

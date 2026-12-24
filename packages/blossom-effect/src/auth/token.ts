@@ -84,10 +84,19 @@ export const verifyBlossomAuthEvent = (event: BlossomAuthEvent, verb: AuthVerb, 
   }
 }
 
-/** Read scope: an `x` tag naming this blob, or a `server` tag naming this host. Throws 403. */
+/**
+ * Read scope. A token with any `x` tag reads only the blobs those tags name
+ * (a `server` tag beside them does not widen it, so a captured token for one
+ * blob reads no other). A token with no `x` tag reads any blob on the host its
+ * `server` tag names. Throws 403.
+ */
 export const verifyGetScope = (event: BlossomAuthEvent, sha256: string, serverHost: string): void => {
-  const xMatch = event.tags.some((t) => t[0] === "x" && t[1] === sha256)
+  const xs = event.tags.filter((t) => t[0] === "x")
+  if (xs.length > 0) {
+    if (!xs.some((t) => t[1] === sha256)) throw new MediaError(403, "insufficient scope")
+    return
+  }
   const want = normalizeServerHost(serverHost)
   const serverMatch = event.tags.some((t) => t[0] === "server" && t[1] !== undefined && normalizeServerHost(t[1]) === want)
-  if (!xMatch && !serverMatch) throw new MediaError(403, "insufficient scope")
+  if (!serverMatch) throw new MediaError(403, "insufficient scope")
 }

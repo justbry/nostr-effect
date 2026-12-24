@@ -46,11 +46,21 @@ const KEEP_STRUCTURAL_BOXES = new Set([
 
 /**
  * Track handlers `keep` accepts. Any other track (`meta`: Apple timed metadata
- * `mebx`, GoPro GPMF; `camm`: camera motion) can carry a continuous GPS
- * track, so it is location under `keep` (the sanitizer frees the track and
- * zeroes its samples) and accepted under `keep-gps`.
+ * `mebx`, GoPro GPMF; `camm`: camera motion; `text` / `sbtl` / `subt` /
+ * `clcp`: DJI drones and dashcams log GPS as subtitles) can carry a
+ * continuous GPS track, so it is location under `keep` (the sanitizer frees
+ * the track and zeroes its samples) and accepted under `keep-gps`.
  */
-const KEEP_HANDLERS = new Set(["vide", "soun", "tmcd", "text", "sbtl", "subt", "clcp"])
+export const KEEP_HANDLERS = new Set(["vide", "soun", "tmcd"])
+
+/**
+ * Fragmented MP4 (`moof` fragments, `mfra` / `sidx` indexes, `styp` segment
+ * type): under `keep` the samples live outside `moov`, where the sanitizer
+ * cannot follow them, so the file is refused rather than cut to its first
+ * fragment.
+ */
+const FRAGMENT_BOXES = new Set(["moof", "mfra", "sidx", "styp"])
+const fragmented = (): MediaError => new MediaError(422, "fragmented video is not supported")
 
 /** The 53-byte empty `udta` ffmpeg writes: the only `udta` body allowed. */
 const EMPTY_FFMPEG_UDTA = Uint8Array.from([
@@ -111,6 +121,8 @@ export interface Finding {
   readonly box: Box
   readonly problem: "metadata" | "location"
   readonly xmp?: { readonly start: number; readonly end: number }
+  /** A text range the sanitizer zeroes instead of freeing the box (an `hdlr` name: the box itself is structural). */
+  readonly blank?: { readonly start: number; readonly end: number }
 }
 
 export type Report = (finding: Finding) => void
@@ -153,18 +165,43 @@ const APPLE_LOCATION_KEY = "com.apple.quicktime.location."
  * A `keys` name that is location by its words, whatever its domain (ffmpeg
  * writes a bare `location`; apps write their own reverse-DNS names).
  */
-const LOCATION_KEY = /location|iso6709|gps|latitude|longitude|coordinates|geotag/i
+export const LOCATION_KEY = /location|iso6709|gps|latitude|longitude|coordinates|geotag/i
 
+const LAT = String.raw`[+-]\d{2}(?:\d{2}){0,2}`
+const LON = String.raw`[+-]\d{3}(?:\d{2}){0,2}`
+const FRAC = String.raw`\.\d+`
 /**
  * An ISO 6709 coordinate, the text form every phone and ffmpeg write
- * (`+40.2338-111.6585/`): latitude sign + 2 digits, longitude sign + 3. A
- * text value of this shape is location whatever atom or key holds it.
+ * (`+40.2338-111.6585/`): latitude sign + 2, 4 or 6 digits, longitude sign +
+ * 3, 5 or 7, then an optional altitude and the `/` terminator; or, without
+ * the terminator, both with a decimal fraction (`+40.2338-111.6585`). Not
+ * preceded by a word character, so a UUID (`9f0c2a71-4821-4630-...`) is not
+ * one. A text value of this shape is location whatever atom or key holds it.
  */
-const ISO6709 = /[+-]\d{2}(?:\d{2}){0,2}(?:\.\d+)?[+-]\d{3}(?:\d{2}){0,2}(?:\.\d+)?/
+export const ISO6709 = new RegExp(
+  String.raw`(?<!\w)(?:${LAT}(?:${FRAC})?${LON}(?:${FRAC})?(?:[+-]\d+(?:${FRAC})?)?/|${LAT}${FRAC}${LON}${FRAC})`
+)
 
-/** Whether `[start, end)` read as Latin-1 holds an ISO 6709 coordinate. */
+const LATIN1 = new TextDecoder("latin1")
+
+/**
+ * Whether `[start, end)` holds an ISO 6709 coordinate, the whole value read
+ * (the regex is linear, and the values scanned are disjoint boxes of the file).
+ */
 const holdsCoordinate = (bytes: Uint8Array, start: number, end: number): boolean =>
-  end > start && ISO6709.test(ascii(bytes, start, Math.min(end, start + 4096)))
+  end > start && ISO6709.test(LATIN1.decode(bytes.subarray(start, Math.min(end, bytes.length))))
+
+/**
+ * `hdlr` (full box, pre_defined, handler type, 12 reserved bytes, name): a
+ * name holding a coordinate is location under `keep`; the sanitizer zeroes
+ * the name and keeps the box, which every track needs.
+ */
+const scanHdlr = (scan: Scan, box: Box): void => {
+  const name = box.start + 24
+  if (scan.mode === "keep" && holdsCoordinate(scan.bytes, name, box.end)) {
+    scan.report({ box, problem: "location", blank: { start: name, end: box.end } })
+  }
+}
 
 /** Atoms that are location wherever they sit: QuickTime/Android `©xyz` and 3GPP `loci`. */
 const LOCATION_ATOMS = new Set(["\u00a9xyz", "loci"])
@@ -281,6 +318,7 @@ const scanMeta = (scan: Scan, meta: Box, depth: number): void => {
     tick(scan)
     if (unknownChild(scan, box, META_CHILDREN)) continue
     if (LOCATION_ATOMS.has(box.kind)) location(scan, box)
+    else if (box.kind === "hdlr") scanHdlr(scan, box)
     else if (box.kind === "ilst") scanIlst(scan, box, keys, depth + 1)
     else if (box.kind === "meta") scanMeta(scan, box, depth + 1)
     else if (box.kind === "uuid") scanUuid(scan, box)
@@ -313,6 +351,7 @@ const scanKeep = (scan: Scan, start: number, end: number, depth: number): void =
   if (depth > MAX_BOX_DEPTH) throw invalidVideo()
   for (const box of readBoxes(scan.bytes, start, end)) {
     tick(scan)
+    if (scan.mode === "keep" && FRAGMENT_BOXES.has(box.kind)) throw fragmented()
     if (box.kind === "udta") scanUdta(scan, box, depth + 1)
     else if (box.kind === "meta") scanMeta(scan, box, depth + 1)
     else if (box.kind === "uuid") scanUuid(scan, box)
@@ -320,7 +359,8 @@ const scanKeep = (scan: Scan, start: number, end: number, depth: number): void =
     else if (LOCATION_ATOMS.has(box.kind)) location(scan, box)
     else if (FORBIDDEN_BOXES.has(box.kind) || !(ALLOWED_BOXES.has(box.kind) || KEEP_STRUCTURAL_BOXES.has(box.kind))) {
       if (scan.mode === "keep") scan.report({ box, problem: "metadata" })
-    } else if (CONTAINER_BOXES.has(box.kind)) scanKeep(scan, box.start, box.end, depth + 1)
+    } else if (box.kind === "hdlr") scanHdlr(scan, box)
+    else if (CONTAINER_BOXES.has(box.kind)) scanKeep(scan, box.start, box.end, depth + 1)
   }
 }
 

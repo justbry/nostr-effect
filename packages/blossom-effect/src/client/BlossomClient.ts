@@ -217,7 +217,12 @@ export interface BlossomClient {
   readonly get: (server: string, sha: string, options?: GetOptions) => Effect.Effect<BlobContent, BlossomError>
   /** HEAD the blob; 404 is `{ exists: false }`, any other refusal fails. */
   readonly head: (server: string, sha: string, options?: GetOptions) => Effect.Effect<BlobHead, BlossomError>
-  /** GET one byte range (206). A server that ignores Range (200) is sliced locally. */
+  /**
+   * GET one byte range (206). A 206 part is NOT checked against `sha` (a part
+   * cannot be hashed alone; verify the assembled blob yourself). A server
+   * that ignores Range (200) sends the whole blob: it is checked against
+   * `sha` like `get`, then sliced locally.
+   */
   readonly getRange: (server: string, sha: string, options: RangeOptions) => Effect.Effect<BlobRange, BlossomError>
   /** BUD-12 DELETE; succeeds on 2xx (the server answers 204). */
   readonly delete: (server: string, sha: string, options?: DeleteOptions) => Effect.Effect<void, BlossomError>
@@ -271,7 +276,10 @@ const parseServer = (server: string): Effect.Effect<Server, BlossomInvalidInput>
     let s = server.trim()
     if (/^wss:\/\//i.test(s)) s = `https://${s.slice(6)}`
     else if (/^ws:\/\//i.test(s)) s = `http://${s.slice(5)}`
-    else if (!/^https?:\/\//i.test(s)) s = `https://${s}`
+    else if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(s) && !/^https?:\/\//i.test(s)) {
+      // Another scheme (`ftp://`, `javascript:`): never rewritten into an https URL.
+      return Effect.fail(new BlossomInvalidInput({ message: `not an http(s) server URL: ${server}` }))
+    } else if (!/^https?:\/\//i.test(s)) s = `https://${s}`
     let url: URL
     try {
       url = new URL(s)
@@ -553,7 +561,7 @@ export const makeBlossomClient = (deps: BlossomClientDeps = {}): BlossomClient =
       if (!Number.isSafeInteger(start) || start < 0 || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) {
         return yield* Effect.fail(new BlossomInvalidInput({ message: `invalid range ${start}-${end ?? ""}` }))
       }
-      const { req, url } = yield* readRequest(server, sha, options, "GET", { Range: `bytes=${start}-${end ?? ""}` })
+      const { req, hash, url } = yield* readRequest(server, sha, options, "GET", { Range: `bytes=${start}-${end ?? ""}` })
       const response = yield* send(req)
       const bytes = yield* readBytes(response, "GET", url)
       const type = response.headers.get("content-type") ?? "application/octet-stream"
@@ -566,7 +574,9 @@ export const makeBlossomClient = (deps: BlossomClientDeps = {}): BlossomClient =
         }
         return { bytes, type, start: s, end: e, total }
       }
-      // 200: the server ignored Range; slice locally.
+      // 200: the server ignored Range and sent the whole blob, so it is checked
+      // like `get`; then sliced locally. (A 206 part cannot be hashed alone.)
+      if (bytesToHex(sha256(bytes)) !== hash) return yield* Effect.fail(new BlossomInvalidResponse({ message: "blob does not hash to its sha256", url }))
       const total = bytes.byteLength
       if (start >= total) {
         return yield* Effect.fail(new BlossomHttpError({ status: 416, message: "range not satisfiable", method: "GET", url }))

@@ -1,14 +1,14 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { blockHasLocation } from "../sanitize/exif.js"
+import { webpMetaBlock } from "../sanitize/webp.js"
 import { ascii, byteAt, le32 } from "./bytes.js"
 
-/** Under `keep`: an EXIF or XMP chunk that carries location. */
+/** Under `keep`: an EXIF or XMP chunk (`XMP `, `XMP\0`, `_PMX`) that carries location. */
 const checkLocation = (kind: string, data: Uint8Array, mode: MetadataMode): void => {
   if (mode !== "keep") return
-  if ((kind === "EXIF" && blockHasLocation("exif", data)) || (kind === "XMP " && blockHasLocation("xmp", data))) {
-    throw locationForbidden()
-  }
+  const block = webpMetaBlock(kind)
+  if (block !== undefined && blockHasLocation(block, data)) throw locationForbidden()
 }
 
 const validateWebpFrame = (payload: Uint8Array, mode: MetadataMode = "strip"): void => {

@@ -2,12 +2,15 @@
  * PNG metadata: where location can live (shared with ../validate/png.ts) and
  * the sanitizer.
  *
- * Location carriers: `eXIf` (a TIFF block), and text chunks (`tEXt`, `zTXt`,
- * `iTXt`) keyed `XML:com.adobe.xmp` (XMP) or `Raw profile type exif|APP1|xmp|
- * iptc|8bim` (ImageMagick's hex-encoded profiles). A compressed carrier
- * (`zTXt`, or `iTXt` with the compression flag) is opaque: this package has no
- * inflater, so under `keep` the relay refuses it with `locationForbidden` and
- * the sanitizer drops the chunk.
+ * Location carriers: `eXIf` and the older `exIf` (a TIFF block), `tXMP` (a raw
+ * XMP packet), and text chunks (`tEXt`, `zTXt`, `iTXt`) keyed
+ * `XML:com.adobe.xmp` in any letter case (XMP) or `Raw profile type exif|APP1|xmp|iptc|8bim`
+ * (ImageMagick's hex-encoded profiles). A compressed carrier (`zTXt`, or
+ * `iTXt` with the compression flag) is opaque: this package has no inflater,
+ * so under `keep` the relay refuses it with `locationForbidden` and the
+ * sanitizer drops the chunk. So is a raw profile whose hex is not exactly its
+ * declared length, whose declared length is over MAX_RAW_PROFILE, or whose
+ * APP1 payload is not EXIF, XMP or a bare TIFF.
  *
  * - `strip` keeps the critical chunks, the rendering chunks Buzz allows and the
  *   first Buzz snapshot `tEXt`; everything else goes (buzz-school's rule).
@@ -20,7 +23,7 @@
 import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, be32, byteAt, startsWith } from "../validate/bytes.js"
-import { blankBlock, exifOrientation, type BlockKind } from "./exif.js"
+import { blankBlock, exifOrientation, tiffHeader, type BlockKind } from "./exif.js"
 import { concat, PHOTOSHOP_SIG, XMP_SIG, type SanitizedImage } from "./jpeg.js"
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
@@ -57,9 +60,21 @@ export type PngText =
   /** A compressed location carrier: cannot be verified or blanked in place. */
   | { readonly kind: "opaque" }
   | { readonly kind: "plain"; readonly block: BlockKind; readonly start: number; readonly end: number }
-  | { readonly kind: "hex"; readonly block: BlockKind; readonly skip: number; readonly digits: number[]; readonly length: number }
+  /** A hex profile: its decoded bytes, and where its hex digits start in the chunk data. */
+  | { readonly kind: "hex"; readonly block: BlockKind; readonly skip: number; readonly decoded: Uint8Array; readonly from: number }
 
-const XMP_KEY = "XML:com.adobe.xmp"
+/** Largest raw profile (decoded bytes) read; a larger one is opaque. */
+export const MAX_RAW_PROFILE = 8 * 1024 * 1024
+
+/** Chunks that hold a metadata block as their whole data. */
+export const PNG_BLOCK_CHUNKS: ReadonlyMap<string, BlockKind> = new Map([
+  ["eXIf", "exif"],
+  ["exIf", "exif"],
+  ["tXMP", "xmp"],
+])
+
+/** Matched in any letter case: exiftool shows a `xml:com.adobe.xmp` value whole. */
+const XMP_KEY = "xml:com.adobe.xmp"
 const RAW_PREFIX = "raw profile type "
 
 const keyword = (data: Uint8Array): { key: string; next: number } | undefined => {
@@ -78,11 +93,27 @@ const isHex = (c: number): boolean => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && 
 const HEX = "0123456789abcdef"
 const hexValue = (c: number): number => (c <= 0x39 ? c - 0x30 : (c | 0x20) - 0x57)
 
-/** Decode a hex profile's digits (positions in the chunk data). */
-const decodeHex = (data: Uint8Array, digits: ReadonlyArray<number>, length: number): Uint8Array => {
+const isSpace = (c: number): boolean => c === 0x0a || c === 0x0d || c === 0x20 || c === 0x09 || c === 0x00
+
+/**
+ * Decode the hex run from `from`: exactly `2 * length` digits, separated only
+ * by whitespace, and nothing but whitespace after them; undefined otherwise.
+ */
+const decodeHex = (data: Uint8Array, from: number, length: number): Uint8Array | undefined => {
   const out = new Uint8Array(length)
-  for (let k = 0; k < length; k++) out[k] = (hexValue(byteAt(data, digits[2 * k] ?? 0)) << 4) | hexValue(byteAt(data, digits[2 * k + 1] ?? 0))
-  return out
+  let nibbles = 0
+  for (let i = from; i < data.length; i++) {
+    const c = byteAt(data, i)
+    if (isHex(c)) {
+      if (nibbles >= 2 * length) return undefined
+      const k = nibbles >> 1
+      out[k] = ((out[k] ?? 0) << 4) | hexValue(c)
+      nibbles++
+    } else if (!isSpace(c)) {
+      return undefined
+    }
+  }
+  return nibbles === 2 * length ? out : undefined
 }
 
 /** Which block a decoded raw profile is, and where it starts in the decoded bytes. */
@@ -98,8 +129,9 @@ const rawBlock = (type: string, decoded: Uint8Array): { block: BlockKind; skip: 
       if (ascii(decoded, 0, PHOTOSHOP_SIG.length) === PHOTOSHOP_SIG) return { block: "photoshop", skip: PHOTOSHOP_SIG.length }
       return ascii(decoded, 0, 4) === "8BIM" ? { block: "photoshop", skip: 0 } : { block: "iptc", skip: 0 }
     default:
-      if (ascii(decoded, 0, 5) === "Exif\0") return { block: "exif", skip: 0 }
+      if (ascii(decoded, 0, 5).toLowerCase() === "exif\0") return { block: "exif", skip: 0 }
       if (ascii(decoded, 0, XMP_SIG.length) === XMP_SIG) return { block: "xmp", skip: XMP_SIG.length }
+      if (tiffHeader(decoded) !== undefined) return { block: "tiff", skip: 0 }
       return undefined
   }
 }
@@ -118,19 +150,15 @@ const parseRaw = (data: Uint8Array, from: number, type: string): PngText | undef
     length = length * 10 + byteAt(data, i) - 0x30
     any = true
     i++
-    if (length > data.length) return undefined
+    if (length > data.length || length > MAX_RAW_PROFILE) return undefined
   }
   if (!any || byteAt(data, i) !== 0x0a) return undefined
-  const digits: number[] = []
-  for (i++; i < data.length && digits.length < 2 * length; i++) {
-    const c = byteAt(data, i)
-    if (isHex(c)) digits.push(i)
-    else if (c !== 0x0a && c !== 0x0d && c !== 0x20) return undefined
-  }
-  if (digits.length < 2 * length) return undefined
-  const resolved = rawBlock(type, decodeHex(data, digits, length))
-  if (resolved === undefined) return { kind: "none" }
-  return { kind: "hex", block: resolved.block, skip: resolved.skip, digits, length }
+  const hexStart = i + 1
+  const decoded = decodeHex(data, hexStart, length)
+  if (decoded === undefined) return undefined
+  const resolved = rawBlock(type, decoded)
+  if (resolved === undefined) return undefined
+  return { kind: "hex", block: resolved.block, skip: resolved.skip, decoded, from: hexStart }
 }
 
 /** Classify a text chunk (`tEXt`, `zTXt`, `iTXt`) by the location it may carry. */
@@ -138,7 +166,7 @@ export const pngText = (kind: string, data: Uint8Array): PngText => {
   const kw = keyword(data)
   if (kw === undefined) return { kind: "none" }
   const raw = rawType(kw.key)
-  const carrier = kw.key === XMP_KEY || raw !== undefined
+  const carrier = kw.key.toLowerCase() === XMP_KEY || raw !== undefined
   if (!carrier) return { kind: "none" }
   let textStart = kw.next
   if (kind === "zTXt") return { kind: "opaque" }
@@ -154,8 +182,7 @@ export const pngText = (kind: string, data: Uint8Array): PngText => {
 }
 
 /** The decoded block of a hex profile. */
-export const hexBlock = (data: Uint8Array, text: Extract<PngText, { kind: "hex" }>): Uint8Array =>
-  decodeHex(data, text.digits, text.length).subarray(text.skip)
+export const hexBlock = (_data: Uint8Array, text: Extract<PngText, { kind: "hex" }>): Uint8Array => text.decoded.subarray(text.skip)
 
 /** A clean copy of a text chunk's data, or undefined to drop the chunk. */
 const cleanText = (kind: string, data: Uint8Array): Uint8Array | undefined => {
@@ -174,17 +201,22 @@ const cleanText = (kind: string, data: Uint8Array): Uint8Array | undefined => {
       return out
     }
     case "hex": {
-      const decoded = decodeHex(data, text.digits, text.length)
-      const clean = blankBlock(text.block, decoded.subarray(text.skip))
+      const decoded = text.decoded.slice()
+      const block = decoded.subarray(text.skip)
+      const clean = blankBlock(text.block, block)
       if (clean === undefined) return undefined
+      if (clean === block) return data
       decoded.set(clean, text.skip)
+      // Rewrite only the digits whose nibble changed, walking the run again.
       const out = data.slice()
-      for (let k = 0; k < text.length; k++) {
-        const v = decoded[k] ?? 0
-        const hi = text.digits[2 * k] ?? 0
-        const lo = text.digits[2 * k + 1] ?? 0
-        if (hexValue(byteAt(data, hi)) !== v >> 4) out[hi] = HEX.charCodeAt(v >> 4)
-        if (hexValue(byteAt(data, lo)) !== (v & 15)) out[lo] = HEX.charCodeAt(v & 15)
+      let nibble = 0
+      for (let i = text.from; i < data.length; i++) {
+        const c = byteAt(data, i)
+        if (!isHex(c)) continue
+        const v = decoded[nibble >> 1] ?? 0
+        const want = nibble & 1 ? v & 15 : v >> 4
+        if (hexValue(c) !== want) out[i] = HEX.charCodeAt(want)
+        nibble++
       }
       return out
     }
@@ -226,7 +258,8 @@ export const sanitizePng = (bytes: Uint8Array, mode: MetadataMode): SanitizedIma
       if (snapshot) sawSnapshot = true
       if (!critical && !PNG_RENDERING_CHUNKS.has(kind) && !snapshot) out = undefined
     } else if (mode === "keep") {
-      const clean = kind === "eXIf" ? blankBlock("exif", data) : ["tEXt", "zTXt", "iTXt"].includes(kind) ? cleanText(kind, data) : data
+      const block = PNG_BLOCK_CHUNKS.get(kind)
+      const clean = block !== undefined ? blankBlock(block, data) : ["tEXt", "zTXt", "iTXt"].includes(kind) ? cleanText(kind, data) : data
       if (clean === undefined) out = undefined
       else if (clean !== data && !sameBytes(clean, data)) out = chunk(kind, clean)
     }

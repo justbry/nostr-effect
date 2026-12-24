@@ -33,6 +33,7 @@ import { RELAY_CORS_HEADERS } from "./Cors.js"
 import {
   createMembership,
   evaluateAdminEvent,
+  type MemberRole,
   type Membership,
   type MembershipAction,
 } from "./DoMembership.js"
@@ -204,6 +205,14 @@ const REMOVED_REASON = "restricted: you were removed from this relay"
 const MAX_HTTP_BODY_BYTES = 1_048_576
 /** Largest number of events one `POST /query` returns. */
 const MAX_QUERY_EVENTS = 5_000
+
+/**
+ * How long past the proof window a used delete token's id is kept: the Worker
+ * reads its own clock when it accepts a token (up to `created_at + 3600`), and
+ * this object reads its clock later, so without a margin a token accepted at
+ * the window's edge would already be pruned here and replay.
+ */
+export const DELETE_TOKEN_MARGIN_SECS = 120
 
 /** NIP-98 validity window in seconds (see core/Nip98.ts). */
 const NIP98_WINDOW_SECONDS = 60
@@ -1381,7 +1390,7 @@ export class NostrRelayDO implements DurableObject {
         return this.jsonResponse({ ok: false, kind: "denied", status: 401, message: "delete token already used" })
       }
       // Takedown depends on the role even on an open relay (owner, stored admins).
-      const role = this.membership.roleOf(pubkey) ?? (this.membership.enforced ? "member" : "open")
+      const role = this.mediaRoleOf(pubkey) ?? (this.membership.enforced ? "member" : "open")
       return this.jsonResponse({ ok: true, role })
     }
     if (verb === "upload") {
@@ -1392,20 +1401,32 @@ export class NostrRelayDO implements DurableObject {
         return this.jsonResponse({ ok: false, kind: "rate", message: error.message, retryAfterSecs: error.retryAfterSecs })
       }
     }
-    const role = this.membership.enforced ? (this.membership.roleOf(pubkey) ?? "member") : "open"
+    const role = this.membership.enforced ? (this.mediaRoleOf(pubkey) ?? "member") : "open"
     return this.jsonResponse({ ok: true, role })
+  }
+
+  /**
+   * The role media answers. `owner` makes a purge global (every tenant's
+   * markers), and `RELAY_OWNER_PUBKEY` is the only deployment-wide key, so only
+   * it is `owner` here; a stored `owner` row (an invite, the dev seed) counts as
+   * an admin of this tenant.
+   */
+  private mediaRoleOf(pubkey: string): MemberRole | undefined {
+    const role = this.membership.roleOf(pubkey)
+    return role === "owner" && pubkey !== this.membership.ownerPubkey ? "admin" : role
   }
 
   /**
    * Record a BUD-12 delete token's id; false if it was already used. A token
    * is accepted only until `created_at + 3600` (PROOF_WINDOW_SECS), so its id is
-   * kept until then and no longer, whatever its `expiration`. Expired ids are
-   * pruned on each call.
+   * kept until then plus DELETE_TOKEN_MARGIN_SECS, whatever its `expiration`:
+   * the Worker checks the window against its own clock, which may read earlier
+   * than this object's. Expired ids are pruned on each call.
    */
   consumeDeleteToken(id: string, createdAt: number, nowSec = Math.floor(Date.now() / 1000)): boolean {
     this.sql.exec("DELETE FROM media_delete_tokens WHERE keep_until < ?", nowSec)
     if (this.sql.exec("SELECT 1 FROM media_delete_tokens WHERE id = ?", id).toArray().length > 0) return false
-    const keepUntil = Math.min(createdAt, nowSec + FUTURE_SKEW_SECS) + PROOF_WINDOW_SECS
+    const keepUntil = Math.min(createdAt, nowSec + FUTURE_SKEW_SECS) + PROOF_WINDOW_SECS + DELETE_TOKEN_MARGIN_SECS
     this.sql.exec("INSERT INTO media_delete_tokens (id, keep_until) VALUES (?, ?)", id, keepUntil)
     return true
   }

@@ -443,9 +443,10 @@ describe("upload and read round trip", () => {
     const up = await h.fetch(putReq(PNG, {}, "/media/upload"))
     expect(up.status).toBe(200)
     expect(await body(up)).toEqual({ url: `${BASE}/media/${PNG_SHA}.png`, sha256: PNG_SHA, size: PNG.length, type: "image/png", uploaded: NOW, dim: "3x2" })
-    // Stage 3: the uploader marker first, then the bytes, then one head to catch a racing delete.
+    // Stage 3: the uploader marker first, then the bytes, then one head to catch a racing delete,
+    // then one head of the marker to catch a racing takedown.
     const marker = `_uploads/${PNG_SHA}/${HOST}/${PUBKEY}`
-    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`, `put ${PNG_SHA}.png`, `head ${PNG_SHA}.png`])
+    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`, `put ${PNG_SHA}.png`, `head ${PNG_SHA}.png`, `head ${marker}`])
     expect(h.mem.snapshot()).toEqual([
       { key: `${PNG_SHA}.png`, bytes: PNG, meta: { mime: "image/png", ext: "png", size: String(PNG.length), uploaded: String(NOW), dim: "3x2" } },
       { key: marker, bytes: new Uint8Array(0), meta: { uploaded: String(NOW) } },
@@ -488,12 +489,12 @@ describe("upload and read round trip", () => {
     expect(await body(mismatch)).toEqual({ error: "not found" })
 
     // Dedup: a later upload of the same bytes answers the stored descriptor and
-    // writes only the uploader's marker again.
+    // writes only the uploader's marker again (and heads it for a racing takedown).
     h.now = NOW + 100
     h.log.length = 0
     const again = await h.fetch(putReq(PNG))
     expect(((await body(again)) as { uploaded: number }).uploaded).toBe(NOW)
-    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`])
+    expect(h.log.filter((e) => typeof e === "string")).toEqual([`put ${marker}`, `head ${PNG_SHA}.png`, `head ${marker}`])
   })
 
   test("a non-image thumb is 404; a PDF is served as an attachment", async () => {
