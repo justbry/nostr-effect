@@ -26,7 +26,9 @@
     "./store/keys": "./src/store/keys.ts",
     "./store/memory": "./src/store/memory.ts",
     "./testing": "./src/store/contract.ts",
-    "./sanitize": "./src/sanitize/index.ts"
+    "./sanitize": "./src/sanitize/index.ts",
+    "./client": "./src/client/BlossomClient.ts",
+    "./client/server-list": "./src/client/serverList.ts"
   },
   "dependencies": {
     "@noble/curves": "catalog:",
