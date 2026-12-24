@@ -71,17 +71,7 @@ export class UploadLimiter {
 
   /** Take a slot for `pubkey`; returns the release function, or throws 429. */
   acquire(pubkey: string, nowSec: number): () => void {
-    if (this.recent.size > LIMITER_PRUNE_AT) this.prune(nowSec)
-    const windowStart = nowSec - UPLOAD_RATE_WINDOW_SECS
-    const times = (this.recent.get(pubkey) ?? []).filter((t) => t > windowStart)
-    if (times.length >= UPLOAD_RATE_LIMIT) {
-      this.recent.set(pubkey, times)
-      const retryAfter = Math.max(1, (times[0] ?? nowSec) + UPLOAD_RATE_WINDOW_SECS - nowSec)
-      throw new RateLimitedError(
-        `Upload limit reached: at most ${UPLOAD_RATE_LIMIT} uploads per minute per key. Try again in ${retryAfter} second${retryAfter === 1 ? "" : "s"}.`,
-        retryAfter
-      )
-    }
+    const times = this.window(pubkey, nowSec)
     const active = this.inFlight.get(pubkey) ?? 0
     if (active >= UPLOAD_MAX_IN_FLIGHT) {
       throw new RateLimitedError(
@@ -99,12 +89,46 @@ export class UploadLimiter {
     }
   }
 
+  /**
+   * Take one slot of the per-minute window only, or throw the same 429 as
+   * {@link acquire}. For the Worker's media path (one authorize call per
+   * upload): the upload runs outside this object, so there is no in-flight
+   * count to keep.
+   */
+  take(pubkey: string, nowSec: number): void {
+    const times = this.window(pubkey, nowSec)
+    times.push(nowSec)
+    this.recent.set(pubkey, times)
+  }
+
+  /** `pubkey`'s upload times inside the window; throws 429 when it is full. */
+  private window(pubkey: string, nowSec: number): number[] {
+    if (this.recent.size > LIMITER_PRUNE_AT) this.prune(nowSec)
+    const windowStart = nowSec - UPLOAD_RATE_WINDOW_SECS
+    const times = (this.recent.get(pubkey) ?? []).filter((t) => t > windowStart)
+    if (times.length >= UPLOAD_RATE_LIMIT) {
+      this.recent.set(pubkey, times)
+      const retryAfter = Math.max(1, (times[0] ?? nowSec) + UPLOAD_RATE_WINDOW_SECS - nowSec)
+      throw new RateLimitedError(
+        `Upload limit reached: at most ${UPLOAD_RATE_LIMIT} uploads per minute per key. Try again in ${retryAfter} second${retryAfter === 1 ? "" : "s"}.`,
+        retryAfter
+      )
+    }
+    return times
+  }
+
   private prune(nowSec: number): void {
     const windowStart = nowSec - UPLOAD_RATE_WINDOW_SECS
     for (const [pubkey, times] of this.recent) {
       if (!times.some((t) => t > windowStart) && !this.inFlight.has(pubkey)) this.recent.delete(pubkey)
     }
   }
+}
+
+/** `MEDIA_MAX_BYTES` as the relay reads it: a positive integer, else {@link DEFAULT_MAX_UPLOAD_BYTES}. */
+export const mediaMaxBytesOf = (value: string | undefined): number => {
+  const maxBytes = Number.parseInt(value ?? "", 10)
+  return maxBytes > 0 ? maxBytes : DEFAULT_MAX_UPLOAD_BYTES
 }
 
 export interface MediaContext {

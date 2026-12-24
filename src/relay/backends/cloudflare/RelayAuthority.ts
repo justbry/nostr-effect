@@ -22,6 +22,15 @@ import { parseAllowedHosts, tenantKey } from "./Tenant.js"
 /** Path the Durable Object answers admission questions on. Never routable from outside. */
 export const ADMISSION_PATH = "/__internal/admission"
 
+/**
+ * Path the Durable Object answers the Worker's media authorization on: one call
+ * per media request (media/hooks.ts). Never routable from outside.
+ */
+export const MEDIA_AUTHORIZE_PATH = "/__internal/media/authorize"
+
+/** Header the object sets on a media gate refusal (import open, tenant not bindable); the Worker strips it. */
+export const MEDIA_GATE_HEADER = "x-media-gate"
+
 /** Path the Durable Object answers git read-gate questions on. */
 export const REPO_ACCESS_PATH = "/__internal/repo-access"
 

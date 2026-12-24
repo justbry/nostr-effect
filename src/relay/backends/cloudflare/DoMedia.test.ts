@@ -6,7 +6,9 @@ import {
   UploadLimiter,
   UPLOAD_MAX_IN_FLIGHT,
   UPLOAD_RATE_LIMIT,
+  RateLimitedError,
 } from "./DoMedia.js"
+import { fakeBucket } from "./media/FakeMediaBucket.js"
 
 const HOST = "relay.test"
 const NOW = 1_800_000_000
@@ -29,31 +31,6 @@ const uploadTags = (sha: string, extra: string[][] = []): string[][] => [
   ["server", HOST],
   ...extra,
 ]
-
-/** In-memory R2 stand-in. */
-const fakeBucket = (): MediaBucket & { store: Map<string, { data: Uint8Array; meta: Record<string, string> }> } => {
-  const store = new Map<string, { data: Uint8Array; meta: Record<string, string> }>()
-  return {
-    store,
-    head: async (key) => {
-      const o = store.get(key)
-      return o ? { key, size: o.data.byteLength, customMetadata: o.meta } : null
-    },
-    get: async (key, options) => {
-      const o = store.get(key)
-      if (!o) return null
-      const data = options?.range ? o.data.subarray(options.range.offset, options.range.offset + options.range.length) : o.data
-      return { key, size: o.data.byteLength, customMetadata: o.meta, body: new Blob([data]).stream() }
-    },
-    put: async (key, value, options) => {
-      const data = value instanceof ArrayBuffer ? new Uint8Array(value) : new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-      store.set(key, { data: data.slice(), meta: options?.customMetadata ?? {} })
-    },
-    list: async (options) => ({
-      objects: [...store.keys()].filter((k) => k.startsWith(options?.prefix ?? "")).slice(0, options?.limit).map((key) => ({ key })),
-    }),
-  }
-}
 
 const upload = (bucket: MediaBucket, body: Uint8Array, auth: Event | undefined, sha: string | undefined, path = "/upload", maxBytes?: number) => {
   const headers: Record<string, string> = {}
@@ -383,5 +360,26 @@ describe("relay membership gate", () => {
     const sha = await hex(JPEG)
     expect((await send(bucket, "PUT", "/upload", signAs(outsiderKey, uploadTags(sha)), { body: JPEG, sha, gate: false })).status).toBe(200)
     expect((await send(bucket, "GET", `/media/${sha}`, signAs(outsiderKey, getTags(sha)), { gate: false })).status).toBe(200)
+  })
+})
+
+describe("UploadLimiter.take (the Worker's authorize call)", () => {
+  test("applies the per-minute window only, with acquire's message, and shares it with acquire", () => {
+    const limiter = new UploadLimiter()
+    // No in-flight count: far more than UPLOAD_MAX_IN_FLIGHT takes in a row are fine.
+    for (let i = 0; i < UPLOAD_RATE_LIMIT; i++) limiter.take("k", NOW)
+    let thrown: unknown
+    try {
+      limiter.take("k", NOW + 10)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeInstanceOf(RateLimitedError)
+    expect((thrown as RateLimitedError).retryAfterSecs).toBe(50)
+    expect((thrown as RateLimitedError).message).toBe("Upload limit reached: at most 30 uploads per minute per key. Try again in 50 seconds.")
+    expect(() => limiter.acquire("k", NOW + 10)).toThrow(RateLimitedError)
+    limiter.take("other", NOW)
+    limiter.take("k", NOW + 60) // the window slid
+    expect(UPLOAD_MAX_IN_FLIGHT).toBeLessThan(UPLOAD_RATE_LIMIT)
   })
 })

@@ -213,8 +213,13 @@ SQLite-backed class through Cloudflare's `exports` map, so there is no
 ```bash
 just cf-dev            # alchemy dev: local workerd on 127.0.0.1:8788
 BUZZ_REPO=/path/to/buzz just cf-verify
-                       # typecheck, cloudflare unit tests, alchemy dev, Buzz e2e
+                       # typecheck, cloudflare unit tests, alchemy dev, media smoke, load smoke, Buzz e2e
 ```
+
+Against the running `alchemy dev`, before the Buzz e2e, `cf-verify` runs `scripts/cf-media-smoke.ts` (upload, GET,
+HEAD, 206/416 ranges, 401 without a token, 403 for a banned key, through the Worker's real authorize call to the
+object) and `scripts/cf-media-load.ts` (a WebSocket's REQs keep their EOSE, p95 under 250 ms, while 4 x 32 MiB uploads
+run; each answers 200 or a budget 429), each on its own tenant host so the Buzz tenant is untouched.
 
 `alchemy dev` keeps state under the local state store, so no Cloudflare account
 is needed. Set `PORT` to move the port. Dev-only `DEV_PUBKEY_HEADER=true` and
@@ -371,9 +376,21 @@ binding the relay boots normally and the media routes answer `501`.
   single `Range` support, `nosniff` + `CSP: default-src 'none'`, generic files as attachments.
 - Events carrying `imeta` tags are rejected (`invalid: ...`) unless they name local, stored blobs.
 
+**Placement.** The front Worker (`worker.ts`) serves the media routes itself, with `blossom-effect`'s handler over
+R2 (`media/R2Adapter.ts`), so a 32 MiB upload never runs inside the relay object. The object answers only
+authorization, in exactly one internal call per media request: `POST /__internal/media/authorize` (internal marker
+required; the Worker 404s the path from outside) with `{verb: "get"|"upload", pubkey?, authTag?, authCreatedAt?}`.
+It applies the gate the public path did (open import → 503, tenant not bindable → 404, both sent to the client as
+they are), then admission (`{ok: false, kind: "denied", status: 403, ...}`) and, for an upload, one slot of the
+30-per-minute key limit (`{ok: false, kind: "rate", ...}` → 429); otherwise `{ok: true, role}`. Any other answer is
+a 503. Upload bytes one Worker isolate buffers at once are capped by `MEDIA_UPLOAD_BUDGET_BYTES` (default 96 MiB, each upload
+charged twice its size, so one full 32 MiB upload at a time;
+over it → 429). Rollback: `MEDIA_VIA_OBJECT=true` forwards media to the object, which serves it as before; without
+the flag the object answers its media routes 404.
+
 Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than
 Buzz's 50/100/500 MiB per type; no blurhash and no resized thumbnail (`.thumb.jpg` serves the stored
-original, and the descriptor omits `thumb`); no relay-membership gate, rate limit or upload records;
+original, and the descriptor omits `thumb`); no upload records (uploader markers come with BUD-12 delete);
 Permissive (pre-NIP-FI) auth rules only.
 
 ## Relay allowlist (members only)
