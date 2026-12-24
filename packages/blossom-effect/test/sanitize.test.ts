@@ -120,9 +120,10 @@ describe("keep", () => {
     ["png", F.cameraPng({ gps: true })],
     ["webp", F.cameraWebp({ gps: true })],
     ["webp mm", F.cameraWebp({ gps: true, le: false })],
-  ])("%s: camera EXIF stays, location goes, length is preserved", (_name, bytes) => {
+  ])("%s: camera EXIF stays, location goes (the TIFF is rebuilt)", (_name, bytes) => {
     const out = clean(bytes, "keep")
-    expect(out.length).toBe(bytes.length)
+    expect(out.length).toBeLessThan(bytes.length)
+    expect(passes(out, "keep")).toBe(true)
     expect(text(out)).toContain("Canon")
     expect(text(out)).toContain("EOS R5")
     expect(text(out)).toContain('tiff:Make="Canon"')
@@ -132,11 +133,13 @@ describe("keep", () => {
     expect(passes(bytes, "keep")).toBe(false)
   })
 
-  test("the GPS IFD is emptied in place and the TIFF stays readable", () => {
+  test("the GPS IFD is removed and the rebuilt TIFF stays readable", () => {
     for (const le of [true, false]) {
       const t = F.tiff({ le, gps: F.GPS_FIELDS })
       const out = clean(F.jpeg({ before: [F.jpegExif(t)] }), "keep")
-      const block = out.subarray(out.indexOf(0x45) + 6) // after "Exif\0\0"
+      const exif = out.indexOf(0x45) // "Exif\0\0", after the APP1 length
+      const end = exif + ((out[exif - 2] ?? 0) << 8) + (out[exif - 1] ?? 0) - 2
+      const block = out.subarray(exif + 6, end)
       expect(blockHasLocation("tiff", block)).toBe(false)
       expect(readOrientation(out, "image/jpeg")).toBe(1)
     }
@@ -168,7 +171,7 @@ describe("keep", () => {
     expect(clean(z, "keep")).toEqual(F.png())
     const raw = F.png({ extra: [F.pngChunk("tEXt", F.rawProfile("exif", F.exifBlock(F.tiff({ gps: F.GPS_FIELDS }))))] })
     const out = clean(raw, "keep")
-    expect(out.length).toBe(raw.length)
+    expect(out.length).toBeLessThan(raw.length)
     expect(passes(out, "keep")).toBe(true)
     // The eXIf chunk of a cleaned camera PNG carries a correct CRC.
     const cam = clean(F.cameraPng({ gps: true }), "keep")

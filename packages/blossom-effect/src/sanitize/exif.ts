@@ -1,45 +1,42 @@
 /**
- * Location inside the binary metadata blocks images carry (stage 4): a TIFF
+ * The binary metadata blocks images carry under `keep` (stage 4): a TIFF
  * structure (EXIF), IPTC-IIM datasets and Photoshop image resources, plus XMP
- * packets through ./xmp.ts. The relay's `keep` check asks `blockHasLocation`;
- * the sanitizer's `keep` asks `blankBlock`.
+ * packets through ./xmp.ts and embedded JPEG thumbnails. Each is an
+ * allow-list: what is not on it is not shown to be free of location, so the
+ * relay's `keep` check (`blockHasLocation`) refuses it and the sanitizer's
+ * `keep` (`blankBlock`) removes it.
  *
- * Location is:
- * - TIFF: a GPS IFD (tag 0x8825 GPSInfo, in ANY IFD reached) with at least one
- *   entry; an XMP packet (tag 0x02BC), IPTC block (0x83BB) or Photoshop block
- *   (0x8649) in any IFD that carries location; an embedded JPEG thumbnail
- *   (0x0201 offset, 0x0202 length) that carries location or metadata this
- *   check cannot read. The walk covers the IFD0 -> IFD1 chain and the Exif
- *   (0x8769), Interop (0xA005), GlobalParameters (0x0190) and SubIFDs
- *   (0x014A) pointers. Both byte orders. A pointer (GPSInfo, Exif, Interop,
- *   GlobalParameters) that is not one LONG/IFD value, a SubIFDs entry that is
- *   not LONG/IFD, or a thumbnail offset/length that is not one LONG is
- *   malformed: other readers honour the declared type and would find a
- *   different IFD than this walk. So is a sub-directory exiftool reads that
- *   this walk does not (UNCHECKED_TAGS: KodakIFD, KDC_IFD, ProfileIFD,
- *   Hasselblad's nested EXIF 0xC51B, JUMBF 0xCD41, AFCP IPTC 0x8568, ...),
- *   any other entry of type IFD, and a XiaomiSettings JSON (0x9999) that names
- *   a place. MakerNote (0x927C) is opaque vendor data and is accepted as is.
- * - IPTC: a non-blank record-2 location dataset: 2:26/2:27 content location,
- *   2:90 City, 2:92 Sub-location, 2:95 Province/State, 2:100/2:101 Country.
- * - Photoshop: resource 0x0404 (IPTC), 0x0422 (EXIF) or 0x0424 (XMP) that does.
+ * - TIFF: IFD0, its Exif IFD, the Exif IFD's Interop IFD and IFD1 (a JPEG
+ *   thumbnail only), each holding only the tags of IFD0_TAGS, EXIF_TAGS,
+ *   INTEROP_TAGS, IFD1_TAGS (camera, dates, exposure, lens, orientation,
+ *   resolution, colour). Text values (BYTE, ASCII, UNDEFINED: ImageDescription,
+ *   UserComment, XP*, Artist, Copyright, Software, Make, Model, LensModel, ...)
+ *   must pass `textHasLocation` and be at most TEXT_CAP bytes; numeric values at
+ *   most 16 values. Everything else goes: GPSInfo, MakerNote (dropped under
+ *   `keep`; the owner may revisit), GeoTIFF tags, SubIFDs, IFD2+, strips and
+ *   previews, embedded XMP/IPTC/Photoshop, unknown tags and field types
+ *   (e.g. Exif 3.0's UTF-8, 129), duplicate tags. The check also refuses
+ *   non-zero bytes no kept structure references (hidden data). The
+ *   sanitizer REBUILDS the block from the kept entries (same byte order,
+ *   entries sorted, values word-aligned, the thumbnail carried over, cleaned
+ *   when it is not clean), so no offset can point at removed data.
+ * - IPTC: only the datasets of IPTC_ALLOW, text checked; rebuilt.
+ * - Photoshop: only `8BIM` resources of PS_ALLOW (IPTC 0x0404 cleaned,
+ *   resolution, JPEG quality, the IPTC digest while the IPTC is unchanged,
+ *   ...); thumbnails 0x0409/0x040C, EXIF/XMP resources and unknown ones go;
+ *   rebuilt.
+ * - Thumbnail: a whole JPEG walk under the image's segment allow-list
+ *   (`keepSegment`), nested blocks checked the same way, nothing after EOI.
+ *   The sanitizer drops every non-plain segment of a thumbnail that is not
+ *   clean.
  *
- * Blanking is length-preserving, so no offset in the file moves: a GPS IFD gets
- * an entry count of 0 and its entries and out-of-line values are zeroed (the
- * pointer stays, at an empty IFD); IPTC location values become spaces; XMP
- * properties become spaces. A thumbnail with location is not edited: the
- * whole EXIF block is dropped instead.
- *
- * Every read is bounds-checked; every IFD walk is cycle-guarded and capped at
- * 16 IFDs, and a pointer list that would queue more is malformed before it is
- * queued (a SubIFDs entry of 200,000 values costs nothing); nesting is capped at depth 4; and one call scans at most 256 blocks
- * and 4x its input in bytes (each distinct range once, memoized), so a block
- * that points at itself many times cannot fan out. A block over budget is
- * malformed: refused under `keep`, dropped by the sanitizer.
+ * Every read is bounds-checked; the structure is fixed (no IFD chains or
+ * pointer lists are followed), so a scan is linear, and nesting is capped at
+ * MAX_DEPTH.
  */
 import { metadataForbidden } from "../errors.js"
 import { ascii, be16, be32, byteAt, startsWith } from "../validate/bytes.js"
-import { blankXmpLocation, textHasLocation, xmpHasLocation } from "./xmp.js"
+import { blankXmpLocation, TEXT_CAP, textHasLocation, xmpBlank, xmpHasLocation } from "./xmp.js"
 
 /**
  * A metadata block: `tiff` is a bare TIFF header and IFDs; `exif` is the same
@@ -48,12 +45,10 @@ import { blankXmpLocation, textHasLocation, xmpHasLocation } from "./xmp.js"
  */
 export type BlockKind = "tiff" | "exif" | "xmp" | "iptc" | "photoshop"
 
-/** Internal: an embedded JPEG thumbnail, checked but never edited. */
 type Kind = BlockKind | "thumb"
 
 const MAX_DEPTH = 4
 export const MAX_IFDS = 16
-const MAX_BLOCKS = 256
 
 export const XMP_SIG = "http://ns.adobe.com/xap/1.0/\0"
 export const XMP_EXT_SIG = "http://ns.adobe.com/xmp/extension/\0"
@@ -119,24 +114,10 @@ export const keepSegment = (marker: number, payload: Uint8Array): KeepSegment =>
 }
 
 /** Whether a COM segment's text names a place or a position. */
-export const commentHasLocation = (payload: Uint8Array): boolean => textHasLocation(ascii(payload, 0, payload.length))
+export const commentHasLocation = (payload: Uint8Array): boolean => payload.length > TEXT_CAP || textHasLocation(ascii(payload, 0, payload.length))
 
 /** Bytes per value of each TIFF field type (1..13); unknown types are 0. */
 export const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
-
-interface Nested {
-  readonly kind: Kind
-  readonly start: number
-  readonly end: number
-}
-
-/** What a block holds: byte ranges to overwrite (with `fill`) and nested blocks. */
-interface Scan {
-  readonly fills: Array<readonly [start: number, end: number, fill: number]>
-  readonly nested: Nested[]
-}
-
-const EMPTY: Scan = { fills: [], nested: [] }
 
 /** Skip the `Exif\0` + pad prefix when present. */
 export const exifTiffStart = (data: Uint8Array): number => (isExifSig(data) ? 6 : 0)
@@ -192,39 +173,600 @@ export const readIfd = (t: Tiff, off: number): { entries: Entry[]; next: number 
   return { entries, next }
 }
 
-/** A pointer entry holds IFD offsets: type LONG (4) or IFD (13). */
-const isPointerType = (e: Entry): boolean => e.type === 4 || e.type === 13
+// =============================================================================
+// Verdicts
+// =============================================================================
 
-/** Pointers to one IFD that the walk follows: Exif, Interop, GlobalParameters (GPSInfo is blanked, not walked). */
-const IFD_POINTERS = new Set([0x8769, 0xa005, 0x0190])
+/** `clean`: provably free of location; `location`: carries it; `metadata`: holds what is not on the allow-list; `bad`: malformed. */
+type Verdict = "clean" | "location" | "metadata" | "bad"
 
-/**
- * Tags exiftool reads as a sub-directory that this walk does not parse
- * (KodakIFD, KDC_IFD, ProfileIFD, Leaf, Hasselblad's nested EXIF, JUMBF,
- * AFCP IPTC, DNG private and raw data, SEAL, image source data, ...). Under
- * `keep` a block that has one is malformed: it could hold a GPS IFD or place
- * names this check never sees. So is any other entry of type IFD (13).
- */
-const UNCHECKED_TAGS = new Set([
-  0x4748, 0x8290, 0x8568, 0x8606, 0x888a, 0x935c, 0xc519, 0xc51b, 0xc634, 0xc68c, 0xc6f5, 0xc7d5, 0xcd41, 0xcd44, 0xcd47,
-  0xcea1, 0xfe00,
+const RANK: Record<Verdict, number> = { clean: 0, metadata: 1, location: 2, bad: 3 }
+const worse = (a: Verdict, b: Verdict): Verdict => (RANK[b] > RANK[a] ? b : a)
+
+// =============================================================================
+// TIFF
+// =============================================================================
+
+const tags = (list: ReadonlyArray<number>): ReadonlySet<number> => new Set(list)
+
+/** Baseline image tags kept in IFD0 and IFD1. */
+const BASELINE = [
+  0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0112, 0x0115, 0x011a, 0x011b, 0x011c, 0x0128, 0x013e, 0x013f, 0x0211, 0x0212,
+  0x0213, 0x0214,
+]
+
+/** IFD0: baseline, ImageDescription, Make, Model, Software, DateTime, Artist, Copyright, XP*, the Exif IFD pointer. */
+const IFD0_TAGS = tags([...BASELINE, 0x010e, 0x010f, 0x0110, 0x0131, 0x0132, 0x013b, 0x8298, 0x8769, 0x9c9b, 0x9c9c, 0x9c9d, 0x9c9e, 0x9c9f])
+
+/** IFD1: baseline and the JPEG thumbnail (JPEGInterchangeFormat / Length). */
+const IFD1_TAGS = tags([...BASELINE, 0x0201, 0x0202])
+
+/** The Exif IFD's standard photographic tags and the Interop pointer. */
+const EXIF_TAGS = tags([
+  0x829a, 0x829d, 0x8822, 0x8827, 0x8830, 0x8831, 0x8832, 0x8833, 0x9000, 0x9003, 0x9004, 0x9010, 0x9011, 0x9012, 0x9101,
+  0x9102, 0x9201, 0x9202, 0x9203, 0x9204, 0x9205, 0x9206, 0x9207, 0x9208, 0x9209, 0x920a, 0x9286, 0x9290, 0x9291, 0x9292,
+  0xa000, 0xa001, 0xa002, 0xa003, 0xa005, 0xa20e, 0xa20f, 0xa210, 0xa217, 0xa300, 0xa301, 0xa401, 0xa402, 0xa403, 0xa404,
+  0xa405, 0xa406, 0xa407, 0xa408, 0xa409, 0xa40a, 0xa40c, 0xa432, 0xa433, 0xa434, 0xa460, 0xa500,
 ])
 
-/**
- * `lenient` (orientation only) keeps the old reading of an oddly typed
- * pointer instead of calling the block malformed, so `strip` results do not
- * depend on it.
- */
-const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientation: number }) | undefined => {
+/** Interop: InteropIndex and InteropVersion. */
+const INTEROP_TAGS = tags([0x0001, 0x0002])
+
+/** Most values a numeric entry may hold. */
+const MAX_NUMBERS = 16
+
+const latin1 = (b: Uint8Array): string => {
+  let out = ""
+  for (let i = 0; i < b.length; i += 8192) out += String.fromCharCode(...b.subarray(i, i + 8192))
+  return out
+}
+
+/** Whether a text-like value names a place: read as bytes with NULs removed (UCS-2 of ASCII) and as NUL-separated strings. */
+const bytesHaveLocation = (v: Uint8Array): boolean => {
+  if (v.length > TEXT_CAP) return true
+  const s = latin1(v)
+  return textHasLocation(s.replace(/\0/g, "")) || textHasLocation(s.replace(/\0/g, " "))
+}
+
+const isPointer = (e: Entry): boolean => (e.type === 4 || e.type === 13) && e.count === 1
+/** One SHORT or LONG (thumbnail offset and length). */
+const isOneNumber = (e: Entry): boolean => (e.type === 3 || e.type === 4) && e.count === 1
+const numberOf = (t: Tiff, e: Entry): number => (e.type === 3 ? u16(t, e.at + 8) : u32(t, e.at + 8))
+
+/** The allowed entries of an IFD; `note` gets what is not. */
+const keepEntries = (t: Tiff, entries: ReadonlyArray<Entry>, allow: ReadonlySet<number>, note: (v: Verdict) => void): Entry[] => {
+  const kept: Entry[] = []
+  const seen = new Set<number>()
+  for (const e of entries) {
+    const typeOk = (e.type >= 1 && e.type <= 12) || (e.type === 13 && (e.tag === 0x8769 || e.tag === 0xa005))
+    if (!typeOk || !allow.has(e.tag) || seen.has(e.tag)) {
+      note(e.tag === 0x8825 ? "location" : "metadata")
+      continue
+    }
+    if (e.type === 1 || e.type === 2 || e.type === 7) {
+      if (bytesHaveLocation(t.b.subarray(e.valueStart, e.valueEnd))) {
+        note("location")
+        continue
+      }
+    } else if (e.count > MAX_NUMBERS) {
+      note("metadata")
+      continue
+    }
+    seen.add(e.tag)
+    kept.push(e)
+  }
+  return kept
+}
+
+interface KeptIfd {
+  readonly off: number
+  /** Table and next-pointer end, clamped to the block. */
+  readonly end: number
+  readonly entries: Entry[]
+  /** Every entry as read (for the hidden-bytes check). */
+  readonly all: ReadonlyArray<Entry>
+}
+
+interface TiffKeep {
+  readonly t: Tiff
+  readonly verdict: Verdict
+  readonly ifd0: KeptIfd
+  readonly exif?: KeptIfd | undefined
+  readonly interop?: KeptIfd | undefined
+  readonly ifd1?: KeptIfd | undefined
+  /** The thumbnail's range in the block, and its bytes to write (cleaned when it was not clean). */
+  readonly thumb?: { readonly start: number; readonly end: number; readonly bytes: Uint8Array } | undefined
+}
+
+const ifdAt = (t: Tiff, off: number, allow: ReadonlySet<number>, note: (v: Verdict) => void): (KeptIfd & { next: number }) | undefined => {
+  const r = readIfd(t, off)
+  if (r === undefined) return undefined
+  return { off, end: Math.min(off + 2 + 12 * r.entries.length + 4, t.b.length), entries: keepEntries(t, r.entries, allow, note), all: r.entries, next: r.next }
+}
+
+/** Follow a one-IFD pointer entry of `from` (removed from it when it cannot be followed). */
+const follow = (t: Tiff, from: KeptIfd, tag: number, allow: ReadonlySet<number>, note: (v: Verdict) => void): KeptIfd | undefined => {
+  const k = from.entries.findIndex((e) => e.tag === tag)
+  const e = from.entries[k]
+  if (e === undefined) return undefined
+  const ifd = isPointer(e) ? ifdAt(t, u32(t, e.at + 8), allow, note) : undefined
+  if (ifd === undefined) {
+    note("metadata")
+    from.entries.splice(k, 1)
+    return undefined
+  }
+  if (ifd.next !== 0) note("metadata")
+  return ifd
+}
+
+const parseTiff = (b: Uint8Array, depth: number, clean: boolean): TiffKeep | undefined => {
   const t = tiffHeader(b)
   if (t === undefined) return undefined
-  const fills: Array<readonly [number, number, number]> = []
-  const nested: Nested[] = []
+  let verdict: Verdict = "clean"
+  const note = (v: Verdict): void => {
+    verdict = worse(verdict, v)
+  }
+  const ifd0 = ifdAt(t, u32(t, 4), IFD0_TAGS, note)
+  if (ifd0 === undefined) return undefined
+  const exif = follow(t, ifd0, 0x8769, EXIF_TAGS, note)
+  const interop = exif === undefined ? undefined : follow(t, exif, 0xa005, INTEROP_TAGS, note)
+  let ifd1: KeptIfd | undefined
+  let thumb: TiffKeep["thumb"]
+  if (ifd0.next !== 0) {
+    const r = ifdAt(t, ifd0.next, IFD1_TAGS, note)
+    if (r === undefined) note("metadata")
+    else {
+      if (r.next !== 0) note("metadata")
+      ifd1 = r
+      const at = r.entries.find((e) => e.tag === 0x0201)
+      const len = r.entries.find((e) => e.tag === 0x0202)
+      const start = at !== undefined && isOneNumber(at) ? numberOf(t, at) : -1
+      const length = len !== undefined && isOneNumber(len) ? numberOf(t, len) : -1
+      if (start >= 8 && length > 0 && start + length <= b.length) {
+        const bytes = b.subarray(start, start + length)
+        const v = thumbKeep(bytes, depth + 1)
+        note(v)
+        const out = v === "clean" || !clean ? bytes : thumbClean(bytes, depth + 1)
+        if (out !== undefined) thumb = { start, end: start + length, bytes: out }
+      } else note("metadata")
+    }
+  }
+  return { t, verdict: verdict as Verdict, ifd0, exif, interop, ifd1, thumb }
+}
+
+/** Whether every byte of the block outside the structures a reader follows is zero (no hidden data). */
+const noHiddenBytes = (p: TiffKeep): boolean => {
+  const ranges: Array<readonly [number, number]> = [[0, 8]]
+  for (const ifd of [p.ifd0, p.exif, p.interop, p.ifd1]) {
+    if (ifd === undefined) continue
+    ranges.push([ifd.off, ifd.end])
+    for (const e of ifd.all) if (e.valueStart !== e.at + 8) ranges.push([e.valueStart, e.valueEnd])
+  }
+  if (p.thumb !== undefined) ranges.push([p.thumb.start, p.thumb.end])
+  ranges.sort((x, y) => x[0] - y[0])
+  const b = p.t.b
+  let at = 0
+  for (const [s, e] of ranges) {
+    for (let i = at; i < s; i++) if (b[i] !== 0) return false
+    at = Math.max(at, e)
+  }
+  for (let i = at; i < b.length; i++) if (b[i] !== 0) return false
+  return true
+}
+
+const checkTiff = (b: Uint8Array, depth: number): Verdict => {
+  const p = parseTiff(b, depth, false)
+  if (p === undefined) return "bad"
+  if (p.verdict !== "clean") return p.verdict
+  return noHiddenBytes(p) ? "clean" : "metadata"
+}
+
+/** A TIFF block rebuilt from the kept entries: same byte order, IFD0 at 8, entries sorted, values word-aligned. */
+const rebuildTiff = (p: TiffKeep): Uint8Array => {
+  const { t } = p
+  const even = (n: number): number => n + (n & 1)
+  const valueSize = (e: Entry): number => (TYPE_SIZE[e.type] ?? 0) * e.count
+  const exifEntries = p.exif?.entries ?? []
+  const interop = p.interop?.entries.filter((e) => e.tag !== 0xa005) ?? []
+  const exif = exifEntries.filter((e) => e.tag !== 0xa005)
+  const hasExif = exif.length > 0 || interop.length > 0
+  const thumb = p.thumb?.bytes
+  // Pointer entries are rewritten (one LONG); `undefined` value = written later.
+  type Out = { readonly tag: number; readonly type: number; readonly count: number; readonly src?: Entry }
+  const plain = (list: ReadonlyArray<Entry>, drop: ReadonlySet<number>): Out[] =>
+    list.filter((e) => !drop.has(e.tag)).map((e) => ({ tag: e.tag, type: e.type, count: e.count, src: e }))
+  const ptr = (tag: number): Out => ({ tag, type: 4, count: 1 })
+  const sorted = (list: Out[]): Out[] => list.sort((x, y) => x.tag - y.tag)
+  const ifds: Array<{ entries: Out[]; off: number }> = []
+  const ifd0 = sorted([...plain(p.ifd0.entries, tags([0x8769])), ...(hasExif ? [ptr(0x8769)] : [])])
+  ifds.push({ entries: ifd0, off: 0 })
+  if (hasExif) ifds.push({ entries: sorted([...plain(exif, tags([])), ...(interop.length > 0 ? [ptr(0xa005)] : [])]), off: 0 })
+  if (interop.length > 0) ifds.push({ entries: sorted(plain(interop, tags([]))), off: 0 })
+  const withThumb = thumb !== undefined && p.ifd1 !== undefined
+  if (withThumb) ifds.push({ entries: sorted([...plain(p.ifd1?.entries ?? [], tags([0x0201, 0x0202])), ptr(0x0201), ptr(0x0202)]), off: 0 })
+  // Layout.
+  let size = 8
+  for (const ifd of ifds) {
+    ifd.off = size
+    size += 2 + 12 * ifd.entries.length + 4
+    for (const e of ifd.entries) if (e.src !== undefined && valueSize(e.src) > 4) size += even(valueSize(e.src))
+  }
+  const thumbAt = size
+  if (withThumb) size += thumb.length
+  const out = new Uint8Array(size)
+  const view = new DataView(out.buffer)
+  const w16 = (at: number, v: number): void => view.setUint16(at, v, t.le)
+  const w32 = (at: number, v: number): void => view.setUint32(at, v, t.le)
+  out.set(t.b.subarray(0, 4))
+  w32(4, 8)
+  const offsetOf = (tag: number): number => {
+    if (tag === 0x8769) return ifds[1]?.off ?? 0
+    if (tag === 0xa005) return ifds[2]?.off ?? 0
+    if (tag === 0x0201) return thumbAt
+    return thumb?.length ?? 0
+  }
+  for (let k = 0; k < ifds.length; k++) {
+    const ifd = ifds[k]
+    if (ifd === undefined) continue
+    w16(ifd.off, ifd.entries.length)
+    let values = ifd.off + 2 + 12 * ifd.entries.length + 4
+    ifd.entries.forEach((e, j) => {
+      const at = ifd.off + 2 + 12 * j
+      w16(at, e.tag)
+      w16(at + 2, e.type)
+      w32(at + 4, e.count)
+      if (e.src === undefined) w32(at + 8, offsetOf(e.tag))
+      else {
+        const n = valueSize(e.src)
+        const v = t.b.subarray(e.src.valueStart, e.src.valueStart + n)
+        if (n <= 4) out.set(v, at + 8)
+        else {
+          w32(at + 8, values)
+          out.set(v, values)
+          values += even(n)
+        }
+      }
+    })
+    // IFD0's next is IFD1 (the last IFD) when there is a thumbnail.
+    const next = k === 0 && withThumb ? (ifds[ifds.length - 1]?.off ?? 0) : 0
+    w32(ifd.off + 2 + 12 * ifd.entries.length, next)
+  }
+  if (withThumb) out.set(thumb, thumbAt)
+  return out
+}
+
+const cleanTiff = (b: Uint8Array, depth: number): Uint8Array | undefined => {
+  if (checkTiff(b, depth) === "clean") return b
+  const p = parseTiff(b, depth, true)
+  // Nothing left worth a block: the caller drops it.
+  if (p === undefined || (p.ifd0.entries.length === 0 && (p.exif?.entries.length ?? 0) === 0 && p.thumb === undefined)) return undefined
+  return rebuildTiff(p)
+}
+
+// =============================================================================
+// JPEG thumbnails
+// =============================================================================
+
+/**
+ * Walk a JPEG's segments to EOI (entropy-coded data skipped):
+ * `each(marker, segStart, payloadStart, end)`. The offset after EOI, or -1
+ * when malformed.
+ */
+const walkJpeg = (b: Uint8Array, each: (marker: number, segStart: number, payloadStart: number, end: number) => void): number => {
+  if (!startsWith(b, [0xff, 0xd8])) return -1
+  let i = 2
+  let inScan = false
+  while (i < b.length) {
+    if (byteAt(b, i) !== 0xff) {
+      if (!inScan) return -1
+      i++
+      continue
+    }
+    const segStart = i
+    while (i < b.length && byteAt(b, i) === 0xff) i++
+    if (i >= b.length) return -1
+    const marker = byteAt(b, i)
+    i++
+    if (inScan && marker === 0x00) continue
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue
+    if (marker === 0xd9) return i
+    if (marker === 0xd8 || i + 2 > b.length) return -1
+    const len = be16(b, i)
+    const end = i + len
+    if (len < 2 || end > b.length) return -1
+    each(marker, segStart, i + 2, end)
+    i = end
+    inScan = marker === 0xda
+  }
+  return -1
+}
+
+/** An embedded JPEG thumbnail under `keep`: the image's segment allow-list, nested blocks checked, nothing after EOI. */
+export const thumbKeep = (b: Uint8Array, depth: number): Verdict => {
+  if (depth > MAX_DEPTH) return "metadata"
+  let verdict: Verdict = "clean"
+  const eoi = walkJpeg(b, (marker, _seg, start, end) => {
+    if (verdict === "bad") return
+    const payload = b.subarray(start, end)
+    const seg = keepSegment(marker, payload)
+    if (seg.kind === "block") verdict = worse(verdict, check(seg.block, payload.subarray(seg.at), depth + 1))
+    else if (seg.kind === "comment") verdict = worse(verdict, commentHasLocation(payload) ? "location" : "clean")
+    else if (seg.kind === "thumb") verdict = worse(verdict, thumbKeep(payload.subarray(seg.at), depth + 1))
+    else if (seg.kind !== "plain") verdict = worse(verdict, "metadata")
+  })
+  if (eoi < 0) return "bad"
+  return eoi === b.length ? verdict : worse(verdict, "metadata")
+}
+
+/** A thumbnail with every segment but the plain ones (and anything after EOI) removed; undefined when it cannot be walked. */
+const thumbClean = (b: Uint8Array, depth: number): Uint8Array | undefined => {
+  const keep: Array<readonly [number, number]> = []
+  let at = 0
+  const eoi = walkJpeg(b, (marker, segStart, start, end) => {
+    if (keepSegment(marker, b.subarray(start, end)).kind === "plain") return
+    keep.push([at, segStart])
+    at = end
+  })
+  if (eoi < 0) return undefined
+  keep.push([at, eoi])
+  const out = new Uint8Array(keep.reduce((n, [s, e]) => n + e - s, 0))
+  let o = 0
+  for (const [s, e] of keep) {
+    out.set(b.subarray(s, e), o)
+    o += e - s
+  }
+  return thumbKeep(out, depth) === "clean" ? out : undefined
+}
+
+// =============================================================================
+// IPTC-IIM
+// =============================================================================
+
+/** Datasets kept (record:dataset): envelope version and character set; application record version, title, urgency, categories, keywords, instructions, dates and times, by-line, headline, credit, source, copyright, caption, writer. */
+const IPTC_ALLOW = new Set([
+  "1:0", "1:90", "2:0", "2:5", "2:10", "2:15", "2:20", "2:25", "2:40", "2:55", "2:60", "2:62", "2:63", "2:80", "2:85", "2:105",
+  "2:110", "2:115", "2:116", "2:120", "2:122",
+])
+/** Binary datasets: not text checked. */
+const IPTC_BINARY = new Set(["1:0", "1:90", "2:0"])
+
+interface Dataset {
+  readonly start: number
+  readonly end: number
+  readonly key: string
+  readonly value: Uint8Array
+}
+
+const datasets = (b: Uint8Array): Dataset[] | undefined => {
+  const out: Dataset[] = []
+  let i = 0
+  while (i < b.length) {
+    if (b[i] === 0x00) {
+      for (let k = i; k < b.length; k++) if (b[k] !== 0) return undefined
+      return out
+    }
+    if (b[i] !== 0x1c || i + 5 > b.length) return undefined
+    let len = be16(b, i + 3)
+    let header = 5
+    if ((len & 0x8000) !== 0) {
+      const n = len & 0x7fff
+      if (n === 0 || n > 4 || i + 5 + n > b.length) return undefined
+      len = 0
+      for (let k = 0; k < n; k++) len = len * 256 + byteAt(b, i + 5 + k)
+      header = 5 + n
+    }
+    const end = i + header + len
+    if (end > b.length) return undefined
+    out.push({ start: i, end, key: `${byteAt(b, i + 1)}:${byteAt(b, i + 2)}`, value: b.subarray(i + header, end) })
+    i = end
+  }
+  return out
+}
+
+/** Record-2 place datasets: content location, city, sub-location, province/state, country code and name. */
+const IPTC_PLACES = new Set(["2:26", "2:27", "2:90", "2:92", "2:95", "2:100", "2:101"])
+
+const datasetVerdict = (d: Dataset): Verdict => {
+  if (!IPTC_ALLOW.has(d.key)) return IPTC_PLACES.has(d.key) ? "location" : "metadata"
+  return !IPTC_BINARY.has(d.key) && bytesHaveLocation(d.value) ? "location" : "clean"
+}
+
+const checkIptc = (b: Uint8Array): Verdict => {
+  const list = datasets(b)
+  if (list === undefined) return "bad"
+  return list.reduce<Verdict>((v, d) => worse(v, datasetVerdict(d)), "clean")
+}
+
+const cleanIptc = (b: Uint8Array): Uint8Array | undefined => {
+  const list = datasets(b)
+  if (list === undefined) return undefined
+  if (list.every((d) => datasetVerdict(d) === "clean")) return b
+  return join(list.filter((d) => datasetVerdict(d) === "clean").map((d) => b.subarray(d.start, d.end)))
+}
+
+const join = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
+// =============================================================================
+// Photoshop image resources
+// =============================================================================
+
+/** Resources kept: resolution, print flags, halftoning, transfer, IPTC (cleaned), JPEG quality, grid, copyright flag, global angle, IDs base, version info, IPTC digest, print scale, pixel aspect ratio, print flags info. */
+const PS_ALLOW = new Set([0x03ed, 0x03f3, 0x03f5, 0x03f8, 0x0404, 0x0406, 0x0408, 0x040a, 0x040d, 0x0414, 0x0421, 0x0425, 0x0426, 0x0428, 0x2710])
+
+interface Resource {
+  readonly start: number
+  readonly end: number
+  readonly id: number
+  readonly sig: string
+  readonly name: Uint8Array
+  readonly data: Uint8Array
+}
+
+const resources = (b: Uint8Array): Resource[] | undefined => {
+  const out: Resource[] = []
+  let i = 0
+  while (i < b.length) {
+    const sig = ascii(b, i, i + 4)
+    if (!/^[\x20-\x7e]{4}$/.test(sig)) {
+      for (let k = i; k < b.length; k++) if (b[k] !== 0) return undefined
+      return out
+    }
+    if (i + 7 > b.length) return undefined
+    const nameLen = byteAt(b, i + 6)
+    const sizeAt = i + 6 + ((nameLen + 2) & ~1)
+    if (sizeAt + 4 > b.length) return undefined
+    const size = be32(b, sizeAt)
+    const start = sizeAt + 4
+    if (start + size > b.length) return undefined
+    const end = Math.min(start + size + (size & 1), b.length)
+    out.push({ start: i, end, id: be16(b, i + 4), sig, name: b.subarray(i + 7, i + 7 + nameLen), data: b.subarray(start, start + size) })
+    i = end
+  }
+  return out
+}
+
+const resourceVerdict = (r: Resource): Verdict => {
+  if (r.sig !== "8BIM" || !PS_ALLOW.has(r.id)) return "metadata"
+  if (r.name.length > 0 && bytesHaveLocation(r.name)) return "location"
+  if (r.id === 0x0404) return checkIptc(r.data)
+  if (r.id === 0x0421 && bytesHaveLocation(r.data)) return "location"
+  return "clean"
+}
+
+const checkPhotoshop = (b: Uint8Array): Verdict => {
+  const list = resources(b)
+  if (list === undefined) return "bad"
+  return list.reduce<Verdict>((v, r) => worse(v, resourceVerdict(r)), "clean")
+}
+
+const cleanPhotoshop = (b: Uint8Array): Uint8Array | undefined => {
+  const list = resources(b)
+  if (list === undefined) return undefined
+  if (list.every((r) => resourceVerdict(r) === "clean")) return b
+  const parts: Uint8Array[] = []
+  let iptcChanged = false
+  const kept: Array<Resource | readonly [Resource, Uint8Array]> = []
+  for (const r of list) {
+    if (r.id === 0x0404 && r.sig === "8BIM") {
+      const iptc = cleanIptc(r.data)
+      if (iptc !== r.data) iptcChanged = true
+      if (iptc !== undefined && iptc.length > 0) kept.push([r, iptc])
+      continue
+    }
+    if (resourceVerdict(r) === "clean") kept.push(r)
+  }
+  for (const k of kept) {
+    if (!Array.isArray(k)) {
+      const r = k as Resource
+      if (r.id === 0x0425 && iptcChanged) continue
+      parts.push(b.subarray(r.start, r.end))
+      continue
+    }
+    const [r, data] = k as readonly [Resource, Uint8Array]
+    const head = b.subarray(r.start, r.start + 6 + ((r.name.length + 2) & ~1))
+    const size = new Uint8Array(4)
+    new DataView(size.buffer).setUint32(0, data.length)
+    parts.push(head, size, data, new Uint8Array(data.length & 1))
+  }
+  return join(parts)
+}
+
+// =============================================================================
+// Dispatch
+// =============================================================================
+
+const tiffPart = (kind: Kind, b: Uint8Array): number => (kind === "exif" ? exifTiffStart(b) : 0)
+
+const check = (kind: Kind, b: Uint8Array, depth: number): Verdict => {
+  if (b.length === 0) return "clean"
+  if (depth > MAX_DEPTH) return "metadata"
+  switch (kind) {
+    case "xmp":
+      return xmpHasLocation(b, depth) ? "location" : "clean"
+    case "tiff":
+    case "exif":
+      return checkTiff(b.subarray(tiffPart(kind, b)), depth)
+    case "iptc":
+      return checkIptc(b)
+    case "photoshop":
+      return checkPhotoshop(b)
+    case "thumb":
+      return thumbKeep(b, depth)
+  }
+}
+
+const clean = (kind: BlockKind, b: Uint8Array, depth: number): Uint8Array | undefined => {
+  if (b.length === 0) return b
+  switch (kind) {
+    case "xmp": {
+      // A packet that had to be blanked whole goes with its container (an all-space packet is invalid XMP).
+      const out = blankXmpLocation(b, depth)
+      return xmpBlank(out) ? undefined : out
+    }
+    case "tiff":
+    case "exif": {
+      const at = tiffPart(kind, b)
+      const sub = at === 0 ? b : b.subarray(at)
+      const tiff = cleanTiff(sub, depth)
+      if (tiff === undefined) return undefined
+      return tiff === sub ? b : join([b.subarray(0, at), tiff])
+    }
+    case "iptc":
+      return cleanIptc(b)
+    case "photoshop":
+      return cleanPhotoshop(b)
+  }
+}
+
+/**
+ * Whether a block carries location (or anything outside its allow-list,
+ * which is refused with `metadataForbidden`, as is a malformed block).
+ */
+export const blockHasLocation = (kind: BlockKind, data: Uint8Array): boolean => {
+  const v = check(kind, data, 0)
+  if (v === "clean") return false
+  if (v === "location") return true
+  throw metadataForbidden()
+}
+
+/** Whether an embedded JPEG thumbnail (a JFXX APP0's) carries location: true, false, or undefined when it holds metadata outside the allow-list or is malformed. */
+export const thumbHasLocation = (data: Uint8Array): boolean | undefined => {
+  const v = thumbKeep(data, 0)
+  return v === "clean" ? false : v === "location" ? true : undefined
+}
+
+/**
+ * The block with everything outside its allow-list removed (EXIF, IPTC and
+ * Photoshop rebuilt, so the length may change; XMP blanked in place), or
+ * undefined when it is malformed or still not clean afterwards (the caller
+ * then drops the whole container). A clean block comes back as is.
+ */
+export const blankBlock = (kind: BlockKind, data: Uint8Array): Uint8Array | undefined => {
+  const out = clean(kind, data, 0)
+  if (out === undefined) return undefined
+  if (out === data) return out
+  return check(kind, out, 0) === "clean" ? out : undefined
+}
+
+// =============================================================================
+// Orientation (every mode; unchanged reading so `strip` results do not move)
+// =============================================================================
+
+/** IFD0's orientation, walking as the pre-allow-list reader did (any failure: undefined). */
+const orientationOf = (b: Uint8Array): number | undefined => {
+  const t = tiffHeader(b)
+  if (t === undefined) return undefined
   let orientation = 1
   const seen = new Set<number>()
   const queue: number[] = []
-  // Every queued IFD is visited, and a visit past MAX_IFDS or to an IFD seen
-  // before is malformed: so is a queue that would need one (in both modes).
   const enqueue = (off: number): boolean => {
     queue.push(off)
     return seen.size + queue.length <= MAX_IFDS
@@ -240,24 +782,9 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
     let thumbAt: number | undefined
     let thumbLen: number | undefined
     for (const e of ifd.entries) {
-      if (!lenient) {
-        if ((e.tag === 0x8825 || IFD_POINTERS.has(e.tag)) && (!isPointerType(e) || e.count !== 1)) return undefined
-        if (e.tag === 0x014a && !isPointerType(e)) return undefined
-        if ((e.tag === 0x0201 || e.tag === 0x0202) && (e.type !== 4 || e.count !== 1)) return undefined
-        if (UNCHECKED_TAGS.has(e.tag)) return undefined
-        if (e.type === 13 && e.tag !== 0x8825 && e.tag !== 0x014a && !IFD_POINTERS.has(e.tag)) return undefined
-        // XiaomiSettings: JSON text, refused when it names a place or position.
-        if (e.tag === 0x9999 && textHasLocation(ascii(b, e.valueStart, e.valueEnd))) return undefined
-      }
       if (e.tag === 0x8825) {
-        const gpsOff = u32(t, e.at + 8)
-        const gps = readIfd(t, gpsOff)
-        if (gps === undefined) return undefined
-        if (gps.entries.length > 0) {
-          fills.push([gpsOff, gpsOff + 2 + 12 * gps.entries.length, 0])
-          for (const g of gps.entries) if (g.valueStart !== g.at + 8) fills.push([g.valueStart, g.valueEnd, 0])
-        }
-      } else if (e.tag === 0x8769 || e.tag === 0xa005 || (!lenient && e.tag === 0x0190)) {
+        if (readIfd(t, u32(t, e.at + 8)) === undefined) return undefined
+      } else if (e.tag === 0x8769 || e.tag === 0xa005) {
         if (!enqueue(u32(t, e.at + 8))) return undefined
       } else if (e.tag === 0x014a && (e.type === 4 || e.type === 13)) {
         if (seen.size + queue.length + e.count > MAX_IFDS) return undefined
@@ -265,239 +792,16 @@ const scanTiff = (b: Uint8Array, lenient = false): (Scan & { readonly orientatio
       } else if (off === first && e.tag === 0x0112 && e.type === 3 && e.count === 1) {
         const v = u16(t, e.at + 8)
         orientation = v >= 1 && v <= 8 ? v : 1
-      } else if (e.tag === 0x02bc || e.tag === 0x83bb || e.tag === 0x8649) {
-        const size = (TYPE_SIZE[e.type] ?? 0) * e.count
-        const kind: BlockKind = e.tag === 0x02bc ? "xmp" : e.tag === 0x83bb ? "iptc" : "photoshop"
-        if (size > 0) nested.push({ kind, start: e.valueStart, end: e.valueStart + size })
       } else if (e.tag === 0x0201 && e.count === 1) {
         thumbAt = u32(t, e.at + 8)
       } else if (e.tag === 0x0202 && e.count === 1) {
         thumbLen = u32(t, e.at + 8)
       }
     }
-    if (thumbAt !== undefined && thumbLen !== undefined && thumbLen > 0) {
-      if (thumbAt + thumbLen > b.length) return undefined
-      nested.push({ kind: "thumb", start: thumbAt, end: thumbAt + thumbLen })
-    }
+    if (thumbAt !== undefined && thumbLen !== undefined && thumbLen > 0 && thumbAt + thumbLen > b.length) return undefined
     if (ifd.next !== 0 && !enqueue(ifd.next)) return undefined
   }
-  return { fills, nested, orientation }
-}
-
-/**
- * An embedded JPEG thumbnail: its metadata segments up to the first scan,
- * under the same allow-list as the image (`keepSegment`). An extended-XMP
- * chunk, a JFXX thumbnail or a segment outside the allow-list is malformed
- * here; a comment that names a place is location.
- */
-const scanThumb = (b: Uint8Array): Scan | undefined => {
-  if (!startsWith(b, [0xff, 0xd8])) return undefined
-  const fills: Array<readonly [number, number, number]> = []
-  const nested: Nested[] = []
-  let i = 2
-  for (;;) {
-    if (byteAt(b, i) !== 0xff) return undefined
-    while (i < b.length && byteAt(b, i) === 0xff) i++
-    if (i >= b.length) return undefined
-    const marker = byteAt(b, i)
-    i++
-    if (marker === 0xd9 || marker === 0xda) return { fills, nested }
-    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) continue
-    if (i + 2 > b.length) return undefined
-    const len = be16(b, i)
-    const end = i + len
-    if (len < 2 || end > b.length) return undefined
-    const payload = b.subarray(i + 2, end)
-    const seg = keepSegment(marker, payload)
-    if (seg.kind === "block") nested.push({ kind: seg.block, start: i + 2 + seg.at, end })
-    else if (seg.kind === "comment") {
-      if (commentHasLocation(payload)) fills.push([i + 2, end, 0x20])
-    } else if (seg.kind !== "plain") return undefined
-    i = end
-  }
-}
-
-const LOCATION_DATASETS = new Set([26, 27, 90, 92, 95, 100, 101])
-
-const isBlank = (b: Uint8Array, start: number, end: number): boolean => {
-  for (let i = start; i < end; i++) if (b[i] !== 0x20 && b[i] !== 0x00) return false
-  return true
-}
-
-const allZero = (b: Uint8Array, from: number): boolean => {
-  for (let i = from; i < b.length; i++) if (b[i] !== 0) return false
-  return true
-}
-
-const scanIptc = (b: Uint8Array): Scan | undefined => {
-  const fills: Array<readonly [number, number, number]> = []
-  let i = 0
-  while (i < b.length) {
-    if (b[i] === 0x00) return allZero(b, i) ? { fills, nested: [] } : undefined
-    if (b[i] !== 0x1c || i + 5 > b.length) return undefined
-    const record = byteAt(b, i + 1)
-    const dataset = byteAt(b, i + 2)
-    let len = be16(b, i + 3)
-    let header = 5
-    if ((len & 0x8000) !== 0) {
-      const n = len & 0x7fff
-      if (n === 0 || n > 4 || i + 5 + n > b.length) return undefined
-      len = 0
-      for (let k = 0; k < n; k++) len = len * 256 + byteAt(b, i + 5 + k)
-      header = 5 + n
-    }
-    const start = i + header
-    const end = start + len
-    if (end > b.length) return undefined
-    if (record === 2 && LOCATION_DATASETS.has(dataset) && !isBlank(b, start, end)) fills.push([start, end, 0x20])
-    i = end
-  }
-  return { fills, nested: [] }
-}
-
-const RESOURCE_SIGS = new Set(["8BIM", "PHUT", "AgHg", "DCSR", "MeSa"])
-
-const scanPhotoshop = (b: Uint8Array): Scan | undefined => {
-  const nested: Nested[] = []
-  let i = 0
-  while (i < b.length) {
-    if (!RESOURCE_SIGS.has(ascii(b, i, i + 4))) return allZero(b, i) ? { fills: [], nested } : undefined
-    if (i + 7 > b.length) return undefined
-    const id = be16(b, i + 4)
-    const nameLen = byteAt(b, i + 6)
-    const sizeAt = i + 6 + ((nameLen + 2) & ~1)
-    if (sizeAt + 4 > b.length) return undefined
-    const size = be32(b, sizeAt)
-    const start = sizeAt + 4
-    const end = start + size
-    if (end > b.length) return undefined
-    if (id === 0x0404) nested.push({ kind: "iptc", start, end })
-    else if (id === 0x0422) nested.push({ kind: "exif", start, end })
-    else if (id === 0x0424) nested.push({ kind: "xmp", start, end })
-    i = end + (size & 1)
-  }
-  return { fills: [], nested }
-}
-
-const scan = (kind: Exclude<Kind, "xmp">, b: Uint8Array): Scan | undefined => {
-  switch (kind) {
-    case "tiff":
-      return scanTiff(b)
-    case "exif": {
-      const at = exifTiffStart(b)
-      const inner = scanTiff(b.subarray(at))
-      if (inner === undefined) return undefined
-      return {
-        fills: inner.fills.map(([s, e, f]) => [s + at, e + at, f] as const),
-        nested: inner.nested.map((n) => ({ kind: n.kind, start: n.start + at, end: n.end + at })),
-      }
-    }
-    case "iptc":
-      return scanIptc(b)
-    case "photoshop":
-      return scanPhotoshop(b)
-    case "thumb":
-      return scanThumb(b)
-  }
-}
-
-/** One call's scan budget and memo (keyed by kind and absolute range). */
-interface Budget {
-  blocks: number
-  bytes: number
-  readonly maxBytes: number
-  readonly has: Map<string, boolean | undefined>
-  readonly blank: Map<string, Uint8Array | undefined>
-}
-
-const budget = (input: number): Budget => ({ blocks: 0, bytes: 0, maxBytes: 4 * input, has: new Map(), blank: new Map() })
-
-/** Charge one block scan; false once the budget is spent. */
-const charge = (ctx: Budget, length: number): boolean => {
-  ctx.blocks++
-  ctx.bytes += length
-  return ctx.blocks <= MAX_BLOCKS && ctx.bytes <= ctx.maxBytes
-}
-
-/** undefined: malformed (or over budget). `abs` is where `b` starts in the top-level block. */
-const has = (kind: Kind, b: Uint8Array, abs: number, depth: number, ctx: Budget): boolean | undefined => {
-  const key = `${kind}:${abs}:${b.length}`
-  if (ctx.has.has(key)) return ctx.has.get(key)
-  const result = hasUncached(kind, b, abs, depth, ctx)
-  ctx.has.set(key, result)
-  return result
-}
-
-const hasUncached = (kind: Kind, b: Uint8Array, abs: number, depth: number, ctx: Budget): boolean | undefined => {
-  if (!charge(ctx, b.length)) return undefined
-  if (kind === "xmp") return xmpHasLocation(b)
-  if (depth > MAX_DEPTH) return undefined
-  const s = scan(kind, b) ?? (b.length === 0 ? EMPTY : undefined)
-  if (s === undefined) return undefined
-  if (s.fills.length > 0) return true
-  for (const n of s.nested) {
-    const inner = has(n.kind, b.subarray(n.start, n.end), abs + n.start, depth + 1, ctx)
-    if (inner !== false) return inner
-  }
-  return false
-}
-
-/**
- * Whether a block carries location. A malformed block (bad TIFF header, an
- * IFD or value out of bounds, an IFD cycle, a truncated dataset, a thumbnail
- * it cannot read, over the scan budget) is refused with `metadataForbidden`:
- * it cannot be shown to be free of location.
- */
-export const blockHasLocation = (kind: BlockKind, data: Uint8Array): boolean => {
-  const result = has(kind, data, 0, 0, budget(data.length))
-  if (result === undefined) throw metadataForbidden()
-  return result
-}
-
-/**
- * Whether an embedded JPEG thumbnail (a JFXX APP0's) carries location: true,
- * false, or undefined when it is malformed or holds metadata outside the
- * allow-list.
- */
-export const thumbHasLocation = (data: Uint8Array): boolean | undefined => has("thumb", data, 0, 0, budget(data.length))
-
-const blank = (kind: Kind, b: Uint8Array, abs: number, depth: number, ctx: Budget): Uint8Array | undefined => {
-  const key = `${kind}:${abs}:${b.length}`
-  if (ctx.blank.has(key)) return ctx.blank.get(key)
-  const result = blankUncached(kind, b, abs, depth, ctx)
-  ctx.blank.set(key, result)
-  return result
-}
-
-const blankUncached = (kind: Kind, b: Uint8Array, abs: number, depth: number, ctx: Budget): Uint8Array | undefined => {
-  // A thumbnail is never edited: one that is not clean drops the whole block.
-  if (kind === "thumb") return has(kind, b, abs, depth, ctx) === false ? b : undefined
-  if (!charge(ctx, b.length)) return undefined
-  if (kind === "xmp") return blankXmpLocation(b)
-  if (depth > MAX_DEPTH) return undefined
-  const s = scan(kind, b) ?? (b.length === 0 ? EMPTY : undefined)
-  if (s === undefined) return undefined
-  if (s.fills.length === 0 && s.nested.length === 0) return b
-  const out = b.slice()
-  for (const n of s.nested) {
-    const inner = blank(n.kind, b.subarray(n.start, n.end), abs + n.start, depth + 1, ctx)
-    if (inner === undefined) return undefined
-    out.set(inner, n.start)
-  }
-  for (const [start, end, fill] of s.fills) out.fill(fill, start, Math.min(end, out.length))
-  return out
-}
-
-/**
- * The block with its location blanked in place (same length), or undefined
- * when it is malformed, over budget, has a thumbnail with location, or still
- * carries location afterwards (the caller then drops the whole container). A
- * block without location comes back as is.
- */
-export const blankBlock = (kind: BlockKind, data: Uint8Array): Uint8Array | undefined => {
-  const out = blank(kind, data, 0, 0, budget(data.length))
-  if (out === undefined) return undefined
-  return has(kind, out, 0, 0, budget(out.length)) === false ? out : undefined
+  return orientation
 }
 
 /**
@@ -505,5 +809,4 @@ export const blankBlock = (kind: BlockKind, data: Uint8Array): Uint8Array | unde
  * absent or malformed. Read as before the stage-4 review (exact `Exif\0`
  * prefix, lenient pointers) so `strip` results do not change.
  */
-export const exifOrientation = (data: Uint8Array): number =>
-  scanTiff(data.subarray(ascii(data, 0, 5) === "Exif\0" ? 6 : 0), true)?.orientation ?? 1
+export const exifOrientation = (data: Uint8Array): number => orientationOf(data.subarray(ascii(data, 0, 5) === "Exif\0" ? 6 : 0)) ?? 1

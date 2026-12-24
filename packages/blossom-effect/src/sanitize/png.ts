@@ -7,7 +7,7 @@
  *   ancillary chunks that hold only numbers (tRNS gAMA cHRM sRGB sBIT pHYs
  *   bKGD hIST tIME cICP mDCV cLLI oFFs, Apple's iDOT), plus iCCP and sPLT
  *   whose name must not name a place: kept as they are;
- * - `eXIf`: a TIFF block, parsed and its GPS IFD blanked;
+ * - `eXIf`: a TIFF block, rebuilt from the EXIF allow-list;
  * - text chunks (`tEXt`, `zTXt`, `iTXt`): one keyed `XML:com.adobe.xmp` (any
  *   letter case) is XMP, blanked; `Raw profile type exif|APP1|xmp|iptc|8bim`
  *   is ImageMagick's hex-encoded profile, decoded and blanked; any other text
@@ -22,8 +22,10 @@
  *
  * - `strip` keeps the critical chunks, the rendering chunks Buzz allows and the
  *   first Buzz snapshot `tEXt`; everything else goes (buzz-school's rule).
- * - `keep` blanks location in place (same length, CRC recomputed) in what it
- *   keeps; a carrier that is location, malformed or opaque is dropped.
+ * - `keep` cleans what it keeps to the block allow-lists of ./exif.ts (EXIF
+ *   and raw profiles rebuilt, XMP blanked in place; CRC recomputed); a
+ *   carrier that is location, malformed or opaque is dropped. Text over
+ *   TEXT_CAP, or without a 1..79-byte keyword, is opaque.
  * - `keep-gps` changes nothing.
  *
  * All modes drop bytes after IEND.
@@ -32,7 +34,7 @@ import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, be32, byteAt, startsWith } from "../validate/bytes.js"
 import { blankBlock, exifOrientation, tiffHeader, type BlockKind } from "./exif.js"
-import { isXmpLocationQName, textHasLocation } from "./xmp.js"
+import { isXmpLocationQName, TEXT_CAP, textHasLocation } from "./xmp.js"
 import { concat, PHOTOSHOP_SIG, XMP_SIG, type SanitizedImage } from "./jpeg.js"
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
@@ -72,7 +74,15 @@ export type PngText =
   | { readonly kind: "location" }
   | { readonly kind: "plain"; readonly block: BlockKind; readonly start: number; readonly end: number }
   /** A hex profile: its decoded bytes, and where its hex digits start in the chunk data. */
-  | { readonly kind: "hex"; readonly block: BlockKind; readonly skip: number; readonly decoded: Uint8Array; readonly from: number }
+  | {
+      readonly kind: "hex"
+      readonly block: BlockKind
+      readonly skip: number
+      readonly decoded: Uint8Array
+      readonly from: number
+      /** Where the length line starts (after the name line). */
+      readonly lengthAt: number
+    }
 
 /** Largest raw profile (decoded bytes) read; a larger one is opaque. */
 export const MAX_RAW_PROFILE = 8 * 1024 * 1024
@@ -172,6 +182,7 @@ const parseRaw = (data: Uint8Array, from: number, type: string): PngText | undef
   i++
   while (i < data.length && byteAt(data, i) !== 0x0a) i++
   i++
+  const lengthAt = i
   while (i < data.length && byteAt(data, i) === 0x20) i++
   let length = 0
   let any = false
@@ -187,19 +198,20 @@ const parseRaw = (data: Uint8Array, from: number, type: string): PngText | undef
   if (decoded === undefined) return undefined
   const resolved = rawBlock(type, decoded)
   if (resolved === undefined) return undefined
-  return { kind: "hex", block: resolved.block, skip: resolved.skip, decoded, from: hexStart }
+  return { kind: "hex", block: resolved.block, skip: resolved.skip, decoded, from: hexStart, lengthAt }
 }
 
 /** Classify a text chunk (`tEXt`, `zTXt`, `iTXt`) by the location it may carry. */
 export const pngText = (kind: string, data: Uint8Array): PngText => {
   const kw = keyword(data)
-  if (kw === undefined) return { kind: "none" }
+  // No keyword, or one over 79 bytes: not a text chunk a reader agrees on (some show it whole).
+  if (kw === undefined) return { kind: "opaque" }
   const raw = rawType(kw.key)
   const carrier = kw.key.toLowerCase() === XMP_KEY || raw !== undefined
   if (!carrier) {
     if (kind === "tEXt" && isSnapshot(data)) return { kind: "none" }
     if (kind === "zTXt" || (kind === "iTXt" && byteAt(data, kw.next) !== 0)) return { kind: "opaque" }
-    if (isXmpLocationQName(kw.key) || textHasLocation(ascii(data, 0, data.length))) return { kind: "location" }
+    if (data.length > TEXT_CAP || isXmpLocationQName(kw.key) || textHasLocation(ascii(data, 0, data.length))) return { kind: "location" }
     return { kind: "none" }
   }
   let textStart = kw.next
@@ -241,6 +253,20 @@ const cleanText = (kind: string, data: Uint8Array): Uint8Array | undefined => {
       const clean = blankBlock(text.block, block)
       if (clean === undefined) return undefined
       if (clean === block) return data
+      if (clean.length !== block.length) {
+        // A rebuilt block: write the profile again (length line, then 72 hex digits a line).
+        const whole = new Uint8Array(text.skip + clean.length)
+        whole.set(decoded.subarray(0, text.skip))
+        whole.set(clean, text.skip)
+        let hex = `${String(whole.length).padStart(8)}\n`
+        for (let k = 0; k < whole.length; k++) hex += HEX.charAt((whole[k] ?? 0) >> 4) + HEX.charAt((whole[k] ?? 0) & 15) + (k % 36 === 35 ? "\n" : "")
+        if (whole.length % 36 !== 0) hex += "\n"
+        const tail = Uint8Array.from(hex, (ch) => ch.charCodeAt(0))
+        const out = new Uint8Array(text.lengthAt + tail.length)
+        out.set(data.subarray(0, text.lengthAt))
+        out.set(tail, text.lengthAt)
+        return out
+      }
       decoded.set(clean, text.skip)
       // Rewrite only the digits whose nibble changed, walking the run again.
       const out = data.slice()

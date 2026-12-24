@@ -138,10 +138,13 @@ describe("XMP names", () => {
     expectFixed("jpeg", jpegWith(F.jpegXmp(xmpDoc(contact))), bytes("Pittsburgh"))
   })
 
-  test("non-location names are untouched", () => {
+  test("non-location names are untouched; a name over 128 chars makes the packet unreadable", () => {
+    const ok = xmpDoc(` tiff:Make="Canon"><dc:format>image/jpeg</dc:format>`)
+    expect(xmpHasLocation(ok)).toBe(false)
+    expect(blankXmpLocation(ok)).toBe(ok)
     const packet = xmpDoc(` ${"q".repeat(200)}:Make="Canon"><dc:format>image/jpeg</dc:format>`)
-    expect(xmpHasLocation(packet)).toBe(false)
-    expect(blankXmpLocation(packet)).toEqual(packet)
+    expect(xmpHasLocation(packet)).toBe(true)
+    expect(blankXmpLocation(packet).every((c) => c === 0x20)).toBe(true)
   })
 
   test("11: a packet over the cap counts as location; a large one stays linear", () => {
@@ -208,11 +211,8 @@ describe("EXIF pointer types (6/7)", () => {
     test(name, () => expectFixed("jpeg", jpegWith(F.jpegExif(t)), LAT_SECONDS_LE))
   }
 
-  test("pointers typed LONG and IFD still pass when clean", () => {
-    const t = leTiff([ORIENTATION, entry(0x8769, 13, 1, le32(0x100)), entry(0x14a, 4, 1, le32(0x120))], [
-      [0x100, [0, 0, 0, 0, 0, 0]],
-      [0x120, [0, 0, 0, 0, 0, 0]],
-    ])
+  test("an Exif pointer typed IFD still passes when clean", () => {
+    const t = leTiff([ORIENTATION, entry(0x8769, 13, 1, le32(0x100))], [[0x100, [0, 0, 0, 0, 0, 0]]])
     const file = jpegWith(F.jpegExif(t))
     expect(outcome(() => validateJpeg(file, "keep"))).toBe("ok")
     expect(sanitizeJpeg(file, "keep").bytes).toBe(file)

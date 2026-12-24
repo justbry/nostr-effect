@@ -9,14 +9,17 @@ import { type Box, KEEP_HANDLERS, LOCATION_KEY, readBoxes, scanMetadata, trackHa
 import { blockHasLocation, type BlockKind, commentHasLocation, keepSegment, thumbHasLocation } from "../sanitize/exif.js"
 import { assembleExt, extChunk, extValid, type ExtChunk } from "../sanitize/jpeg.js"
 import { hexBlock, pngKeepChunk, pngText } from "../sanitize/png.js"
-import { GIF_KEEP_APPS, GIF_XMP_APP, gifTextHasLocation, gifXmpHasLocation, skipSubBlocks } from "../sanitize/gif.js"
+import { GIF_KEEP_APPS, GIF_XMP_APP, gifTextHasLocation, gifXmpPacket, skipSubBlocks } from "../sanitize/gif.js"
 import { webpKeepChunk } from "../sanitize/webp.js"
 import { makeReader, type ReadBlock } from "./blocks.js"
 import { add, checked, type Ctx, isoCoordinate, type MetadataCategory, text } from "./items.js"
 
 /** Read a metadata block, then check it as the relay's `keep` check does. */
-const readChecked = (ctx: Ctx, kind: BlockKind, data: Uint8Array, source: string, depth: number): void =>
-  checked(ctx, source, () => read(ctx, kind, data, source, depth), () => blockHasLocation(kind, data))
+const readChecked = (ctx: Ctx, kind: BlockKind, data: Uint8Array, source: string, depth: number): void => {
+  // XMP is checked by its reader; a nested block by its top-level block's check (one check per block, never repeated per level).
+  if (kind === "xmp" || depth > 0) read(ctx, kind, data, source, depth)
+  else checked(ctx, source, () => read(ctx, kind, data, source, depth), () => blockHasLocation(kind, data))
+}
 
 /** A carrier `keep` refuses and drops unread: it may hold location. */
 const unchecked = (ctx: Ctx, source: string, what: string): void =>
@@ -221,7 +224,11 @@ const gif = (ctx: Ctx, b: Uint8Array): void => {
       } else if (label === 0xff && byteAt(b, body) === 11) {
         const app = ascii(b, body + 1, body + 12)
         const data = body + 12
-        if (app === GIF_XMP_APP) checked(ctx, "XMP", () => read(ctx, "xmp", b.subarray(data, end), "XMP", 0), () => gifXmpHasLocation(b, data, end))
+        if (app === GIF_XMP_APP) {
+          const packet = gifXmpPacket(b, data, end)
+          if (packet === undefined) unchecked(ctx, "XMP", "XMP without the raw-packet trailer")
+          else read(ctx, "xmp", packet, "XMP", 0)
+        }
         else if (!GIF_KEEP_APPS.has(app)) unchecked(ctx, "GIF", app)
       }
       i = end

@@ -7,8 +7,9 @@
  *   buzz-school's `sanitizeJpeg`, walked like the validator so progressive
  *   scans and segments between scans are handled too.
  * - `keep` keeps the segments of an allow-list (`keepSegment` in ./exif.ts)
- *   and blanks location in place: EXIF (GPS IFD), standard XMP and every
- *   extended-XMP packet, Photoshop/IPTC. A block that is malformed or cannot
+ *   and cleans each block to its own allow-list: EXIF and Photoshop/IPTC are
+ *   rebuilt (a new segment length), standard XMP and every extended-XMP
+ *   packet are blanked in place. A block that is malformed or cannot
  *   be blanked is dropped whole; so is every APPn segment outside the
  *   allow-list (MPF, FPXR, GoPro, Ducky, JUMBF/C2PA, an APP1 with another
  *   header, ...), a comment that names a place or position, and a JFXX
@@ -21,7 +22,7 @@ import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, be16, be32, byteAt, startsWith } from "../validate/bytes.js"
 import { blankBlock, commentHasLocation, exifOrientation, keepSegment, thumbHasLocation, XMP_EXT_SIG } from "./exif.js"
-import { blankXmpLocation, xmpHasLocation } from "./xmp.js"
+import { blankXmpLocation, xmpBlank, xmpHasLocation } from "./xmp.js"
 
 export { keepSegment, PHOTOSHOP_SIG, XMP_EXT_SIG, XMP_SIG } from "./exif.js"
 
@@ -119,6 +120,7 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
   if (!startsWith(bytes, [0xff, 0xd8])) throw invalidImage()
   const drops: Array<readonly [number, number]> = []
   const edits: Array<readonly [number, Uint8Array]> = []
+  const inserts: Array<readonly [number, Uint8Array]> = []
   const ext: Array<ExtChunk & { readonly seg: readonly [number, number] }> = []
   let orientation = 0
   let i = 2
@@ -163,8 +165,19 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
       } else if (seg.kind === "block") {
         const data = payload.subarray(seg.at)
         const clean = blankBlock(seg.block, data)
-        if (clean === undefined) drops.push([segStart, end])
-        else if (clean !== data) edits.push([payloadStart + seg.at, clean])
+        const size = 2 + seg.at + (clean?.length ?? 0)
+        if (clean === undefined || size > 0xffff) drops.push([segStart, end])
+        else if (clean.length === data.length) {
+          if (clean !== data) edits.push([payloadStart + seg.at, clean])
+        } else {
+          // A rebuilt EXIF or Photoshop block: a new segment of the new length.
+          const out = new Uint8Array(2 + size)
+          out.set([0xff, marker, size >> 8, size & 0xff])
+          out.set(payload.subarray(0, seg.at), 4)
+          out.set(clean, 4 + seg.at)
+          drops.push([segStart, end])
+          inserts.push([segStart, out])
+        }
       } else if (seg.kind === "unknown") {
         drops.push([segStart, end])
       } else if (seg.kind === "comment" && commentHasLocation(payload)) {
@@ -185,7 +198,7 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
     for (const [guid, packet] of packets) {
       if (bad.has(guid) || !xmpHasLocation(packet)) continue
       const clean = blankXmpLocation(packet)
-      if (xmpHasLocation(clean)) bad.add(guid)
+      if (xmpBlank(clean) || xmpHasLocation(clean)) bad.add(guid)
       else for (const c of ext) if (c.guid === guid) edits.push([c.start, clean.subarray(c.offset, c.offset + c.end - c.start)])
     }
     for (const c of ext) if (bad.has(c.guid)) drops.push(c.seg)
@@ -194,17 +207,24 @@ export const sanitizeJpeg = (bytes: Uint8Array, mode: MetadataMode): SanitizedIm
   if (drops.length === 0 && edits.length === 0 && eoi === bytes.length) return { bytes, orientation: orientation || 1 }
   const edited = bytes.slice(0, eoi)
   for (const [at, data] of edits) edited.set(data, at)
-  return { bytes: removeRanges(edited, drops), orientation: orientation || 1 }
+  return { bytes: removeRanges(edited, drops, inserts), orientation: orientation || 1 }
 }
 
-/** `bytes` without the given (non-overlapping) ranges. */
-export const removeRanges = (bytes: Uint8Array, ranges: ReadonlyArray<readonly [number, number]>): Uint8Array => {
+/** `bytes` without the given (non-overlapping) ranges, with `inserts` placed at the start of the range they replace. */
+export const removeRanges = (
+  bytes: Uint8Array,
+  ranges: ReadonlyArray<readonly [number, number]>,
+  inserts: ReadonlyArray<readonly [number, Uint8Array]> = []
+): Uint8Array => {
   if (ranges.length === 0) return bytes
   const sorted = [...ranges].sort((a, b) => a[0] - b[0])
+  const at0 = new Map(inserts)
   const parts: Uint8Array[] = []
   let at = 0
   for (const [start, end] of sorted) {
     if (start > at) parts.push(bytes.subarray(at, start))
+    const insert = at0.get(start)
+    if (insert !== undefined) parts.push(insert)
     at = Math.max(at, end)
   }
   parts.push(bytes.subarray(at))

@@ -180,7 +180,8 @@ describe("EXIF walk", () => {
     // IFD0 (1 entry) at 8, GlobalParameters IFD at 26 holding a GPS pointer to 44.
     const t = tiffWith([entry(0x0190, 4, 1, u32be(26))], [...u16be(1), ...entry(0x8825, 4, 1, u32be(44)), ...u32be(0), ...GPS])
     const file = F.jpeg({ before: [F.JFIF_APP0, F.jpegExif(t)] })
-    expect(validate(file)).toBe("location metadata forbidden")
+    // Outside the allow-list: refused unread, removed by the rebuild.
+    expect(validate(file)).toBe("metadata forbidden")
     const out = keep(file)
     expect(validate(out)).toBe("ok")
   })

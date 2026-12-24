@@ -87,16 +87,16 @@ describe("structure is still checked in keep modes", () => {
 })
 
 describe("EXIF GPS", () => {
-  test.each([true, false])("le=%s: a GPS IFD with entries is location; an empty one is not", (le) => {
+  test.each([true, false])("le=%s: a GPSInfo pointer is location, even to an empty GPS IFD (allow-list)", (le) => {
     expect(blockHasLocation("tiff", F.tiff({ le, gps: F.GPS_FIELDS }))).toBe(true)
-    expect(blockHasLocation("tiff", F.tiff({ le, gps: [] }))).toBe(false)
+    expect(blockHasLocation("tiff", F.tiff({ le, gps: [] }))).toBe(true)
     expect(blockHasLocation("tiff", F.tiff({ le }))).toBe(false)
     expect(blockHasLocation("exif", F.exifBlock(F.tiff({ le, gps: F.GPS_FIELDS })))).toBe(true)
   })
 
-  test("XMP inside IFD0 (tag 0x02BC) counts", () => {
+  test("XMP inside IFD0 (tag 0x02BC) is outside the allow-list", () => {
     const t = F.tiff({ ifd0: [F.tiffAscii(0x010f, "Canon"), F.tiffUndefined(0x02bc, F.xmpPacket({ gps: true }))] })
-    expect(blockHasLocation("tiff", t)).toBe(true)
+    expect(() => blockHasLocation("tiff", t)).toThrow("metadata forbidden")
   })
 
   const malformed: Array<[string, Uint8Array]> = [
@@ -114,7 +114,8 @@ describe("EXIF GPS", () => {
 
   test.each(malformed)("malformed EXIF in keep is metadata forbidden: %s", (_name, block) => {
     const bytes = F.jpeg({ before: [F.jpegApp(0xe1, block)] })
-    expect(outcome(() => image(bytes, "keep"))).toEqual(META)
+    // A GPSInfo tag is location whatever it points at.
+    expect(outcome(() => image(bytes, "keep"))).toEqual(_name === "GPS out of bounds" ? LOCATION : META)
     expect(outcome(() => image(bytes, "keep-gps"))).toBe("ok")
   })
 })
@@ -138,15 +139,16 @@ describe("XMP, IPTC and PNG text", () => {
     expect(outcome(() => image(bad, "keep"))).toEqual(META)
   })
 
-  test("IPTC: blank location values are not location; truncated IPTC is malformed", () => {
+  test("IPTC: a place dataset is refused even blank (allow-list); truncated IPTC is malformed", () => {
     const blank = F.iptc([[2, 90, "          "]])
-    expect(outcome(() => image(F.jpeg({ before: [F.jpegPhotoshop([[0x0404, blank]])] }), "keep"))).toBe("ok")
+    expect(outcome(() => image(F.jpeg({ before: [F.jpegPhotoshop([[0x0404, blank]])] }), "keep"))).toEqual(LOCATION)
     const ext = F.jpeg({ before: [F.jpegPhotoshop([[0x0404, F.bytes([0x1c, 2, 90, 0, 9, 0x41])]])] })
     expect(outcome(() => image(ext, "keep"))).toEqual(META)
     const viaExif = F.jpeg({ before: [F.jpegPhotoshop([[0x0422, F.tiff({ gps: F.GPS_FIELDS })]])] })
-    expect(outcome(() => image(viaExif, "keep"))).toEqual(LOCATION)
+    // EXIF and XMP resources are outside the Photoshop allow-list.
+    expect(outcome(() => image(viaExif, "keep"))).toEqual(META)
     const viaXmp = F.jpeg({ before: [F.jpegPhotoshop([[0x0424, F.xmpPacket({ city: true })]])] })
-    expect(outcome(() => image(viaXmp, "keep"))).toEqual(LOCATION)
+    expect(outcome(() => image(viaXmp, "keep"))).toEqual(META)
   })
 
   test("PNG raw profiles: APP1 and xmp", () => {
