@@ -34,7 +34,14 @@ const stsd = (codec: string): Uint8Array => box("stsd", FLAGS, u32be(1), u32be(1
 const chunkOffsets = (wide: boolean, offset: number): Uint8Array =>
   wide ? box("co64", FLAGS, u32be(1), u32be(0), u32be(offset)) : box("stco", FLAGS, u32be(1), u32be(offset))
 
-const trak = (handler: string, codec: string, wide: boolean, offset: number, extra: Uint8Array[] = []): Uint8Array =>
+/** One chunk at `offset` holding one sample of `size` bytes (`stsc`, `stsz`, then `stco` / `co64`). */
+const sampleTables = (wide: boolean, offset: number, size: number): Uint8Array[] => [
+  box("stsc", FLAGS, u32be(1), u32be(1), u32be(1), u32be(1)),
+  box("stsz", FLAGS, u32be(0), u32be(1), u32be(size)),
+  chunkOffsets(wide, offset),
+]
+
+const trak = (handler: string, codec: string, wide: boolean, offset: number, size: number, extra: Uint8Array[] = []): Uint8Array =>
   box(
     "trak",
     tkhd(320, 240),
@@ -42,12 +49,19 @@ const trak = (handler: string, codec: string, wide: boolean, offset: number, ext
       "mdia",
       mdhd(),
       hdlr(handler),
-      box("minf", box("vmhd", new Uint8Array(12)), box("stbl", stsd(codec), box("stts", new Uint8Array(8)), chunkOffsets(wide, offset)))
+      box("minf", box("vmhd", new Uint8Array(12)), box("stbl", stsd(codec), box("stts", new Uint8Array(8)), ...sampleTables(wide, offset, size)))
     ),
     ...extra
   )
 
 const MDAT_BODY = [0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x21, 0xff]
+
+/** An extra track: its handler, codec and the bytes of its one sample (appended to `mdat`). */
+export interface ExtraTrack {
+  readonly handler: string
+  readonly codec: string
+  readonly sample?: string
+}
 
 export interface Mp4Opts {
   /** Boxes appended to `moov` after the tracks. */
@@ -56,27 +70,40 @@ export interface Mp4Opts {
   readonly videoTrak?: Uint8Array[]
   /** Top-level boxes after `mdat`. */
   readonly tail?: Uint8Array[]
-  /** Extra tracks (e.g. a GPMF `meta` track). */
-  readonly tracks?: ReadonlyArray<{ handler: string; codec: string }>
+  /** Extra tracks (e.g. a GPMF `meta` track), each with its own sample in `mdat`. */
+  readonly tracks?: ReadonlyArray<ExtraTrack>
 }
 
+/** A timed metadata sample carrying a coordinate: what a sanitized track must not leave behind in `mdat`. */
+export const GPS_SAMPLE = "GPS5+40.2338-111.6585"
+
 /**
- * ftyp, moov (one H.264 track with `stco`, one AAC track with `co64`, then
- * `opts.moov`), mdat, `opts.tail`. Both chunk offsets point at the mdat payload.
+ * ftyp, moov (one H.264 track with `stco`, one AAC track with `co64`, the
+ * extra tracks, then `opts.moov`), mdat, `opts.tail`. The video and audio
+ * chunks point at the mdat payload's first sample; each extra track's chunk
+ * at its own sample after it.
  */
 export const mp4m = (opts: Mp4Opts = {}): Uint8Array => {
   const head = ftyp()
-  const build = (offset: number): Uint8Array =>
-    box(
+  const extras = (opts.tracks ?? []).map((t) => bytes(t.sample ?? GPS_SAMPLE))
+  const build = (offset: number): Uint8Array => {
+    let at = offset + MDAT_BODY.length
+    return box(
       "moov",
       box("mvhd", new Uint8Array(100)),
-      trak("vide", "avc1", false, offset, opts.videoTrak),
-      trak("soun", "mp4a", true, offset),
-      ...(opts.tracks ?? []).map((t) => trak(t.handler, t.codec, false, offset)),
+      trak("vide", "avc1", false, offset, MDAT_BODY.length, opts.videoTrak),
+      trak("soun", "mp4a", true, offset, MDAT_BODY.length),
+      ...(opts.tracks ?? []).map((t, i) => {
+        const sample = extras[i] ?? new Uint8Array()
+        const built = trak(t.handler, t.codec, false, at, sample.length)
+        at += sample.length
+        return built
+      }),
       ...(opts.moov ?? [])
     )
+  }
   const moov = build(head.length + build(0).length + 8)
-  return bytes(head, moov, box("mdat", MDAT_BODY), ...(opts.tail ?? []))
+  return bytes(head, moov, box("mdat", MDAT_BODY, ...extras), ...(opts.tail ?? []))
 }
 
 // =============================================================================
@@ -190,10 +217,18 @@ export const cases = (): Case[] => [
   c("udta hdlr keys ilst (no meta)", mp4m({ moov: [box("udta", hdlr("mdta"), keys([APPLE_LOCATION_KEY]), box("ilst", indexItem(1, GPS_ISO6709)))] }), "metadata", "metadata", "ok"),
   c("meta meta ilst ©xyz", mp4m({ moov: [box("meta", FLAGS, hdlr("mdir"), box("meta", FLAGS, hdlr("mdir"), box("ilst", box("\u00a9xyz", data(GPS_ISO6709)))))] }), "metadata", "location", "ok"),
   c("udta xml gps", mp4m({ moov: [box("udta", box("xml ", xmpPacket(true)), TOO)] }), "metadata", "location", "ok"),
+  // Stage 4d: keep-gps keeps any box; a timed metadata track is location under keep (it can be a GPS log).
+  c("unknown moov box", mp4m({ moov: [box("abcd", [1, 2, 3])] }), "metadata", "metadata", "ok"),
+  c("gpmf track", mp4m({ tracks: [{ handler: "meta", codec: "gpmd" }], moov: [box("udta", TOO)] }), "metadata", "location", "ok"),
+  c("apple mebx track", mp4m({ tracks: [{ handler: "meta", codec: "mebx" }] }), "metadata", "location", "ok"),
+  c("camm track", mp4m({ tracks: [{ handler: "camm", codec: "camm" }] }), "metadata", "location", "ok"),
+  c("timecode track", mp4m({ tracks: [{ handler: "tmcd", codec: "tmcd", sample: "\u0000\u0000\u0000\u0001" }] }), "metadata", "ok", "ok"),
   // A coordinate under a key that does not say Apple (ffmpeg's bare `location`), or as the value of any text atom.
   c("mdta key 'location'", mp4m({ moov: [box("meta", hdlr("mdta"), keys(["location"]), box("ilst", indexItem(1, GPS_ISO6709)))] }), "metadata", "location", "ok"),
   c("coordinate under a plain key", mp4m({ moov: [box("meta", hdlr("mdta"), keys(["com.example.where"]), box("ilst", indexItem(1, GPS_ISO6709)))] }), "metadata", "location", "ok"),
   c("udta ©inf coordinate", mp4m({ moov: [box("udta", qtText("\u00a9inf", `shot at ${GPS_ISO6709}`), TOO)] }), "metadata", "location", "ok"),
-  c("unknown moov box", mp4m({ moov: [box("abcd", [1, 2, 3])] }), "metadata", "metadata", "metadata"),
-  c("gpmf track", mp4m({ tracks: [{ handler: "meta", codec: "gpmd" }], moov: [box("udta", TOO)] }), "metadata", "metadata", "metadata"),
+  c("iphone structural boxes", mp4m({ videoTrak: [box("tapt", box("clef", new Uint8Array(12))), box("tref", box("cdsc", u32be(3)))] }), "metadata", "ok", "ok"),
 ]
+
+/** Cases whose extra tracks only `keep` / `keep-gps` take: `strip` cannot fix them (one video, one audio track). */
+export const TRACK_CASES = new Set(["gpmf track", "apple mebx track", "camm track", "timecode track"])

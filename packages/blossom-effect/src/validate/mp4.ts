@@ -1,5 +1,8 @@
 /**
- * The video path: the constrained H.264/AAC MP4 box allowlist.
+ * The video path. `strip` (Buzz's rule): the constrained H.264/AAC MP4 box
+ * allowlist, fast-start, one video and at most one audio track. `keep` and
+ * `keep-gps` (owner decision 2026-12-24, stage 4d) take what phones record:
+ * QuickTime `.mov`, any codec, more than one track, `moov` after `mdat`.
  */
 import { disallowed, invalidVideo, locationForbidden, MediaError, metadataForbidden, tooLarge } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
@@ -28,6 +31,27 @@ const ALLOWED_BOXES = new Set([
   "stsd", "stts", "stss", "ctts", "stsc", "stsz", "stco", "co64", "sgpd", "sbgp", "sdtp", "elst",
 ])
 
+/**
+ * Structural boxes QuickTime and ISO files carry that hold no metadata
+ * (iPhone `.mov`: track aperture `tapt`, track references `tref`, the
+ * generic media header of timecode and timed-metadata tracks `gmhd`, ...).
+ * Known under `keep`, so a phone video is not mangled by the sanitizer;
+ * `strip` keeps Buzz's narrower list.
+ */
+const KEEP_STRUCTURAL_BOXES = new Set([
+  "tapt", "clef", "prof", "enof", "tref", "load", "clip", "crgn", "matt", "kmat", "ctab", "iods",
+  "gmhd", "nmhd", "hmhd", "sthd", "stps", "cslg", "saiz", "saio", "subs", "stsh", "padb", "stdp", "elng",
+  "pdin", "mvex", "mehd", "trex",
+])
+
+/**
+ * Track handlers `keep` accepts. Any other track (`meta`: Apple timed metadata
+ * `mebx`, GoPro GPMF; `camm`: camera motion) can carry a continuous GPS
+ * track, so it is location under `keep` (the sanitizer frees the track and
+ * zeroes its samples) and accepted under `keep-gps`.
+ */
+const KEEP_HANDLERS = new Set(["vide", "soun", "tmcd", "text", "sbtl", "subt", "clcp"])
+
 /** The 53-byte empty `udta` ffmpeg writes: the only `udta` body allowed. */
 const EMPTY_FFMPEG_UDTA = Uint8Array.from([
   0, 0, 0, 0x35, 0x6d, 0x65, 0x74, 0x61, 0, 0, 0, 0, 0, 0, 0, 0x21, 0x68, 0x64, 0x6c, 0x72, 0, 0, 0, 0, 0, 0,
@@ -49,7 +73,7 @@ export interface Box {
  * Read the child boxes in `[start, end)`; a malformed box is an invalid video.
  * With `terminator`, a final 32-bit zero (the QuickTime `udta` terminator) ends the list.
  */
-const readBoxes = (bytes: Uint8Array, start: number, end: number, terminator = false): Box[] => {
+export const readBoxes = (bytes: Uint8Array, start: number, end: number, terminator = false): Box[] => {
   const boxes: Box[] = []
   let off = start
   while (off < end) {
@@ -279,7 +303,12 @@ const scanUdta = (scan: Scan, udta: Box, depth: number): void => {
   }
 }
 
-/** `keep` / `keep-gps`: the structural allowlist plus `udta`, `meta`, `uuid` and `XMP_` anywhere it walks. */
+/**
+ * `keep` / `keep-gps`: the structural allowlist plus `udta`, `meta`, `uuid`
+ * and `XMP_` anywhere it walks. A location atom is location; any other box
+ * outside the allowlist is unknown, refused under `keep` ("refuse when
+ * unsure") and accepted under `keep-gps`, which keeps everything.
+ */
 const scanKeep = (scan: Scan, start: number, end: number, depth: number): void => {
   if (depth > MAX_BOX_DEPTH) throw invalidVideo()
   for (const box of readBoxes(scan.bytes, start, end)) {
@@ -288,8 +317,31 @@ const scanKeep = (scan: Scan, start: number, end: number, depth: number): void =
     else if (box.kind === "meta") scanMeta(scan, box, depth + 1)
     else if (box.kind === "uuid") scanUuid(scan, box)
     else if (box.kind === "XMP_") scanXmp(scan, box, box.start)
-    else if (FORBIDDEN_BOXES.has(box.kind) || !ALLOWED_BOXES.has(box.kind)) scan.report({ box, problem: "metadata" })
-    else if (CONTAINER_BOXES.has(box.kind)) scanKeep(scan, box.start, box.end, depth + 1)
+    else if (LOCATION_ATOMS.has(box.kind)) location(scan, box)
+    else if (FORBIDDEN_BOXES.has(box.kind) || !(ALLOWED_BOXES.has(box.kind) || KEEP_STRUCTURAL_BOXES.has(box.kind))) {
+      if (scan.mode === "keep") scan.report({ box, problem: "metadata" })
+    } else if (CONTAINER_BOXES.has(box.kind)) scanKeep(scan, box.start, box.end, depth + 1)
+  }
+}
+
+/** The handler of a `trak` (`mdia/hdlr`), or undefined when it has none. */
+export const trackHandler = (bytes: Uint8Array, trak: Box): string | undefined => {
+  const mdia = child(bytes, trak, "mdia")
+  const hdlr = mdia && child(bytes, mdia, "hdlr")
+  return hdlr === undefined || hdlr.end - hdlr.start < 12 ? undefined : ascii(bytes, hdlr.start + 8, hdlr.start + 12)
+}
+
+/** `keep`: a track outside KEEP_HANDLERS is location (a timed metadata track can be a GPS log). */
+const scanTracks = (scan: Scan): void => {
+  if (scan.mode !== "keep") return
+  const { bytes } = scan
+  for (const moov of readBoxes(bytes, 0, bytes.length).filter((b) => b.kind === "moov")) {
+    for (const trak of readBoxes(bytes, moov.start, moov.end).filter((b) => b.kind === "trak")) {
+      tick(scan)
+      const handler = trackHandler(bytes, trak)
+      if (handler === undefined) throw invalidVideo()
+      if (!KEEP_HANDLERS.has(handler)) scan.report({ box: trak, problem: "location" })
+    }
   }
 }
 
@@ -301,7 +353,10 @@ const scanKeep = (scan: Scan, start: number, end: number, depth: number): void =
 export const scanMetadata = (bytes: Uint8Array, mode: MetadataMode, report: Report): void => {
   const scan: Scan = { bytes, mode, report, n: 0 }
   if (mode === "strip") scanStrip(scan, 0, bytes.length, 0)
-  else scanKeep(scan, 0, bytes.length, 0)
+  else {
+    scanKeep(scan, 0, bytes.length, 0)
+    scanTracks(scan)
+  }
 }
 
 const refuse: Report = (finding) => {
@@ -338,27 +393,34 @@ const checkMoovBeforeMdat = (bytes: Uint8Array): void => {
   }
 }
 
-const child = (bytes: Uint8Array, parent: Box, kind: string): Box | undefined =>
+export const child = (bytes: Uint8Array, parent: Box, kind: string): Box | undefined =>
   readBoxes(bytes, parent.start, parent.end).find((b) => b.kind === kind)
 
 /**
- * Validate a buffered MP4: H.264 video (exactly one track), at most one AAC
- * audio track, 600 s and 2160x3840 ceilings, fast-start layout, and the
- * metadata `mode` allows (../metadata.ts): `strip` none; `keep` the `udta`,
+ * Validate a buffered MP4 under the metadata `mode` (../metadata.ts).
+ *
+ * `strip` (Buzz's rule): H.264 video (exactly one track), at most one AAC
+ * audio track, fast-start layout, no metadata at all; QuickTime is refused.
+ *
+ * `keep` / `keep-gps` (what phones record): an MP4 or QuickTime `.mov`, any
+ * codec, any number of video and audio tracks (dimensions from the first
+ * video track), `moov` before or after `mdat`. `keep` takes the `udta`,
  * `meta`, `uuid` and XMP boxes without location, `udta` / `meta` children
- * from a known allowlist and `keys` in the `mdta` namespace only (`©xyz`, `loci`, Apple
- * `com.apple.quicktime.location.*` items, XMP GPS, unknown `uuid` payloads);
- * `keep-gps` those with location too. Tracks other than one video and one
- * audio (GPMF, timed metadata) are refused in every mode: they can carry a
- * continuous GPS track.
+ * from a known allowlist and `keys` in the `mdta` namespace only (`©xyz`,
+ * `loci`, Apple `com.apple.quicktime.location.*` items, XMP GPS, unknown
+ * `uuid` payloads and timed metadata tracks are location); `keep-gps` takes
+ * those with location too, and any box.
+ *
+ * Every mode: the size cap, 600 s and 2160x3840 ceilings.
  */
 export const validateMp4 = (bytes: Uint8Array, maxBytes: number, mode: MetadataMode = "strip"): VideoMeta => {
-  checkMoovBeforeMdat(bytes)
+  const strict = mode === "strip"
+  if (strict) checkMoovBeforeMdat(bytes)
   if (bytes.length > Math.min(maxBytes, BUZZ_LIMITS.video)) throw tooLarge()
   scanMetadata(bytes, mode, refuse)
 
-  const brands = ftypBrands(bytes)
-  if (brands?.major === "qt  ") throw new MediaError(415, "unsupported container")
+  // A QuickTime `.mov` is stored and served as video/mp4 (the same box format; browsers play it, and imeta stays Buzz's).
+  if (strict && ftypBrands(bytes)?.major === "qt  ") throw new MediaError(415, "unsupported container")
 
   const moov = readBoxes(bytes, 0, bytes.length).find((b) => b.kind === "moov")
   if (moov === undefined) throw invalidVideo()
@@ -378,8 +440,11 @@ export const validateMp4 = (bytes: Uint8Array, maxBytes: number, mode: MetadataM
     const handler = ascii(bytes, hdlr.start + 8, hdlr.start + 12)
     const codec = ascii(bytes, stsd.start + 12, stsd.start + 16)
     if (handler === "vide") {
-      if (video !== undefined) throw metadataForbidden()
-      if (codec !== "avc1") throw new MediaError(415, "wrong codec")
+      if (video !== undefined) {
+        if (strict) throw metadataForbidden()
+        continue
+      }
+      if (strict && codec !== "avc1") throw new MediaError(415, "wrong codec")
       const v1 = byteAt(bytes, mdhd.start) === 1
       const timescale = be32(bytes, mdhd.start + (v1 ? 20 : 12))
       const duration = v1
@@ -397,12 +462,13 @@ export const validateMp4 = (bytes: Uint8Array, maxBytes: number, mode: MetadataM
       }
       video = { durationSecs, width, height }
     } else if (handler === "soun") {
-      if (hasAudio) throw metadataForbidden()
-      if (codec !== "mp4a") throw new MediaError(415, "wrong codec")
+      if (strict && hasAudio) throw metadataForbidden()
+      if (strict && codec !== "mp4a") throw new MediaError(415, "wrong codec")
       hasAudio = true
-    } else {
+    } else if (strict) {
       throw metadataForbidden()
     }
+    // keep / keep-gps: any other track was judged by scanMetadata (timed metadata is location under keep).
   }
   if (video === undefined) {
     throw hasAudio ? disallowed("audio/mp4") : invalidVideo()
