@@ -425,10 +425,14 @@ ignored; a host no entry names gets `strip`). An upload asks for a mode with the
 else `strip`; a repeated or unknown `metadata` tag is `400 invalid metadata tag`. Under `keep` the relay looks for
 location itself and refuses `422 location metadata forbidden`: the EXIF GPS IFD, XMP location properties (every packet,
 extended XMP reassembled), IPTC and Photoshop place names, MP4 `©xyz`, `loci`, Apple `com.apple.quicktime.location.*`
-items and unknown `uuid` boxes; metadata it cannot parse or verify (malformed EXIF, compressed PNG XMP, unknown MP4
-`udta`/`meta` children) is refused too. In every mode bytes after an image's end marker (Google Motion Photos) and
-timed-metadata or GPMF tracks in MP4 are refused. Reads are member-gated per community, not per file, so a photo kept
-with GPS is readable by every member. The rollback path (`MEDIA_VIA_OBJECT=true`) always strips. `imeta` may carry `ox`
+items, any `keys` name about location (ffmpeg's bare `location`), any text value shaped like an ISO 6709 coordinate,
+unknown `uuid` boxes and timed-metadata tracks (Apple `mebx`, GPMF, `camm`: they can be a GPS log); metadata it cannot
+parse or verify (malformed EXIF, compressed PNG XMP, unknown MP4 `udta`/`meta` children or boxes) is refused too. In
+every mode bytes after an image's end marker (Google Motion Photos) are refused. Under `keep` and `keep-gps` the video
+path takes what phones record (stage 4d): QuickTime `.mov` (stored and served as `video/mp4`, the same box format), any
+codec (HEVC, ProRes, ...), more than one video or audio track, and `moov` after `mdat`; `keep-gps` also takes any box
+and any track. `strip` keeps Buzz's H.264/AAC fast-start rules. Reads are member-gated per community, not per file, so
+a photo kept with GPS is readable by every member. The rollback path (`MEDIA_VIA_OBJECT=true`) always strips. `imeta` may carry `ox`
 (NIP-94, the original's sha256), a fork addition. `blossom-effect/sanitize` makes a file pass for a mode before upload.
 
 Limits versus Buzz: uploads are buffered, so the cap is `MEDIA_MAX_BYTES` (default 32 MiB) rather than

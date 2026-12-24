@@ -2,6 +2,7 @@
  * Stage 4 MP4 metadata: `validateMp4` under strip / keep / keep-gps and the
  * in-place `sanitizeMp4` that frees or blanks boxes without moving a byte.
  */
+import { readFileSync } from "node:fs"
 import { describe, expect, test } from "vite-plus/test"
 import { MediaError } from "../src/errors.js"
 import { METADATA_MODES, type MetadataMode } from "../src/metadata.js"
@@ -88,15 +89,25 @@ describe("validateMp4 metadata modes", () => {
     expect([udtaGps, meta, uuid].map((b) => outcome(() => validateMp4(b, MAX, "keep-gps")))).toEqual(["ok", "ok", "ok"])
   })
 
-  test("structural checks still apply under keep and keep-gps", () => {
+  test("strip keeps Buzz's structural rules; keep and keep-gps take what phones record", () => {
     const udta = [F.box("udta", M.TOO, M.DAY)]
+    const twoVideo = F.mp4({ moov: F.moov([F.trak(), F.trak()], udta) })
+    const hevc = F.mp4({ moov: F.moov([F.trak({ codec: "hvc1" })], udta) })
+    const moovLast = F.mp4({ moovLast: true, moov: F.moov([F.trak()], udta) })
+    const twoAudio = F.mp4({ moov: F.moov([F.trak(), F.trak(F.AUDIO), F.trak({ handler: "soun", codec: "apac" })], udta) })
+    const quicktime = F.mp4({ ftyp: F.ftyp("qt  ", ["qt  "]), moov: F.moov([F.trak()], udta) })
+    const long = F.mp4({ moov: F.moov([F.trak({ duration: 601_000 })], udta) })
+    const huge = F.mp4({ moov: F.moov([F.trak({ width: 7680, height: 4320 })], udta) })
     for (const mode of ["keep", "keep-gps"] as const) {
-      expect(outcome(() => validateMp4(F.mp4({ moov: F.moov([F.trak(), F.trak()], udta) }), MAX, mode))).toEqual(EXPECT.metadata)
-      expect(outcome(() => validateMp4(F.mp4({ moov: F.moov([F.trak({ codec: "hev1" })], udta) }), MAX, mode))).toEqual([415, "wrong codec"])
-      expect(outcome(() => validateMp4(F.mp4({ moov: F.moov([F.trak({ duration: 601_000 })], udta) }), MAX, mode))).toEqual([422, "duration too long"])
-      expect(outcome(() => validateMp4(F.mp4({ moovLast: true, moov: F.moov([F.trak()], udta) }), MAX, mode))).toEqual([422, "moov atom must precede mdat"])
-      expect(outcome(() => validateMp4(F.mp4({ moov: F.moov([F.trak({ handler: "meta", codec: "mebx" })]) }), MAX, mode))).toEqual(EXPECT.metadata)
+      for (const input of [twoVideo, hevc, moovLast, twoAudio, quicktime]) expect(outcome(() => validateMp4(input, MAX, mode))).toBe("ok")
+      expect(outcome(() => validateMp4(long, MAX, mode))).toEqual([422, "duration too long"])
+      expect(outcome(() => validateMp4(huge, MAX, mode))).toEqual([422, "resolution too high"])
     }
+    const bare = (m: Uint8Array): Uint8Array => F.mp4({ moov: m })
+    expect(outcome(() => validateMp4(bare(F.moov([F.trak(), F.trak()])), MAX))).toEqual(EXPECT.metadata)
+    expect(outcome(() => validateMp4(bare(F.moov([F.trak({ codec: "hvc1" })])), MAX))).toEqual([415, "wrong codec"])
+    expect(outcome(() => validateMp4(F.mp4({ moovLast: true }), MAX))).toEqual([422, "moov atom must precede mdat"])
+    expect(outcome(() => validateMp4(F.mp4({ ftyp: F.ftyp("qt  ", ["qt  "]) }), MAX))).toEqual([415, "unsupported container"])
   })
 
   test("a malformed metadata box is an invalid video", () => {
@@ -113,7 +124,8 @@ describe("sanitizeMp4", () => {
     for (const mode of METADATA_MODES) {
       const before = expected(c, mode)
       // A file the mode refuses for its tracks or unknown structure under keep-gps is not fixable.
-      const fixable = c.name !== "gpmf track" && !(mode === "keep-gps" && before !== "ok")
+      const track = M.TRACK_CASES.has(c.name)
+      const fixable = !(track && mode === "strip") && !(mode === "keep-gps" && before !== "ok")
       test(`${c.name} under ${mode}`, () => {
         if (!fixable) {
           expect(outcome(() => sanitizeMp4(c.bytes, mode))).toEqual(EXPECT.metadata)
@@ -124,7 +136,13 @@ describe("sanitizeMp4", () => {
         expect(input).toEqual(c.bytes)
         expect(out.length).toBe(c.bytes.length)
         expect(outcome(() => validateMp4(out, MAX, mode))).toBe("ok")
-        expect(media(out)).toEqual(media(c.bytes))
+        if (track && before !== "ok") {
+          // The metadata track is freed and its sample zeroed: the other samples and every offset stay.
+          expect(media(out).offsets).toEqual(media(c.bytes).offsets.slice(0, 2))
+          expect(media(out).mdat.slice(0, 10)).toEqual(media(c.bytes).mdat.slice(0, 10))
+          expect(media(out).mdat.slice(10).every((v) => v === 0)).toBe(true)
+          expect(latin1(out)).not.toContain(M.GPS_SAMPLE)
+        } else expect(media(out)).toEqual(media(c.bytes))
         expect(sanitizeMp4(out, mode)).toEqual(out)
         if (before === "ok") expect(out).toEqual(c.bytes)
       })
@@ -208,11 +226,41 @@ describe("sanitizeMp4", () => {
 
   test("structural problems are not fixed", () => {
     const udta = [M.udtaGps()]
+    expect(outcome(() => sanitizeMp4(F.mp4({ moovLast: true, moov: F.moov([F.trak()], udta) }), "strip"))).toEqual([422, "moov atom must precede mdat"])
+    expect(outcome(() => sanitizeMp4(F.mp4({ moov: F.moov([F.trak({ codec: "hev1" })], udta) }), "strip"))).toEqual([415, "wrong codec"])
+    expect(outcome(() => sanitizeMp4(F.mp4({ moov: F.moov([F.trak(), F.trak()], udta) }), "strip"))).toEqual(EXPECT.metadata)
     for (const mode of METADATA_MODES) {
-      expect(outcome(() => sanitizeMp4(F.mp4({ moovLast: true, moov: F.moov([F.trak()], udta) }), mode))).toEqual([422, "moov atom must precede mdat"])
-      expect(outcome(() => sanitizeMp4(F.mp4({ moov: F.moov([F.trak({ codec: "hev1" })], udta) }), mode))).toEqual([415, "wrong codec"])
-      expect(outcome(() => sanitizeMp4(F.mp4({ moov: F.moov([F.trak(), F.trak()], udta) }), mode))).toEqual(EXPECT.metadata)
+      expect(outcome(() => sanitizeMp4(F.mp4({ moov: F.moov([F.trak({ duration: 601_000 })], udta) }), mode))).toEqual([422, "duration too long"])
     }
+  })
+
+  test("a metadata track whose samples cannot be found is not stripped by guesswork", () => {
+    // F.trak has no stsz / stsc / stco: under keep the mebx track is location, and its samples cannot be located.
+    const input = F.mp4({ moov: F.moov([F.trak(), F.trak({ handler: "meta", codec: "mebx" })]) })
+    expect(outcome(() => validateMp4(input, MAX, "keep"))).toEqual(EXPECT.location)
+    expect(outcome(() => sanitizeMp4(input, "keep"))).toEqual([422, "invalid video"])
+  })
+})
+
+describe("a real encoder's QuickTime file", () => {
+  // ffmpeg 8 (libx265, -tag:v hvc1, AAC, no faststart): ftyp `qt  `, wide, mdat, then moov with udta/meta
+  // keys com.apple.quicktime.location.ISO6709, make, model, a bare `location`, encoder, and a `loci`.
+  const mov = new Uint8Array(readFileSync(new URL("./fixtures/ffmpeg-hevc-location.mov", import.meta.url)))
+  const text = (bytes: Uint8Array): string => latin1(bytes.subarray(bytes.length - 6000))
+
+  test("strip refuses it; keep refuses its location; keep-gps takes it", () => {
+    expect(outcome(() => validateMp4(mov, MAX))).toEqual([422, "moov atom must precede mdat"])
+    expect(outcome(() => validateMp4(mov, MAX, "keep"))).toEqual(EXPECT.location)
+    expect(outcome(() => validateMp4(mov, MAX, "keep-gps"))).toBe("ok")
+  })
+
+  test("keep strips every coordinate and keeps make, model and encoder, moving nothing", () => {
+    const out = sanitizeMp4(mov, "keep")
+    expect(out.length).toBe(mov.length)
+    expect(outcome(() => validateMp4(out, MAX, "keep"))).toBe("ok")
+    expect(text(out)).not.toContain("40.2338")
+    for (const kept of ["Apple", "iPhone 15", "Lavf"]) expect(text(out)).toContain(kept)
+    expect(media(out)).toEqual(media(mov))
   })
 })
 
