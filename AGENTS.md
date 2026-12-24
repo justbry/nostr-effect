@@ -63,9 +63,19 @@ actually covers the relay's production store. The pre-push hook runs
 For a change to the DO relay lane, `pnpm run verify` already runs its unit tests
 (`src/relay/backends/cloudflare/*.test.ts`). Also run
 `BUZZ_REPO=<path to the buzz checkout> scripts/verify-cf.sh` (or `just verify-cf`):
-frozen lockfile, typecheck, those tests, `alchemy dev`, then the Buzz relay e2e.
-It needs the `buzz` repository checked out; `pnpm run verify:postgres` does not
-cover the lane.
+frozen lockfile, typecheck, those tests, `alchemy dev`, then the Buzz e2e suites
+(`e2e_relay` and the three Blossom media suites, with an exact `KNOWN_FAILURES`
+list). It needs the `buzz` repository checked out; `pnpm run verify:postgres`
+does not cover the lane.
+
+### Workspace packages
+
+`packages/*` are pnpm workspace packages; shared versions come from the
+`catalog:` in `pnpm-workspace.yaml`. `packages/blossom-effect` is **private**
+(never published): the root lists it in `devDependencies`, and
+`src/publish-boundary.test.ts` fails if any exported entry point reaches it.
+Only the DO relay lane may import it. Plan:
+`docs/2026-12-24-blossom-effect-package.md` (on the docs PR until it merges).
 
 ### No GitHub-hosted CI
 

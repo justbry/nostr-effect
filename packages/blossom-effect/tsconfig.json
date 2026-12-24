@@ -1,0 +1,11 @@
+{
+  // Typechecks the package on its own, without the root's Cloudflare types:
+  // blossom-effect must run on workerd, Node 24 and browsers, so it may use
+  // only web-standard globals (Request, Response, ReadableStream, crypto).
+  "extends": "../../tsconfig.check.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": ["src/**/*", "test/**/*"],
+  "exclude": ["node_modules", "dist"]
+}

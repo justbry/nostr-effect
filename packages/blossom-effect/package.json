@@ -1,0 +1,14 @@
+{
+  "name": "blossom-effect",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Blossom media server, client and media sanitizer on Effect v4. Buzz-compatible profile by default.",
+  "type": "module",
+  "license": "CC0-1.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  }
+}
