@@ -323,6 +323,79 @@ describe("9005 delete-event", () => {
   })
 })
 
+describe("9005 removal notice (kind 40099)", () => {
+  const notices = (h: ReturnType<typeof harness>, ch: string, viewer: Cast | undefined): NostrEvent[] =>
+    h.query({ kinds: [40099], "#h": [ch] }, viewer)
+
+  test("a 9005 leaves a relay-signed message_deleted tombstone naming target and actor", () => {
+    const h = harness()
+    const ch = h.create("open")
+    const note = h.submit("member", 9, [["h", ch]], "gone soon").event
+    expect(h.submit("owner", 9005, [["h", ch], ["e", note.id]]).accepted).toBe(true)
+    const [notice, ...rest] = notices(h, ch, "member")
+    expect(rest).toHaveLength(0)
+    expect(notice?.pubkey).toMatch(/^[0-9a-f]{64}$/)
+    expect(notice?.pubkey).not.toBe(h.pk.owner)
+    expect(notice?.tags).toEqual([["h", ch]])
+    expect(JSON.parse(notice?.content ?? "{}")).toEqual({
+      type: "message_deleted",
+      actor: h.pk.owner,
+      target_event_id: note.id,
+    })
+  })
+
+  test("moderation metadata on the 9005 is copied into the notice", () => {
+    const h = harness()
+    const ch = h.create("open")
+    const note = h.submit("member", 9, [["h", ch]], "spam").event
+    h.submit("owner", 9005, [["h", ch], ["e", note.id], ["action_id", "a1"], ["reason_code", "spam"], ["public_reason", "off topic"]])
+    const [notice] = notices(h, ch, "owner")
+    expect(JSON.parse(notice?.content ?? "{}")).toEqual({
+      type: "message_deleted",
+      actor: h.pk.owner,
+      target_event_id: note.id,
+      action_id: "a1",
+      reason_code: "spam",
+      public_reason: "off topic",
+    })
+  })
+
+  test("deleting an already-deleted target adds no second notice", () => {
+    const h = harness()
+    const ch = h.create("open")
+    const note = h.submit("member", 9, [["h", ch]], "once").event
+    h.submit("owner", 9005, [["h", ch], ["e", note.id]])
+    h.submit("owner", 9005, [["h", ch], ["e", note.id]])
+    expect(notices(h, ch, "owner")).toHaveLength(1)
+  })
+
+  test("a refused 9005 leaves no notice", () => {
+    const h = harness()
+    const ch = h.create("open")
+    const note = h.submit("owner", 9, [["h", ch]], "keep").event
+    expect(h.submit("member", 9005, [["h", ch], ["e", note.id]]).accepted).toBe(false)
+    expect(notices(h, ch, "owner")).toHaveLength(0)
+  })
+
+  test("in a private channel only members read the notice", () => {
+    const h = harness()
+    const ch = h.create("private")
+    const note = h.submit("member", 9, [["h", ch]], "secret").event
+    h.submit("owner", 9005, [["h", ch], ["e", note.id]])
+    expect(notices(h, ch, "member")).toHaveLength(1)
+    expect(notices(h, ch, "outsider")).toHaveLength(0)
+    expect(notices(h, ch, undefined)).toHaveLength(0)
+  })
+
+  test("a kind 5 self-delete leaves no notice (Buzz emits one for 9005 only)", () => {
+    const h = harness()
+    const ch = h.create("open")
+    const note = h.submit("member", 9, [["h", ch]], "mine").event
+    expect(h.submit("member", 5, [["e", note.id], ["h", ch]]).accepted).toBe(true)
+    expect(notices(h, ch, "owner")).toHaveLength(0)
+  })
+})
+
 describe("41010 dm open", () => {
   test("owner opens a DM with a newcomer; the DM 39000 lists them and only participants read it", () => {
     const h = harness()
