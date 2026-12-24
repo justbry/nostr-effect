@@ -1,7 +1,7 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { blockHasLocation } from "../sanitize/exif.js"
-import { hexBlock, PNG_BLOCK_CHUNKS, pngText } from "../sanitize/png.js"
+import { hexBlock, pngKeepChunk, pngText } from "../sanitize/png.js"
 import { ascii, be32, byteAt, startsWith } from "./bytes.js"
 
 const PNG_SNAPSHOT_KEYWORDS = ["buzz_agent_snapshot", "buzz_team_snapshot"]
@@ -15,16 +15,21 @@ const PNG_RENDERING_CHUNKS = new Set([
   "cHRM", "gAMA", "sBIT", "sRGB", "bKGD", "hIST", "tRNS", "sPLT", "acTL", "fcTL", "fdAT",
 ])
 
-/** Under `keep`: whether an ancillary chunk carries location (../sanitize/png.ts). */
+/**
+ * Under `keep`: whether a chunk carries location (../sanitize/png.ts). A chunk
+ * outside the allow-list is refused as metadata (metadata forbidden).
+ */
 const chunkHasLocation = (kind: string, data: Uint8Array): boolean => {
-  const block = PNG_BLOCK_CHUNKS.get(kind)
-  if (block !== undefined) return blockHasLocation(block, data)
-  if (kind !== "tEXt" && kind !== "zTXt" && kind !== "iTXt") return false
+  const keep = pngKeepChunk(kind, data)
+  if (keep.kind === "keep") return false
+  if (keep.kind === "drop") throw metadataForbidden()
+  if (keep.kind === "block") return blockHasLocation(keep.block, data)
   const text = pngText(kind, data)
   switch (text.kind) {
     case "none":
       return false
     case "opaque":
+    case "location":
       return true
     case "plain":
       return blockHasLocation(text.block, data.subarray(text.start, text.end))
@@ -35,9 +40,11 @@ const chunkHasLocation = (kind: string, data: Uint8Array): boolean => {
 
 /**
  * PNG. `strip`: critical chunks and rendering chunks only, plus one Buzz
- * snapshot tEXt. `keep` and `keep-gps`: any chunk; `keep` refuses location in
- * eXIf / exIf / tXMP and XMP / raw-profile text chunks, and a compressed one (zTXt, or
- * compressed iTXt), which cannot be checked without an inflater. Every mode
+ * snapshot tEXt. `keep-gps`: any chunk. `keep`: the allow-list of
+ * `pngKeepChunk`; it refuses location in eXIf, XMP and raw-profile text
+ * chunks and other text that names a place, a compressed text chunk (zTXt,
+ * or compressed iTXt), which cannot be checked without an inflater, and any
+ * chunk outside the allow-list (metadata forbidden). Every mode
  * requires IEND last with nothing after it.
  */
 export const validatePng = (bytes: Uint8Array, mode: MetadataMode = "strip"): void => {

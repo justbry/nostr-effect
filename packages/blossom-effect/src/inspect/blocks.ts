@@ -9,7 +9,16 @@
  */
 import { ascii, be16, be32, byteAt } from "../validate/bytes.js"
 import { type Entry, MAX_IFDS, readIfd, type Tiff, tiffHeader, TYPE_SIZE, u16, u32 } from "../sanitize/exif.js"
-import { isXmpLocationName, xmpUnreadable } from "../sanitize/xmp.js"
+import {
+  cleanXmpName,
+  finder,
+  forEachXmpAttribute,
+  isXmpLocationQName,
+  type LocationPrefixes,
+  xmpHasLocation,
+  xmpLocationPrefixes,
+  xmpUnreadable,
+} from "../sanitize/xmp.js"
 import { add, charge, type Ctx, full, MAX_DEPTH, type MetadataCategory, text } from "./items.js"
 
 export type Block = "tiff" | "exif" | "xmp" | "iptc" | "photoshop" | "icc" | "jpeg"
@@ -162,9 +171,10 @@ const readTiff = (ctx: Ctx, b: Uint8Array, source: string, depth: number, read: 
         gpsSeen.add(at)
         gps(ctx, t, at, source)
       }
-      else if (e.tag === 0x8769 || e.tag === 0xa005) queue.push({ off: u32(t, e.at + 8), ifd1: false })
-      else if (e.tag === 0x014a && (e.type === 4 || e.type === 13)) {
-        for (let k = 0; k < e.count && k < MAX_IFDS; k++) queue.push({ off: u32(t, e.valueStart + 4 * k), ifd1: false })
+      else if (e.tag === 0x8769 || e.tag === 0xa005 || e.tag === 0x0190) {
+        if (queue.length < MAX_IFDS) queue.push({ off: u32(t, e.at + 8), ifd1: false })
+      } else if (e.tag === 0x014a && (e.type === 4 || e.type === 13)) {
+        for (let k = 0; k < e.count && queue.length < MAX_IFDS; k++) queue.push({ off: u32(t, e.valueStart + 4 * k), ifd1: false })
       } else if (e.tag === 0x02bc || e.tag === 0x83bb || e.tag === 0x8649 || e.tag === 0x8773) {
         const size = (TYPE_SIZE[e.type] ?? 0) * e.count
         const kind: Block = e.tag === 0x02bc ? "xmp" : e.tag === 0x83bb ? "iptc" : e.tag === 0x8649 ? "photoshop" : "icc"
@@ -190,7 +200,7 @@ const readTiff = (ctx: Ctx, b: Uint8Array, source: string, depth: number, read: 
       add(ctx, "thumbnail", source, "Thumbnail", `${thumbLen} bytes`)
       read(ctx, "jpeg", b.subarray(thumbAt, thumbAt + thumbLen), "Thumbnail", depth + 1)
     }
-    if (ifd.next !== 0) queue.push({ off: ifd.next, ifd1: off === first })
+    if (ifd.next !== 0 && queue.length < MAX_IFDS) queue.push({ off: ifd.next, ifd1: off === first })
   }
 }
 
@@ -257,11 +267,21 @@ const localOf = (qname: string): string => qname.slice(qname.indexOf(":") + 1)
  * (`Iptc4xmpExt:LocationCreated` holding `CountryName`), so it is location
  * whatever its own name, as the relay blanks the whole element.
  */
-const xmpProperty = (ctx: Ctx, qname: string, value: string | undefined, source: string, inLocation: boolean): void => {
+const xmpProperty = (
+  ctx: Ctx,
+  raw: string,
+  value: string | undefined,
+  source: string,
+  inLocation: boolean,
+  prefixes: LocationPrefixes
+): void => {
+  const qname = cleanXmpName(raw).slice(-MAX_XMP_NAME)
+  if (qname === "") return
   const prefix = prefixOf(qname)
   const local = localOf(qname)
-  if (XMP_SKIP_PREFIX.has(prefix) || XMP_SKIP_LOCAL.has(local) || qname.startsWith("xmlns")) return
-  if (inLocation || isXmpLocationName(local)) add(ctx, "location", source, humanize(local), value)
+  const own = isXmpLocationQName(raw, prefixes)
+  if (!own && (XMP_SKIP_PREFIX.has(prefix) || XMP_SKIP_LOCAL.has(local) || qname.startsWith("xmlns"))) return
+  if (inLocation || own) add(ctx, "location", source, humanize(local), value)
   else {
     const known = XMP_NAMES[local.toLowerCase()]
     if (known !== undefined) add(ctx, known[0], source, known[1], value)
@@ -269,36 +289,18 @@ const xmpProperty = (ctx: Ctx, qname: string, value: string | undefined, source:
   }
 }
 
-const isSpace = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d
-const isNameEnd = (c: number): boolean => isSpace(c) || c === 0x3d || c === 0x2f || c === 0x3e
+const isNameChar = (c: number): boolean =>
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x2d || c === 0x3a || c === 0x2e || c >= 0x80
 
 /**
- * The attributes of a tag body (after its name), scanned once left to right:
- * `name = "value"` or `name = 'value'`; anything else is skipped. Linear.
+ * The attributes of a tag body (after its name), read as exiftool and the
+ * relay's check read them (../sanitize/xmp.ts): `each(rawName, value)`.
+ * Linear.
  */
-const attributes = (tag: string, from: number, each: (name: string, value: string) => void): void => {
-  let i = from
-  const n = tag.length
-  while (i < n) {
-    while (i < n && (isSpace(tag.charCodeAt(i)) || tag.charCodeAt(i) === 0x2f)) i++
-    const nameStart = i
-    while (i < n && !isNameEnd(tag.charCodeAt(i))) i++
-    const name = tag.slice(nameStart, Math.min(i, nameStart + MAX_XMP_NAME))
-    while (i < n && isSpace(tag.charCodeAt(i))) i++
-    if (i >= n || tag.charCodeAt(i) !== 0x3d) {
-      if (i === nameStart) i++
-      continue
-    }
-    i++
-    while (i < n && isSpace(tag.charCodeAt(i))) i++
-    const quote = tag.charCodeAt(i)
-    if (quote !== 0x22 && quote !== 0x27) continue
-    const close = tag.indexOf(quote === 0x22 ? '"' : "'", i + 1)
-    if (close < 0) return
-    if (/^[A-Za-z_]/.test(name)) each(name, tag.slice(i + 1, close))
-    i = close + 1
-  }
-}
+const attributes = (tag: string, from: number, each: (name: string, value: string) => void): void =>
+  forEachXmpAttribute(tag, from, tag.length, finder(tag), (nameStart, nameEnd, end, valueStart) =>
+    each(tag.slice(Math.max(nameStart, nameEnd - 4 * MAX_XMP_NAME), nameEnd), valueStart < 0 ? "" : tag.slice(valueStart, end - 1))
+  )
 
 interface Open {
   /** The nearest non-RDF element at or above this one: the owner of its text. */
@@ -318,7 +320,15 @@ const readXmp = (ctx: Ctx, packet: Uint8Array, source: string): void => {
     add(ctx, "location", source, "XMP packet in an encoding this reader cannot check")
     return
   }
+  const before = ctx.locations
+  readXmpProperties(ctx, packet, source)
+  // The relay's own check, which reads every name (past MAX_XMP_TAGS too).
+  if (ctx.locations === before && xmpHasLocation(packet)) add(ctx, "location", source, "Location this reader cannot show")
+}
+
+const readXmpProperties = (ctx: Ctx, packet: Uint8Array, source: string): void => {
   const s = text(packet)
+  const prefixes = xmpLocationPrefixes(s)
   const stack: Open[] = []
   // Elements opened past MAX_XMP_DEPTH: counted, and closed before the stack pops.
   let deeper = 0
@@ -335,7 +345,7 @@ const readXmp = (ctx: Ctx, packet: Uint8Array, source: string): void => {
     const between = s.slice(i, open).trim()
     if (between !== "") {
       const at = top()
-      if (at?.owner !== undefined) xmpProperty(ctx, at.owner, between, source, at.inLocation)
+      if (at?.owner !== undefined) xmpProperty(ctx, at.owner, between, source, at.inLocation, prefixes)
     }
     const close = s.indexOf(">", open)
     if (close < 0) break
@@ -356,13 +366,13 @@ const readXmp = (ctx: Ctx, packet: Uint8Array, source: string): void => {
       continue
     }
     let end = 0
-    while (end < tag.length && !isNameEnd(tag.charCodeAt(end))) end++
+    while (end < tag.length && isNameChar(tag.charCodeAt(end))) end++
     const name = tag.slice(0, Math.min(end, MAX_XMP_NAME))
     const parent = top()
-    const outer = !(parent?.inLocation ?? false) && isXmpLocationName(localOf(name))
+    const outer = !(parent?.inLocation ?? false) && isXmpLocationQName(tag.slice(0, end), prefixes)
     const inLocation = (parent?.inLocation ?? false) || outer
     const before = count()
-    attributes(tag, end, (attr, value) => xmpProperty(ctx, attr, value, source, inLocation))
+    attributes(tag, end, (attr, value) => xmpProperty(ctx, attr, value, source, inLocation, prefixes))
     if (tag.endsWith("/")) {
       if (outer && count() === before) add(ctx, "location", source, humanize(localOf(name)))
       continue

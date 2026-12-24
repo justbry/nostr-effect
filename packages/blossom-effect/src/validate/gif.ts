@@ -1,13 +1,15 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
-import { GIF_XMP_APP, gifXmpHasLocation } from "../sanitize/gif.js"
+import { GIF_KEEP_APPS, GIF_XMP_APP, gifTextHasLocation, gifXmpHasLocation } from "../sanitize/gif.js"
 import { ascii, byteAt } from "./bytes.js"
 
 /**
  * GIF. `strip`: only graphic-control and looping extensions; no comments or
- * app data. `keep` and `keep-gps`: comment, plain-text and any application
- * extension too (still walked block by block); `keep` refuses location in an
- * XMP application extension. Unknown extensions and bytes after the trailer
+ * app data. `keep-gps`: comment, plain-text and any application extension
+ * too (still walked block by block). `keep`: comment, plain-text, looping and
+ * XMP extensions only; it refuses location in the XMP extension and a
+ * comment or plain text that names a place, and any other application
+ * extension (metadata forbidden). Unknown extensions and bytes after the trailer
  * are refused in every mode.
  */
 export const validateGif = (bytes: Uint8Array, mode: MetadataMode = "strip"): void => {
@@ -57,9 +59,12 @@ export const validateGif = (bytes: Uint8Array, mode: MetadataMode = "strip"): vo
         const app = ascii(bytes, i + 1, i + 12)
         const data = i + 12
         i = skipSubBlocks(data)
+        if (mode === "keep" && !GIF_KEEP_APPS.has(app)) throw metadataForbidden()
         if (mode === "keep" && app === GIF_XMP_APP && gifXmpHasLocation(bytes, data, i)) throw locationForbidden()
       } else if (mode !== "strip" && (label === 0xfe || label === 0x01)) {
+        const data = i
         i = skipSubBlocks(i)
+        if (mode === "keep" && gifTextHasLocation(bytes, data, i)) throw locationForbidden()
       } else if (label === 0xff) {
         if (byteAt(bytes, i) !== 11 || i + 12 > bytes.length) throw invalidImage()
         const app = ascii(bytes, i + 1, i + 12)

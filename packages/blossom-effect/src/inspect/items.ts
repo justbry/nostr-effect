@@ -56,6 +56,8 @@ export interface Ctx {
   dropped: number
   /** Whether any item, listed or dropped past MAX_ITEMS, was `location` or `timed-metadata`. */
   location: boolean
+  /** How many `location` items were reported (listed or dropped). */
+  locations: number
   /**
    * Whether a value holding an ISO 6709 coordinate is location whatever its
    * label: the relay applies that rule to MP4 / QuickTime only.
@@ -70,6 +72,7 @@ export const newCtx = (input: number, coordinates = false): Ctx => ({
   maxBytes: 4 * Math.max(input, 1024),
   dropped: 0,
   location: false,
+  locations: 0,
   coordinates,
 })
 
@@ -127,8 +130,30 @@ export const add = (ctx: Ctx, category: MetadataCategory, source: string, label:
     ...(display === undefined ? {} : { value: display }),
   }
   if (item.category === "location" || item.category === "timed-metadata") ctx.location = true
+  if (item.category === "location") ctx.locations++
   if (ctx.items.length >= MAX_ITEMS) ctx.dropped++
   else ctx.items.push(item)
+}
+
+/**
+ * Run `read` (a walker reading one block), then the relay's own `keep` check
+ * on it: when the relay would refuse it (`check` returns true, or undefined
+ * for a block it cannot check) and the walker reported no location from it,
+ * one `location` item says so. So `hasLocation` never says less than the
+ * relay finds, whatever this reader can name.
+ */
+export const checked = (ctx: Ctx, source: string, read: () => void, check: () => boolean | undefined): void => {
+  const before = ctx.locations
+  read()
+  if (ctx.locations !== before) return
+  let found: boolean | undefined
+  try {
+    found = check()
+  } catch {
+    found = undefined
+  }
+  if (found === undefined) add(ctx, "location", source, "Metadata this reader cannot check for location")
+  else if (found) add(ctx, "location", source, "Location this reader cannot show")
 }
 
 /** UTF-8 when valid, else Latin-1 (old writers), for previews only. */

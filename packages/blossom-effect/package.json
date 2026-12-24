@@ -1,6 +1,6 @@
 {
   "name": "blossom-effect",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Blossom media server, client and media sanitizer on Effect v4. Buzz-compatible profile by default. Private: consumed from this repo's tags, never published to npm.",
   "type": "module",

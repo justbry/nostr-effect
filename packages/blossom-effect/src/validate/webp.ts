@@ -1,14 +1,18 @@
 import { invalidImage, locationForbidden, metadataForbidden } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { blockHasLocation } from "../sanitize/exif.js"
-import { webpMetaBlock } from "../sanitize/webp.js"
+import { webpKeepChunk } from "../sanitize/webp.js"
 import { ascii, byteAt, le32 } from "./bytes.js"
 
-/** Under `keep`: an EXIF or XMP chunk (`XMP `, `XMP\0`, `_PMX`) that carries location. */
-const checkLocation = (kind: string, data: Uint8Array, mode: MetadataMode): void => {
+/**
+ * Under `keep`: an `EXIF` or `XMP ` chunk that carries location, or a chunk
+ * outside the allow-list of `webpKeepChunk` (metadata forbidden).
+ */
+const checkLocation = (kind: string, data: Uint8Array, mode: MetadataMode, frame = false): void => {
   if (mode !== "keep") return
-  const block = webpMetaBlock(kind)
-  if (block !== undefined && blockHasLocation(block, data)) throw locationForbidden()
+  const keep = webpKeepChunk(kind, frame)
+  if (keep === "drop") throw metadataForbidden()
+  if (keep !== "keep" && blockHasLocation(keep, data)) throw locationForbidden()
 }
 
 const validateWebpFrame = (payload: Uint8Array, mode: MetadataMode = "strip"): void => {
@@ -27,7 +31,7 @@ const validateWebpFrame = (payload: Uint8Array, mode: MetadataMode = "strip"): v
     else if (kind === "VP8 " && !sawImage) sawImage = true
     else if (kind === "VP8L" && !sawAlpha && !sawImage) sawImage = true
     else if (kind === "ALPH" || kind === "VP8 " || kind === "VP8L") throw invalidImage()
-    else if (mode !== "strip") checkLocation(kind, payload.subarray(next - len - (len & 1), next - (len & 1)), mode)
+    else if (mode !== "strip") checkLocation(kind, payload.subarray(next - len - (len & 1), next - (len & 1)), mode, true)
     else throw metadataForbidden()
   }
   if (!sawImage) throw invalidImage()
@@ -35,8 +39,9 @@ const validateWebpFrame = (payload: Uint8Array, mode: MetadataMode = "strip"): v
 
 /**
  * WebP. `strip`: image, alpha and animation chunks only; no ICC, EXIF or XMP.
- * `keep` and `keep-gps`: any chunk and VP8X flag; `keep` refuses location in
- * EXIF and XMP chunks (top level and in frames). The RIFF size must match in
+ * `keep-gps`: any chunk and VP8X flag. `keep`: the allow-list of
+ * `webpKeepChunk` (image chunks, ICCP, EXIF, `XMP `); it refuses location in
+ * EXIF and XMP chunks (top level and in frames) and any other chunk. The RIFF size must match in
  * every mode.
  */
 export const validateWebp = (bytes: Uint8Array, mode: MetadataMode = "strip"): void => {

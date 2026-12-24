@@ -5,13 +5,17 @@
  * Uint8Array, DataView and TextDecoder, so a site editor can call it before it
  * names a picture by the hash of its bytes.
  *
- * - Location goes: the EXIF GPS IFD (in any IFD, both byte orders), XMP
- *   location properties (extended XMP too), IPTC place names, Photoshop
- *   blocks that hold them, and an embedded thumbnail that carries any of
- *   them (its EXIF block goes whole). Bytes after the image's end (a Motion
+ * - Location goes: the EXIF GPS IFD and every tag off the EXIF allow-list,
+ *   XMP properties off the XMP allow-list (extended XMP too), IPTC datasets
+ *   and Photoshop resources off theirs, and an embedded thumbnail's own
+ *   metadata when it is not clean. Bytes after the image's end (a Motion
  *   Photo's video) go too.
- * - Everything else stays: camera, dates, software, author, colour profile,
- *   orientation. Blanking is in place, so the file keeps its layout.
+ * - What the allow-lists name stays: camera, dates, exposure, lens,
+ *   software, author, colour profile, orientation. EXIF, IPTC and Photoshop
+ *   blocks are rebuilt from what they keep (MakerNote and everything else
+ *   off the list goes); XMP properties off the list are blanked in place. Metadata outside the allow-list (vendor APPn
+ *   segments, MPF, C2PA/JUMBF, unknown PNG and WebP chunks, compressed PNG
+ *   text) goes whole: it cannot be checked for location.
  * - The result is checked: it must pass the relay's own `keep` validator.
  *   A block that cannot be cleaned is dropped whole, never half-cleaned.
  *

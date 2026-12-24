@@ -72,7 +72,8 @@ describe("a: XMP forms", () => {
     const jpeg = F.jpeg({ before: [xmpSeg(packet)] })
     expect(keep(jpeg)).toEqual(LOCATION)
     expect(keep(jpeg, "keep-gps")).toBe("ok")
-    expect(cleansUnderKeep(jpeg).length).toBe(jpeg.length)
+    // Blanked in place (same length), or, when unreadable, gone with its segment (an all-space packet is invalid XMP).
+    expect([jpeg.length, F.jpeg({ before: [] }).length]).toContain(cleansUnderKeep(jpeg).length)
   })
 
   test("trailing NUL padding is still readable", () => {
@@ -123,14 +124,15 @@ describe("b: IFDs past IFD0, thumbnails and fan-out", () => {
     const jpeg = F.jpeg({ before: [exifSeg(tiff)] })
     expect(keep(jpeg)).toEqual(LOCATION)
     const out = cleansUnderKeep(jpeg)
-    expect(out.length).toBe(jpeg.length)
+    expect(keep(out)).toBe("ok")
   })
 
   test("GPS reached through the Interop pointer and through SubIFDs", () => {
     const viaInterop = [...HEADER, ...ifd([entry(0xa005, 4, 1, 26)]), ...ifd([entry(0x8825, 4, 1, 44)]), ...ifd(GPS_ENTRIES)]
-    expect(keep(F.jpeg({ before: [exifSeg(viaInterop)] }))).toEqual(LOCATION)
+    // Interop in IFD0 and SubIFDs are outside the allow-list: refused unread.
+    expect(keep(F.jpeg({ before: [exifSeg(viaInterop)] }))).not.toBe("ok")
     const viaSub = [...HEADER, ...ifd([entry(0x014a, 4, 1, 26)]), ...ifd([entry(0x8825, 4, 1, 44)]), ...ifd(GPS_ENTRIES)]
-    expect(keep(F.jpeg({ before: [exifSeg(viaSub)] }))).toEqual(LOCATION)
+    expect(keep(F.jpeg({ before: [exifSeg(viaSub)] }))).not.toBe("ok")
   })
 
   test("XMP in IFD1, not only IFD0", () => {
@@ -138,7 +140,7 @@ describe("b: IFDs past IFD0, thumbnails and fan-out", () => {
     const ifd1At = 8 + 18
     const xmpAt = ifd1At + 18
     const tiff = [...HEADER, ...ifd([entry(0x0112, 3, 1, 1)], ifd1At), ...ifd([entry(0x02bc, 7, packet.length, xmpAt)]), ...packet]
-    expect(keep(F.jpeg({ before: [exifSeg(tiff)] }))).toEqual(LOCATION)
+    expect(keep(F.jpeg({ before: [exifSeg(tiff)] }))).not.toBe("ok")
   })
 
   const withThumb = (thumb: Uint8Array): Uint8Array => {
@@ -154,10 +156,13 @@ describe("b: IFDs past IFD0, thumbnails and fan-out", () => {
     return F.jpeg({ before: [exifSeg(tiff)] })
   }
 
-  test("an IFD1 thumbnail with its own EXIF GPS is location; the sanitizer drops the EXIF", () => {
+  test("an IFD1 thumbnail with its own EXIF GPS is location; the sanitizer strips the thumbnail's metadata", () => {
     const jpeg = withThumb(F.jpeg({ before: [exifSeg(TIFF_GPS0)] }))
     expect(keep(jpeg)).toEqual(LOCATION)
-    expect(cleansUnderKeep(jpeg)).toEqual(F.jpeg({ before: [] }))
+    const out = cleansUnderKeep(jpeg)
+    expect(keep(out)).toBe("ok")
+    // The thumbnail stays, without its APP1.
+    expect(out.length).toBe(withThumb(F.jpeg({ before: [] })).length)
   })
 
   test("a clean thumbnail is accepted and kept; an unreadable one is refused", () => {
@@ -220,7 +225,8 @@ describe("c: extended XMP limits", () => {
       expect(keep(jpeg)).toEqual(META)
       expect(cleansUnderKeep(jpeg)).toEqual(F.jpeg({ before: [] }))
     }
-    expect(keep(F.jpeg({ before: [ext("a", 6, 0, "abc"), ext("a", 6, 3, "def")] }))).toBe("ok")
+    const x = '<x:xmpmeta xmlns:x="adobe:ns:meta/"/>'
+    expect(keep(F.jpeg({ before: [ext("a", x.length, 0, x.slice(0, 10)), ext("a", x.length, 10, x.slice(10))] }))).toBe("ok")
   })
 })
 

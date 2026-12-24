@@ -2,20 +2,30 @@
  * PNG metadata: where location can live (shared with ../validate/png.ts) and
  * the sanitizer.
  *
- * Location carriers: `eXIf` and the older `exIf` (a TIFF block), `tXMP` (a raw
- * XMP packet), and text chunks (`tEXt`, `zTXt`, `iTXt`) keyed
- * `XML:com.adobe.xmp` in any letter case (XMP) or `Raw profile type exif|APP1|xmp|iptc|8bim`
- * (ImageMagick's hex-encoded profiles). A compressed carrier (`zTXt`, or
- * `iTXt` with the compression flag) is opaque: this package has no inflater,
- * so under `keep` the relay refuses it with `locationForbidden` and the
- * sanitizer drops the chunk. So is a raw profile whose hex is not exactly its
- * declared length, whose declared length is over MAX_RAW_PROFILE, or whose
- * APP1 payload is not EXIF, XMP or a bare TIFF.
+ * Under `keep` the chunks are an allow-list (`pngKeepChunk`):
+ * - critical chunks, animation chunks (acTL, fcTL, fdAT) and the standard
+ *   ancillary chunks that hold only numbers (tRNS gAMA cHRM sRGB sBIT pHYs
+ *   bKGD hIST tIME cICP mDCV cLLI oFFs, Apple's iDOT), plus iCCP and sPLT
+ *   whose name must not name a place: kept as they are;
+ * - `eXIf`: a TIFF block, rebuilt from the EXIF allow-list;
+ * - text chunks (`tEXt`, `zTXt`, `iTXt`): one keyed `XML:com.adobe.xmp` (any
+ *   letter case) is XMP, blanked; `Raw profile type exif|APP1|xmp|iptc|8bim`
+ *   is ImageMagick's hex-encoded profile, decoded and blanked; any other text
+ *   whose keyword is a location name or whose text names a place or position
+ *   (`textHasLocation`) is location. A compressed text chunk (`zTXt`, or
+ *   `iTXt` with the compression flag) is opaque: this package has no
+ *   inflater. So is a raw profile whose hex is not exactly its declared
+ *   length, whose declared length is over MAX_RAW_PROFILE, or whose APP1
+ *   payload is not EXIF, XMP or a bare TIFF. A Buzz snapshot `tEXt` is kept.
+ * - everything else (zxIf, exIf, tXMP, caBX, vpAg, any private chunk) is
+ *   refused by the relay and dropped by the sanitizer.
  *
  * - `strip` keeps the critical chunks, the rendering chunks Buzz allows and the
  *   first Buzz snapshot `tEXt`; everything else goes (buzz-school's rule).
- * - `keep` keeps every chunk and blanks location in place (same length, CRC
- *   recomputed); a malformed or opaque carrier is dropped.
+ * - `keep` cleans what it keeps to the block allow-lists of ./exif.ts (EXIF
+ *   and raw profiles rebuilt, XMP blanked in place; CRC recomputed); a
+ *   carrier that is location, malformed or opaque is dropped. Text over
+ *   TEXT_CAP, or without a 1..79-byte keyword, is opaque.
  * - `keep-gps` changes nothing.
  *
  * All modes drop bytes after IEND.
@@ -24,6 +34,7 @@ import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, be32, byteAt, startsWith } from "../validate/bytes.js"
 import { blankBlock, exifOrientation, tiffHeader, type BlockKind } from "./exif.js"
+import { isXmpLocationQName, TEXT_CAP, textHasLocation } from "./xmp.js"
 import { concat, PHOTOSHOP_SIG, XMP_SIG, type SanitizedImage } from "./jpeg.js"
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
@@ -57,21 +68,49 @@ export const crc32 = (bytes: Uint8Array): number => {
 /** Where a text chunk's location could be. Offsets are within the chunk data. */
 export type PngText =
   | { readonly kind: "none" }
-  /** A compressed location carrier: cannot be verified or blanked in place. */
+  /** Compressed text (or a malformed carrier): cannot be verified or blanked in place. */
   | { readonly kind: "opaque" }
+  /** Plain text whose keyword or text names a place or position. */
+  | { readonly kind: "location" }
   | { readonly kind: "plain"; readonly block: BlockKind; readonly start: number; readonly end: number }
   /** A hex profile: its decoded bytes, and where its hex digits start in the chunk data. */
-  | { readonly kind: "hex"; readonly block: BlockKind; readonly skip: number; readonly decoded: Uint8Array; readonly from: number }
+  | {
+      readonly kind: "hex"
+      readonly block: BlockKind
+      readonly skip: number
+      readonly decoded: Uint8Array
+      readonly from: number
+      /** Where the length line starts (after the name line). */
+      readonly lengthAt: number
+    }
 
 /** Largest raw profile (decoded bytes) read; a larger one is opaque. */
 export const MAX_RAW_PROFILE = 8 * 1024 * 1024
 
-/** Chunks that hold a metadata block as their whole data. */
-export const PNG_BLOCK_CHUNKS: ReadonlyMap<string, BlockKind> = new Map([
-  ["eXIf", "exif"],
-  ["exIf", "exif"],
-  ["tXMP", "xmp"],
+/** Ancillary chunks `keep` keeps as they are (numbers only; iCCP and sPLT also hold a name). */
+const PNG_KEEP_CHUNKS = new Set([
+  "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "sBIT", "pHYs", "bKGD", "hIST", "tIME", "cICP", "mDCV", "cLLI", "sPLT", "oFFs",
+  "acTL", "fcTL", "fdAT", "iDOT",
 ])
+
+/**
+ * What `keep` does with a chunk: `keep` it as is, clean its `block` (eXIf),
+ * read it as `text`, or `drop` it (not on the allow-list, or a name that
+ * names a place).
+ */
+export type PngKeep = { readonly kind: "keep" } | { readonly kind: "block"; readonly block: BlockKind } | { readonly kind: "text" } | { readonly kind: "drop" }
+
+export const pngKeepChunk = (kind: string, data: Uint8Array): PngKeep => {
+  if ((kind.charCodeAt(0) & 0x20) === 0) return { kind: "keep" }
+  if (kind === "eXIf") return { kind: "block", block: "exif" }
+  if (kind === "tEXt" || kind === "zTXt" || kind === "iTXt") return { kind: "text" }
+  if (!PNG_KEEP_CHUNKS.has(kind)) return { kind: "drop" }
+  if (kind === "iCCP" || kind === "sPLT") {
+    const nul = data.indexOf(0)
+    if (textHasLocation(ascii(data, 0, nul < 0 ? Math.min(data.length, 80) : nul))) return { kind: "drop" }
+  }
+  return { kind: "keep" }
+}
 
 /** Matched in any letter case: exiftool shows a `xml:com.adobe.xmp` value whole. */
 const XMP_KEY = "xml:com.adobe.xmp"
@@ -143,6 +182,7 @@ const parseRaw = (data: Uint8Array, from: number, type: string): PngText | undef
   i++
   while (i < data.length && byteAt(data, i) !== 0x0a) i++
   i++
+  const lengthAt = i
   while (i < data.length && byteAt(data, i) === 0x20) i++
   let length = 0
   let any = false
@@ -158,16 +198,22 @@ const parseRaw = (data: Uint8Array, from: number, type: string): PngText | undef
   if (decoded === undefined) return undefined
   const resolved = rawBlock(type, decoded)
   if (resolved === undefined) return undefined
-  return { kind: "hex", block: resolved.block, skip: resolved.skip, decoded, from: hexStart }
+  return { kind: "hex", block: resolved.block, skip: resolved.skip, decoded, from: hexStart, lengthAt }
 }
 
 /** Classify a text chunk (`tEXt`, `zTXt`, `iTXt`) by the location it may carry. */
 export const pngText = (kind: string, data: Uint8Array): PngText => {
   const kw = keyword(data)
-  if (kw === undefined) return { kind: "none" }
+  // No keyword, or one over 79 bytes: not a text chunk a reader agrees on (some show it whole).
+  if (kw === undefined) return { kind: "opaque" }
   const raw = rawType(kw.key)
   const carrier = kw.key.toLowerCase() === XMP_KEY || raw !== undefined
-  if (!carrier) return { kind: "none" }
+  if (!carrier) {
+    if (kind === "tEXt" && isSnapshot(data)) return { kind: "none" }
+    if (kind === "zTXt" || (kind === "iTXt" && byteAt(data, kw.next) !== 0)) return { kind: "opaque" }
+    if (data.length > TEXT_CAP || isXmpLocationQName(kw.key) || textHasLocation(ascii(data, 0, data.length))) return { kind: "location" }
+    return { kind: "none" }
+  }
   let textStart = kw.next
   if (kind === "zTXt") return { kind: "opaque" }
   if (kind === "iTXt") {
@@ -191,6 +237,7 @@ const cleanText = (kind: string, data: Uint8Array): Uint8Array | undefined => {
     case "none":
       return data
     case "opaque":
+    case "location":
       return undefined
     case "plain": {
       const block = data.subarray(text.start, text.end)
@@ -206,6 +253,20 @@ const cleanText = (kind: string, data: Uint8Array): Uint8Array | undefined => {
       const clean = blankBlock(text.block, block)
       if (clean === undefined) return undefined
       if (clean === block) return data
+      if (clean.length !== block.length) {
+        // A rebuilt block: write the profile again (length line, then 72 hex digits a line).
+        const whole = new Uint8Array(text.skip + clean.length)
+        whole.set(decoded.subarray(0, text.skip))
+        whole.set(clean, text.skip)
+        let hex = `${String(whole.length).padStart(8)}\n`
+        for (let k = 0; k < whole.length; k++) hex += HEX.charAt((whole[k] ?? 0) >> 4) + HEX.charAt((whole[k] ?? 0) & 15) + (k % 36 === 35 ? "\n" : "")
+        if (whole.length % 36 !== 0) hex += "\n"
+        const tail = Uint8Array.from(hex, (ch) => ch.charCodeAt(0))
+        const out = new Uint8Array(text.lengthAt + tail.length)
+        out.set(data.subarray(0, text.lengthAt))
+        out.set(tail, text.lengthAt)
+        return out
+      }
       decoded.set(clean, text.skip)
       // Rewrite only the digits whose nibble changed, walking the run again.
       const out = data.slice()
@@ -258,8 +319,9 @@ export const sanitizePng = (bytes: Uint8Array, mode: MetadataMode): SanitizedIma
       if (snapshot) sawSnapshot = true
       if (!critical && !PNG_RENDERING_CHUNKS.has(kind) && !snapshot) out = undefined
     } else if (mode === "keep") {
-      const block = PNG_BLOCK_CHUNKS.get(kind)
-      const clean = block !== undefined ? blankBlock(block, data) : ["tEXt", "zTXt", "iTXt"].includes(kind) ? cleanText(kind, data) : data
+      const keep = pngKeepChunk(kind, data)
+      const clean =
+        keep.kind === "block" ? blankBlock(keep.block, data) : keep.kind === "text" ? cleanText(kind, data) : keep.kind === "keep" ? data : undefined
       if (clean === undefined) out = undefined
       else if (clean !== data && !sameBytes(clean, data)) out = chunk(kind, clean)
     }

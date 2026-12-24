@@ -33,7 +33,11 @@ export interface Inspection {
    * Whether the file carries location as the relay's `keep` check counts it:
    * any item of category `location` (listed or past the 500-item cap), or a
    * `timed-metadata` track (a video track outside the kept handlers, which
-   * can log location over time).
+   * can log location over time). For images that includes metadata outside
+   * the `keep` allow-list ("Metadata that may hold location (not checked)"),
+   * a block the relay's check cannot read, and location the relay's check
+   * finds that this reader cannot name (MPF and bytes after the image are
+   * not location: every mode drops them).
    */
   readonly hasLocation: boolean
 }

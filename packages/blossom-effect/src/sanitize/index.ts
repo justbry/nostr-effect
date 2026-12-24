@@ -7,8 +7,11 @@
  *   EXIF orientation is not 1 comes back `needs-reencode`: without the EXIF it
  *   would show sideways, so the pixels must be rotated first (./canvas.ts),
  *   and the re-encoded file sanitized again.
- * - `keep`: keep everything but location (GPS IFD, XMP and IPTC place names),
- *   blanked in place so no offset moves. The result passes `validate(result, "keep")`.
+ * - `keep`: keep the metadata the format's allow-list parses (EXIF, XMP,
+ *   IPTC, ICC, comments, ...) with its location (GPS IFD, XMP and IPTC place
+ *   names) blanked in place so no offset moves; drop every other segment,
+ *   chunk or extension, which could hide location unread. The result passes
+ *   `validate(result, "keep")`.
  * - `keep-gps`: unchanged (bytes after the end marker aside, which every mode
  *   refuses); the structure is still checked.
  *

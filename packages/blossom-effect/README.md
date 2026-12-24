@@ -31,7 +31,7 @@ Tags are `blossom-effect-v<version>` on `justbry/nostr-effect`, cut from a commi
 `pnpm run verify` passes, with `version` in this `package.json` equal to the tag's.
 
 ```sh
-git clone --branch blossom-effect-v0.1.0 --depth 1 https://github.com/justbry/nostr-effect.git vendor/nostr-effect
+git clone --branch blossom-effect-v0.1.1 --depth 1 https://github.com/justbry/nostr-effect.git vendor/nostr-effect
 ```
 
 ```json

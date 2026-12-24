@@ -8,10 +8,17 @@ export const byteAt = (bytes: Uint8Array, i: number): number => bytes[i] ?? 0
 export const startsWith = (bytes: Uint8Array, sig: readonly number[], at = 0): boolean =>
   bytes.length >= at + sig.length && sig.every((v, i) => bytes[at + i] === v)
 
+/** Bytes `[start, end)` as one char per byte (latin1), in 8 KiB `fromCharCode` chunks (linear time and memory). */
 export const ascii = (bytes: Uint8Array, start: number, end: number): string => {
-  let out = ""
-  for (let i = start; i < Math.min(end, bytes.length); i++) out += String.fromCharCode(byteAt(bytes, i))
-  return out
+  // (A negative start reads as NULs, as the old char-by-char reader did.)
+  if (start < 0) return "\0".repeat(Math.max(0, Math.min(0, end, bytes.length) - start)) + ascii(bytes, 0, end)
+  const from = start
+  const to = Math.min(end, bytes.length)
+  if (to - from <= 0) return ""
+  if (to - from <= 8192) return String.fromCharCode(...bytes.subarray(from, to))
+  const parts: string[] = []
+  for (let i = from; i < to; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + 8192, to))))
+  return parts.join("")
 }
 
 export const be32 = (bytes: Uint8Array, i: number): number =>

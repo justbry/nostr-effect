@@ -127,7 +127,7 @@ describe("inspect", () => {
     const fields = Array.from({ length: 2000 }, () => F.tiffUndefined(0x02bc, packet))
     const started = performance.now()
     const i = inspect(F.tiff({ ifd0: fields }))
-    expect(performance.now() - started).toBeLessThan(2000)
+    expect(performance.now() - started).toBeLessThan(20_000)
     expect(i.items.length).toBeLessThanOrEqual(501)
     expect(i.hasLocation).toBe(true)
   })

@@ -4,14 +4,17 @@
  *
  * XMP is the application extension `XMP DataXMP`. Writers store the packet
  * raw, followed by a 258-byte "magic trailer" (0x01, 0xff..0x00, 0x00) that
- * makes any sub-block walk through the raw text land on the final 0x00. So the
- * packet is checked both as raw bytes (the whole chain, whatever its trailer)
- * and as the concatenated sub-block data.
+ * makes any sub-block walk through the raw text land on the final 0x00. Under
+ * `keep` only that raw form is accepted, and its packet is checked once.
  *
  * - `strip` drops comment, plain-text and unknown extensions, and every
  *   application extension but a canonical NETSCAPE2.0/ANIMEXTS1.0 loop block.
- * - `keep` keeps them and blanks location in an XMP extension; when blanking
- *   would change the sub-block walk or leaves location, the extension goes.
+ * - `keep` keeps an allow-list: the NETSCAPE2.0/ANIMEXTS1.0 loop extension,
+ *   the XMP extension with location blanked (when blanking would change the
+ *   sub-block walk or leaves location, the extension goes), and comment and
+ *   plain-text extensions whose text names no place or position
+ *   (`gifTextHasLocation`). Every other application extension (C2PA_GIF, an
+ *   XMP one under another name, ...) goes.
  * - `keep-gps` changes nothing but what every mode refuses.
  *
  * All modes drop unknown extension labels (refused in every mode) and bytes
@@ -21,9 +24,12 @@ import { invalidImage } from "../errors.js"
 import type { MetadataMode } from "../metadata.js"
 import { ascii, byteAt } from "../validate/bytes.js"
 import { concat, removeRanges, type SanitizedImage } from "./jpeg.js"
-import { blankXmpLocation, xmpHasLocation } from "./xmp.js"
+import { blankXmpLocation, TEXT_CAP, textHasLocation, xmpBlank, xmpHasLocation } from "./xmp.js"
 
 export const GIF_XMP_APP = "XMP DataXMP"
+
+/** Application extensions `keep` keeps (the XMP one cleaned). */
+export const GIF_KEEP_APPS = new Set(["NETSCAPE2.0", "ANIMEXTS1.0", GIF_XMP_APP])
 
 /** End (exclusive) of the sub-block chain starting at `at`; throws invalidImage when truncated. */
 export const skipSubBlocks = (bytes: Uint8Array, at: number): number => {
@@ -50,6 +56,16 @@ const deblock = (bytes: Uint8Array, at: number, end: number): Uint8Array => {
   return concat(parts)
 }
 
+/** Whether a comment or plain-text extension's sub-blocks `[at, end)` name a place or position. */
+export const gifTextHasLocation = (bytes: Uint8Array, at: number, end: number): boolean => {
+  // Longer than TEXT_CAP is location without building the text.
+  if (end - at > TEXT_CAP + TEXT_CAP / 255 + 2) return true
+  const text = deblock(bytes, at, end)
+  let s = ""
+  for (let i = 0; i < text.length; i += 8192) s += String.fromCharCode(...text.subarray(i, i + 8192))
+  return textHasLocation(s)
+}
+
 const MAGIC_TRAILER = [0x01, ...Array.from({ length: 256 }, (_, k) => 0xff - k), 0x00]
 
 /** Whether `[at, end)` ends with the 258-byte magic trailer (the raw-packet form). */
@@ -58,13 +74,19 @@ const hasMagicTrailer = (bytes: Uint8Array, at: number, end: number): boolean =>
 
 /**
  * Whether the XMP sub-block chain in `[at, end)` (end after the terminator)
- * carries location: the raw packet before the magic trailer when there is one,
- * else the raw chain as is (a reader may take the raw text whatever trailer
- * follows), and the concatenated sub-block data either way.
+ * carries location (or anything outside the XMP allow-list): the raw packet
+ * before the magic trailer. A chain without the trailer is not the standard
+ * raw form and counts as location (one scan of the packet, no second pass
+ * over the deblocked data).
  */
-export const gifXmpHasLocation = (bytes: Uint8Array, at: number, end: number): boolean =>
-  xmpHasLocation(bytes.subarray(at, hasMagicTrailer(bytes, at, end) ? end - MAGIC_TRAILER.length : end)) ||
-  xmpHasLocation(deblock(bytes, at, end))
+export const gifXmpHasLocation = (bytes: Uint8Array, at: number, end: number): boolean => {
+  const packet = gifXmpPacket(bytes, at, end)
+  return packet === undefined || xmpHasLocation(packet)
+}
+
+/** The raw XMP packet of the chain `[at, end)` (before the magic trailer), or undefined without the trailer. */
+export const gifXmpPacket = (bytes: Uint8Array, at: number, end: number): Uint8Array | undefined =>
+  hasMagicTrailer(bytes, at, end) ? bytes.subarray(at, end - MAGIC_TRAILER.length) : undefined
 
 /**
  * The bytes of a clean XMP chain `[at, end)`, or undefined when it cannot be
@@ -75,7 +97,9 @@ const cleanGifXmp = (bytes: Uint8Array, at: number, end: number): Uint8Array | u
   if (!gifXmpHasLocation(bytes, at, end)) return bytes.subarray(at, end)
   if (!hasMagicTrailer(bytes, at, end)) return undefined
   const raw = bytes.slice(at, end)
-  raw.set(blankXmpLocation(raw.subarray(0, raw.length - MAGIC_TRAILER.length)))
+  const blanked = blankXmpLocation(raw.subarray(0, raw.length - MAGIC_TRAILER.length))
+  if (xmpBlank(blanked)) return undefined
+  raw.set(blanked)
   let walked: number
   try {
     walked = skipSubBlocks(raw, 0)
@@ -132,9 +156,11 @@ export const sanitizeGif = (bytes: Uint8Array, mode: MetadataMode): SanitizedIma
           const clean = cleanGifXmp(bytes, body + 12, end)
           if (clean === undefined) drops.push([start, end])
           else edits.push([body + 12, clean])
+        } else if (mode === "keep" && !GIF_KEEP_APPS.has(app)) {
+          drops.push([start, end])
         }
       } else if ((label === 0xfe || label === 0x01) && mode !== "strip") {
-        // kept
+        if (mode === "keep" && gifTextHasLocation(bytes, body, end)) drops.push([start, end])
       } else {
         drops.push([start, end])
       }
