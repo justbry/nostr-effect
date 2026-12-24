@@ -22,12 +22,19 @@ buzz=$(cd "$1" && pwd)
 relay=${2%/}
 shift 2
 patch=$(cd "$(dirname "$0")" && pwd)/buzz-cf-seed.patch
-scratch=${BUZZ_SCRATCH:-$(mktemp -d /tmp/buzz-seeded.XXXXXX)}
+# A scratch dir made here is removed on exit; a BUZZ_SCRATCH given by the caller is the caller's.
+if [ -n "${BUZZ_SCRATCH:-}" ]; then
+  scratch=$BUZZ_SCRATCH
+else
+  scratch=$(mktemp -d /tmp/buzz-seeded.XXXXXX)
+  trap 'rm -rf "$scratch"' EXIT
+fi
 http=${relay/#wss:/https:}
 http=${http/#ws:/http:}
 
 mkdir -p "$scratch"
-rsync -a --delete --exclude target --exclude .git "$buzz"/ "$scratch"/
+# /.claude holds agent worktrees (GBs, never built here).
+rsync -a --delete --exclude target --exclude .git --exclude /.claude "$buzz"/ "$scratch"/
 (cd "$scratch" && git init -q . && git apply "$patch" && rm -rf .git)
 echo "patched copy: $scratch" >&2
 

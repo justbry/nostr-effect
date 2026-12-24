@@ -95,6 +95,12 @@ importers:
 
   packages/blossom-effect:
     dependencies:
+      '@noble/curves':
+        specifier: 'catalog:'
+        version: 1.8.1
+      '@noble/hashes':
+        specifier: 'catalog:'
+        version: 1.7.1
       effect:
         specifier: 'catalog:'
         version: 4.2.1
